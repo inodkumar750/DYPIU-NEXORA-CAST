@@ -6,11 +6,15 @@ import { loginApi } from '../api/signageApi';
 interface LoginPageProps {
   onLoginSuccess: (token: string, user: UserAccount) => void;
   onOpenTvMode: () => void;
+  /** True in the Faculty Portal window (?portal=1 / the Nexora desktop app): a teacher signs in here
+   *  for their own timetable, so the signage-console wording and the TV-player shortcut do not belong. */
+  portalMode?: boolean;
 }
 
 export const LoginPage: React.FC<LoginPageProps> = ({
   onLoginSuccess,
   onOpenTvMode,
+  portalMode = false,
 }) => {
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
@@ -54,7 +58,7 @@ export const LoginPage: React.FC<LoginPageProps> = ({
         </div>
 
         <h1 className="text-3xl sm:text-4xl font-bold tracking-tight text-white">
-          DYPIU Digital Signage
+          {portalMode ? 'NEXORA Faculty Portal' : 'DYPIU Digital Signage'}
         </h1>
         <p className="mt-1.5 text-2xl sm:text-3xl font-bold text-[#F59E0B] tracking-wide">
           NEXORA
@@ -78,7 +82,7 @@ export const LoginPage: React.FC<LoginPageProps> = ({
               Sign In
             </h2>
             <p className="mt-1 text-xs text-[#64748B]">
-              NEXORA Campus Signage Console
+              {portalMode ? 'Today&apos;s classes and Smart Cast' : 'NEXORA Campus Signage Console'}
             </p>
           </div>
 
@@ -147,18 +151,21 @@ export const LoginPage: React.FC<LoginPageProps> = ({
             </button>
           </form>
 
-          {/* Bottom TV Mode Bypass Link */}
-          <div className="pt-3 border-t border-[#E2E8F0] flex items-center justify-between text-xs text-[#64748B]">
-            <span>Smart TVs &amp; Standys auto-play without login</span>
-            <button
-              type="button"
-              onClick={onOpenTvMode}
-              className="inline-flex items-center gap-1.5 font-semibold text-[#131E3A] hover:text-[#F59E0B] transition-colors cursor-pointer"
-            >
-              <Tv className="w-3.5 h-3.5" />
-              Open TV Player
-            </button>
-          </div>
+          {/* Bottom TV Mode Bypass Link — the signage console only. A teacher in the Faculty Portal
+              window has nothing to do with the TV player, and it must not look like one. */}
+          {!portalMode && (
+            <div className="pt-3 border-t border-[#E2E8F0] flex items-center justify-between text-xs text-[#64748B]">
+              <span>Smart TVs &amp; Standys auto-play without login</span>
+              <button
+                type="button"
+                onClick={onOpenTvMode}
+                className="inline-flex items-center gap-1.5 font-semibold text-[#131E3A] hover:text-[#F59E0B] transition-colors cursor-pointer"
+              >
+                <Tv className="w-3.5 h-3.5" />
+                Open TV Player
+              </button>
+            </div>
+          )}
         </div>
       </div>
     </div>

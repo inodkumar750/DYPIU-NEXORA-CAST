@@ -25,6 +25,7 @@ const ROLES: UserRole[] = [
   'IT Administrator',
   'Content Manager',
   'Monitoring User',
+  'Faculty',
 ];
 
 interface UserManagementPageProps {

@@ -14,13 +14,18 @@ export const ALL_ADMIN_MENUS: { id: PageRoute; label: string; description: strin
   { id: 'reports', label: 'Reports', description: 'Uptime, impressions & audit exports' },
   { id: 'users', label: 'User Management', description: 'Manage accounts, passwords & menus' },
   { id: 'settings', label: 'Settings', description: 'Platform defaults & TV bar config' },
+  { id: 'smartcast', label: 'Smart Cast', description: 'Classroom casting: devices, faculty, timetable, sessions' },
+  { id: 'faculty', label: 'Faculty Portal', description: "Faculty view: today's lectures and START CASTING" },
 ];
 
 export const DEFAULT_MENUS_BY_ROLE: Record<UserRole, PageRoute[]> = {
   'Super Administrator': ALL_ADMIN_MENUS.map((m) => m.id),
-  'IT Administrator': ['dashboard', 'screens', 'groups', 'publishing', 'monitoring', 'control', 'notifications', 'reports', 'settings'],
+  'IT Administrator': ['dashboard', 'screens', 'groups', 'publishing', 'monitoring', 'control', 'notifications', 'reports', 'settings', 'smartcast'],
   'Content Manager': ['dashboard', 'media', 'playlists', 'campaigns', 'publishing', 'notifications'],
   'Monitoring User': ['dashboard', 'monitoring', 'reports'],
+  // A teacher gets the portal and nothing else; App.tsx turns that single menu into the portal
+  // window (no admin sidebar), which is also what the Nexora desktop app opens.
+  Faculty: ['faculty'],
 };
 
 export function getEffectiveMenus(role: UserRole, allowedMenus?: PageRoute[]): PageRoute[] {

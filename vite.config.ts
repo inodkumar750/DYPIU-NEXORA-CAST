@@ -34,9 +34,11 @@ export default defineConfig(() => {
       },
     },
     server: {
+      // This folder is the separate "DYPIU Nexora Cast" test copy: its API listens on 5100
+      // (see server/runTestCopy.js), not the 5000 of the main Nexora project.
       proxy: {
-        '/uploads': 'http://localhost:5000',
-        '/api': 'http://localhost:5000',
+        '/uploads': 'http://localhost:5100',
+        '/api': 'http://localhost:5100',
       },
       // HMR is disabled in AI Studio via DISABLE_HMR env var.
       // Do not modify—file watching is disabled to prevent flickering during agent edits.

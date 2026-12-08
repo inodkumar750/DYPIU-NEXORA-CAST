@@ -2,6 +2,7 @@ import { config } from './config.js';
 import express from 'express';
 import cors from 'cors';
 import fs from 'fs';
+import https from 'https';
 import path from 'path';
 import { fileURLToPath } from 'url';
 
@@ -18,12 +19,14 @@ import deviceRouter from './routes/device.js';
 import adminRouter from './routes/admin.js';
 import controlRouter from './routes/control.js';
 import noticesRouter from './routes/notices.js';
+import castingRouter from './routes/casting.js';
+import { attachCastSignaling } from './services/castSignaling.js';
 import { pool, checkDb } from './db.js';
 import { runMigrations } from './migrations/index.js';
 import { bootstrapUsers } from './services/bootstrap.js';
 import { startBackgroundJobs } from './services/monitor.js';
 import { auditMutations } from './services/audit.js';
-import { authRequired } from './middleware/auth.js';
+import { authRequired, requireConsoleAccess } from './middleware/auth.js';
 import { errorHandler } from './utils/http.js';
 import { lanIp } from './utils/network.js';
 
@@ -130,6 +133,10 @@ app.use(
 
 app.use(express.static(publicDir, { index: false }));
 
+// Which secure port (if any) actually bound in this run. Published so the portal can point a
+// teacher from the plain http address to the secure one instead of only telling him it is wrong.
+let securePortLive = 0;
+
 app.get('/api/health', async (req, res) => {
   let db = 'ok';
   try {
@@ -141,6 +148,7 @@ app.get('/api/health', async (req, res) => {
     status: db === 'ok' ? 'healthy' : 'degraded',
     database: db,
     system: 'NEXORA / CampusCast Digital Signage API',
+    castSecurePort: securePortLive,
     timestamp: new Date().toISOString(),
   });
 });
@@ -153,16 +161,25 @@ app.use('/api/v1/device', deviceRouter);
 app.use('/api/v1/settings', auditMutations, settingsRouter);
 // Everything below requires a signed-in user; each router enforces its own RBAC for writes.
 const guarded = [authRequired, auditMutations];
-app.use('/api/v1/screens', ...guarded, screensRouter);
-app.use('/api/v1/media', ...guarded, mediaRouter);
-app.use('/api/v1/playlists', ...guarded, playlistsRouter);
-app.use('/api/v1/campaigns', ...guarded, campaignsRouter);
-app.use('/api/v1/groups', ...guarded, groupsRouter);
-app.use('/api/v1/publishing', ...guarded, publishingRouter);
-app.use('/api/v1/users', ...guarded, usersRouter);
-app.use('/api/v1/control', ...guarded, controlRouter);
-app.use('/api/v1/notices', ...guarded, noticesRouter);
-app.use('/api/v1', authRequired, adminRouter);
+// The console routers additionally require at least one console menu, so a faculty account
+// (Faculty Portal only) cannot read screens, media, users, … straight from the API.
+// Left out on purpose: /auth (sign-in and the caller's own session), /device (the TV players),
+// /casting (the portal's own endpoints, gated per-route by the 'faculty' menu) and /settings
+// (its own mixed admin-OR-device auth — the players read the TV bar without a login).
+const consoleGuarded = [authRequired, requireConsoleAccess, auditMutations];
+app.use('/api/v1/screens', ...consoleGuarded, screensRouter);
+app.use('/api/v1/media', ...consoleGuarded, mediaRouter);
+app.use('/api/v1/playlists', ...consoleGuarded, playlistsRouter);
+app.use('/api/v1/campaigns', ...consoleGuarded, campaignsRouter);
+app.use('/api/v1/groups', ...consoleGuarded, groupsRouter);
+app.use('/api/v1/publishing', ...consoleGuarded, publishingRouter);
+app.use('/api/v1/users', ...consoleGuarded, usersRouter);
+app.use('/api/v1/control', ...consoleGuarded, controlRouter);
+app.use('/api/v1/notices', ...consoleGuarded, noticesRouter);
+// Smart Cast: admin endpoints check the 'smartcast' menu per-route; the faculty portal
+// endpoints (/me/*, /sessions) check the 'faculty' menu per-route. Both need a signed-in user.
+app.use('/api/v1/casting', ...guarded, castingRouter);
+app.use('/api/v1', ...consoleGuarded, adminRouter);
 app.use('/api', (req, res) => res.status(404).json({ success: false, error: 'Unknown API endpoint.' }));
 
 // ── Built CMS (production: one port serves UI + API) ─────────────
@@ -190,6 +207,17 @@ async function start() {
     process.exit(1);
   }
 
+  // Any cast session left "live" in the DB belongs to a previous run: the in-memory
+  // signaling sockets are gone, so mark them ended instead of showing a phantom session.
+  try {
+    const [stale] = await pool.query(
+      "UPDATE cast_sessions SET status='Ended', end_reason='server-restarted', ended_at=NOW() WHERE status IN ('Waiting','Connecting','Live')"
+    );
+    if (stale.changedRows) console.log(`📡 Closed ${stale.changedRows} cast session(s) left over from the previous run.`);
+  } catch (err) {
+    console.warn('Cast session cleanup skipped:', err.message);
+  }
+
   const stopJobs = startBackgroundJobs();
   const server = app.listen(config.port, '0.0.0.0', () => {
     const ip = lanIp();
@@ -201,6 +229,46 @@ async function start() {
   // Big media uploads (1 GB+) over Wi-Fi can take longer than Node's 5-minute default request timeout — never abort them.
   server.requestTimeout = 0;
   server.headersTimeout = 0;
+
+  // Smart Cast signaling rides the same HTTP server on the /ws/cast path (media never touches us).
+  attachCastSignaling(server);
+
+  // ── Secure listener: screen capture needs a secure address ────────────────
+  // A browser hands out getDisplayMedia only on https or http://localhost, so a laptop opened
+  // on its LAN IP — the very address the classroom display is configured with — cannot cast,
+  // however the app is written. The same express app and the same /ws/cast channel are served
+  // again over https, using the self-signed certificate in server/certs (created once with
+  // node server/scripts/makeDevCert.js). The browser warns once, "Advanced -> Proceed", and
+  // after that the page may share the screen. The TV side is deliberately untouched: WebRTC
+  // needs no secure context, so displays keep using the plain http port.
+  if (config.httpsPort) {
+    const keyFile = path.join(__dirname, 'certs', 'nexora-dev.key');
+    const crtFile = path.join(__dirname, 'certs', 'nexora-dev.crt');
+    if (!fs.existsSync(keyFile) || !fs.existsSync(crtFile)) {
+      console.log('💡 No https certificate: screen sharing works only on http://localhost.');
+      console.log('   Enable it on the LAN IP too with:  node server/scripts/makeDevCert.js');
+    } else {
+      try {
+        const secure = https.createServer({ key: fs.readFileSync(keyFile), cert: fs.readFileSync(crtFile) }, app);
+        secure.requestTimeout = 0;
+        secure.headersTimeout = 0;
+        // A port already taken (a second server on this machine) is worth knowing about, but it
+        // must not take the plain http portal — and with it the TVs — down with it.
+        secure.on('error', (err) => {
+          securePortLive = 0;
+          console.warn(`⚠️  Secure listener on :${config.httpsPort} not started: ${err.code || err.message}`);
+        });
+        secure.listen(config.httpsPort, '0.0.0.0', () => {
+          securePortLive = config.httpsPort;
+          const ip = lanIp();
+          console.log(`🔐 Secure portal:      https://localhost:${config.httpsPort}  (LAN: https://${ip}:${config.httpsPort})`);
+        });
+        attachCastSignaling(secure);
+      } catch (err) {
+        console.warn('Secure listener not started:', err.message);
+      }
+    }
+  }
 
   const shutdown = (sig) => {
     console.log(`\n${sig} received — shutting down…`);

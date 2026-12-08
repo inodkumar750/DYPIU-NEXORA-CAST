@@ -13,6 +13,7 @@ import { StatCard } from '../components/ui/StatCard';
 import { StatusBadge } from '../components/ui/StatusBadge';
 import { MediaThumbnail } from '../components/ui/MediaThumbnail';
 import { Modal } from '../components/ui/Modal';
+import { CastMonitorStrip } from '../components/smartcast/CastMonitorStrip';
 
 interface MonitoringPageProps {
   screens: ScreenDevice[];
@@ -22,6 +23,7 @@ interface MonitoringPageProps {
   campusBuildings?: string[];
   onSimulateReconnect: (screenId: string) => void;
   onPollHeartbeats?: () => Promise<void> | void;
+  pushToast?: (text: string, tone?: 'info' | 'success' | 'error') => void;
 }
 
 export const MonitoringPage: React.FC<MonitoringPageProps> = ({
@@ -31,6 +33,7 @@ export const MonitoringPage: React.FC<MonitoringPageProps> = ({
   campusBuildings = [],
   onSimulateReconnect,
   onPollHeartbeats,
+  pushToast = () => undefined,
 }) => {
   const [statusFilter, setStatusFilter] = useState<'All' | 'Online' | 'Offline' | 'Errors'>('All');
   const [buildingFilter, setBuildingFilter] = useState('All');
@@ -114,6 +117,9 @@ export const MonitoringPage: React.FC<MonitoringPageProps> = ({
           {polling ? 'Polling live status...' : 'Poll all heartbeats'}
         </button>
       </div>
+
+      {/* Live Smart Cast sessions (hidden for roles without the Smart Cast menu) */}
+      <CastMonitorStrip pushToast={pushToast} />
 
       {/* 5 Monitoring KPI Cards */}
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-5 gap-4">

@@ -1,0 +1,175 @@
+using System;
+using System.IO;
+using System.Text;
+
+namespace NexoraSmartCast
+{
+    /// <summary>
+    /// Where the app keeps its two settings (the campus server address and the campus name).
+    ///
+    /// They live in %APPDATA%\Nexora Smart Cast\settings.json, as plain readable JSON, because:
+    ///  - a per-user file needs no administrator rights, and
+    ///  - campus IT can type the address in Notepad instead of rebuilding anything; the address is
+    ///    never baked into the .exe, so the same file works at every campus.
+    /// The installer writes it once; the tray menu can change it later.
+    /// </summary>
+    internal static class Settings
+    {
+        public const string AppName = "Nexora Smart Cast";
+        public const int NotifyPort = 47811;
+
+        /// Installed program files (where the .exe lives). Per-user, so no UAC.
+        public static string InstallDir
+        {
+            get
+            {
+                return Path.Combine(
+                    Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                    "Programs",
+                    AppName);
+            }
+        }
+
+        /// Settings are kept apart from the program so a reinstall never loses the campus address.
+        public static string SettingsDir
+        {
+            get
+            {
+                string dir = Path.Combine(
+                    Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
+                    AppName);
+                try { Directory.CreateDirectory(dir); } catch { }
+                return dir;
+            }
+        }
+
+        public static string SettingsPath { get { return Path.Combine(SettingsDir, "settings.json"); } }
+
+        public static string ServerUrl = "";
+        public static string CampusName = "";
+
+        /// http://host:port of the campus server, or "" when no address is configured yet.
+        public static string Origin
+        {
+            get
+            {
+                Uri uri;
+                if (!Addr.Try(ServerUrl, out uri)) return "";
+                return uri.GetLeftPart(UriPartial.Authority);
+            }
+        }
+
+        /// The Faculty Portal, opened as its own app window.
+        public static string PortalUrl
+        {
+            get
+            {
+                string trimmed = (ServerUrl ?? "").Trim().TrimEnd('/');
+                return trimmed.Length == 0 ? "" : trimmed + "/?portal=1";
+            }
+        }
+
+        public static bool HasServer { get { return PortalUrl.Length > 0; } }
+
+        public static void Load()
+        {
+            ServerUrl = "";
+            CampusName = "";
+            try
+            {
+                if (File.Exists(SettingsPath))
+                {
+                    string text = File.ReadAllText(SettingsPath, Encoding.UTF8);
+                    ServerUrl = JsonValue(text, "serverUrl");
+                    CampusName = JsonValue(text, "campusName");
+                }
+            }
+            catch { }
+        }
+
+        public static void Save()
+        {
+            var sb = new StringBuilder();
+            sb.Append("{\n");
+            sb.Append("  \"serverUrl\": \"").Append(JsonEscape(ServerUrl)).Append("\",\n");
+            sb.Append("  \"campusName\": \"").Append(JsonEscape(CampusName)).Append("\"\n");
+            sb.Append("}\n");
+            File.WriteAllText(SettingsPath, sb.ToString(), new UTF8Encoding(false));
+        }
+
+        static string JsonEscape(string s)
+        {
+            if (string.IsNullOrEmpty(s)) return "";
+            return s.Replace("\\", "\\\\").Replace("\"", "\\\"");
+        }
+
+        /// Reads one string value out of a flat JSON object. No library needed for two keys, and
+        /// it stays tolerant if someone edits the file by hand (missing comma, extra spaces).
+        internal static string JsonValue(string json, string key)
+        {
+            if (string.IsNullOrEmpty(json)) return "";
+            string needle = "\"" + key + "\"";
+            int at = json.IndexOf(needle, StringComparison.OrdinalIgnoreCase);
+            if (at < 0) return "";
+            int colon = json.IndexOf(':', at + needle.Length);
+            if (colon < 0) return "";
+            int quote = json.IndexOf('"', colon + 1);
+            if (quote < 0) return "";
+            var sb = new StringBuilder();
+            for (int i = quote + 1; i < json.Length; i++)
+            {
+                char c = json[i];
+                if (c == '\\' && i + 1 < json.Length)
+                {
+                    char n = json[++i];
+                    if (n == 'n') sb.Append('\n');
+                    else if (n == 'r') sb.Append('\r');
+                    else if (n == 't') sb.Append('\t');
+                    else sb.Append(n);
+                    continue;
+                }
+                if (c == '"') break;
+                sb.Append(c);
+            }
+            return sb.ToString().Trim();
+        }
+    }
+
+    /// <summary>
+    /// Reads an address typed by a person (a faculty member or the IT desk) without throwing.
+    /// A bare "10.74.44.246:5000" is accepted and treated as http://.
+    /// </summary>
+    internal static class Addr
+    {
+        public static bool Try(string raw, out Uri uri)
+        {
+            uri = null;
+            if (string.IsNullOrWhiteSpace(raw)) return false;
+            string text = raw.Trim();
+            if (!text.StartsWith("http://", StringComparison.OrdinalIgnoreCase)
+                && !text.StartsWith("https://", StringComparison.OrdinalIgnoreCase))
+            {
+                text = "http://" + text;
+            }
+            try
+            {
+                Uri parsed = new Uri(text);
+                if (!parsed.IsAbsoluteUri || string.IsNullOrEmpty(parsed.Host)) return false;
+                uri = parsed;
+                return true;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        /// The address in the form the browser and the settings file use: no trailing slash.
+        public static string Normalize(string raw)
+        {
+            Uri uri;
+            if (!Try(raw, out uri)) return "";
+            return uri.GetLeftPart(UriPartial.Authority);
+        }
+    }
+}

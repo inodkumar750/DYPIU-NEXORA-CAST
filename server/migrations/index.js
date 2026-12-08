@@ -149,6 +149,195 @@ const MIGRATIONS = [
       );
     },
   },
+  {
+    id: '010_smartcast',
+    async up(conn) {
+      // Smart Cast: casting is opt-in per screen; capability is reported by the device itself.
+      await addColumn(conn, 'screens', 'casting_enabled', 'TINYINT(1) NOT NULL DEFAULT 0');
+      await addColumn(conn, 'screens', 'casting_report', 'TEXT NULL');
+      await conn.query(`CREATE TABLE IF NOT EXISTS \`faculty_profiles\` (
+        \`user_id\` VARCHAR(50) NOT NULL PRIMARY KEY,
+        \`faculty_id\` VARCHAR(50) NOT NULL DEFAULT '',
+        \`department\` VARCHAR(120) NOT NULL DEFAULT '',
+        \`subject\` VARCHAR(120) NOT NULL DEFAULT '',
+        \`default_screen_id\` VARCHAR(50) NULL,
+        \`can_cast\` TINYINT(1) NOT NULL DEFAULT 1,
+        \`created_at\` TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+        \`updated_at\` TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP
+      ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`);
+      await conn.query(`CREATE TABLE IF NOT EXISTS \`timetable_entries\` (
+        \`id\` VARCHAR(50) NOT NULL PRIMARY KEY,
+        \`faculty_user_id\` VARCHAR(50) NOT NULL,
+        \`screen_id\` VARCHAR(50) NOT NULL,
+        \`department\` VARCHAR(120) NOT NULL DEFAULT '',
+        \`subject\` VARCHAR(120) NOT NULL DEFAULT '',
+        \`class_label\` VARCHAR(80) NOT NULL DEFAULT '',
+        \`day_of_week\` TINYINT NOT NULL,
+        \`start_time\` TIME NOT NULL,
+        \`end_time\` TIME NOT NULL,
+        \`status\` ENUM('Active','Cancelled') NOT NULL DEFAULT 'Active',
+        \`notes\` VARCHAR(255) NOT NULL DEFAULT '',
+        \`created_by\` VARCHAR(100) NOT NULL DEFAULT '',
+        \`created_at\` TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+        \`updated_at\` TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+        INDEX \`idx_tt_faculty\` (\`faculty_user_id\`, \`day_of_week\`),
+        INDEX \`idx_tt_screen\` (\`screen_id\`, \`day_of_week\`)
+      ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`);
+      await conn.query(`CREATE TABLE IF NOT EXISTS \`lectures\` (
+        \`id\` VARCHAR(50) NOT NULL PRIMARY KEY,
+        \`timetable_entry_id\` VARCHAR(50) NULL,
+        \`faculty_user_id\` VARCHAR(50) NOT NULL,
+        \`screen_id\` VARCHAR(50) NOT NULL,
+        \`department\` VARCHAR(120) NOT NULL DEFAULT '',
+        \`subject\` VARCHAR(120) NOT NULL DEFAULT '',
+        \`class_label\` VARCHAR(80) NOT NULL DEFAULT '',
+        \`lecture_date\` DATE NOT NULL,
+        \`start_at\` DATETIME NOT NULL,
+        \`end_at\` DATETIME NOT NULL,
+        \`status\` ENUM('Scheduled','Ongoing','Completed','Cancelled','Missed') NOT NULL DEFAULT 'Scheduled',
+        \`cancel_reason\` VARCHAR(255) NOT NULL DEFAULT '',
+        \`reminded_at\` DATETIME NULL,
+        \`created_by\` VARCHAR(100) NOT NULL DEFAULT '',
+        \`created_at\` TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+        \`updated_at\` TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+        UNIQUE KEY \`uq_lecture_slot\` (\`timetable_entry_id\`, \`lecture_date\`),
+        INDEX \`idx_lecture_faculty\` (\`faculty_user_id\`, \`lecture_date\`),
+        INDEX \`idx_lecture_screen\` (\`screen_id\`, \`lecture_date\`)
+      ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`);
+      await conn.query(`CREATE TABLE IF NOT EXISTS \`cast_sessions\` (
+        \`id\` VARCHAR(50) NOT NULL PRIMARY KEY,
+        \`screen_id\` VARCHAR(50) NOT NULL,
+        \`faculty_user_id\` VARCHAR(50) NOT NULL,
+        \`lecture_id\` VARCHAR(50) NULL,
+        \`status\` ENUM('Waiting','Connecting','Live','Ended','Failed') NOT NULL DEFAULT 'Waiting',
+        \`end_reason\` VARCHAR(120) NOT NULL DEFAULT '',
+        \`started_at\` TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+        \`ended_at\` DATETIME NULL,
+        \`updated_at\` TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+        INDEX \`idx_cast_screen\` (\`screen_id\`, \`status\`),
+        INDEX \`idx_cast_faculty\` (\`faculty_user_id\`, \`started_at\`)
+      ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`);
+      await conn.query(`CREATE TABLE IF NOT EXISTS \`cast_logs\` (
+        \`id\` BIGINT AUTO_INCREMENT PRIMARY KEY,
+        \`session_id\` VARCHAR(50) NULL,
+        \`screen_id\` VARCHAR(50) NULL,
+        \`faculty_user_id\` VARCHAR(50) NULL,
+        \`action\` VARCHAR(60) NOT NULL,
+        \`detail\` VARCHAR(255) NOT NULL DEFAULT '',
+        \`actor\` VARCHAR(100) NOT NULL DEFAULT '',
+        \`created_at\` TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+        INDEX \`idx_castlog_created\` (\`created_at\`)
+      ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`);
+    },
+  },
+  {
+    id: '011_cast_reminder_channels',
+    async up(conn) {
+      // One stamp per reminder channel so every channel fires exactly once per lecture,
+      // independently of the others (the in-app reminder keeps using reminded_at).
+      for (const col of ['tv_cue_soon_at', 'tv_cue_now_at', 'notify_email_at', 'notify_push_at']) {
+        await addColumn(conn, 'lectures', col, 'DATETIME NULL');
+      }
+      // Browser push endpoints, one row per browser a faculty member subscribed from.
+      await conn.query(`CREATE TABLE IF NOT EXISTS \`push_subscriptions\` (
+        \`id\` VARCHAR(50) NOT NULL PRIMARY KEY,
+        \`user_id\` VARCHAR(50) NOT NULL,
+        \`endpoint\` VARCHAR(500) NOT NULL,
+        \`p256dh\` VARCHAR(255) NOT NULL DEFAULT '',
+        \`auth\` VARCHAR(255) NOT NULL DEFAULT '',
+        \`user_agent\` VARCHAR(160) NOT NULL DEFAULT '',
+        \`fails\` INT NOT NULL DEFAULT 0,
+        \`created_at\` TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+        \`updated_at\` TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+        UNIQUE KEY \`uq_push_endpoint\` (\`endpoint\`(255)),
+        INDEX \`idx_push_user\` (\`user_id\`)
+      ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`);
+    },
+  },
+  {
+    id: '012_optional_classroom_display',
+    async up(conn) {
+      // A real timetable sheet names far more rooms than the campus has registered displays, so a
+      // slot may now carry a typed classroom ("Room 575") with no display attached yet. The faculty
+      // reminders work for those; only the classroom screen cue waits until the room is registered.
+      await addColumn(conn, 'timetable_entries', 'room_label', 'VARCHAR(80) NULL');
+      await addColumn(conn, 'lectures', 'room_label', 'VARCHAR(80) NULL');
+      await conn.query('ALTER TABLE `timetable_entries` MODIFY COLUMN `screen_id` VARCHAR(50) NULL');
+      await conn.query('ALTER TABLE `lectures` MODIFY COLUMN `screen_id` VARCHAR(50) NULL');
+      // Copy the display's own room text across so a slot keeps a readable classroom even if the
+      // display is later renamed; typed rooms are already stored as-is.
+      await conn.query(`UPDATE timetable_entries t
+        JOIN screens s ON s.id = t.screen_id
+        SET t.room_label = NULLIF(TRIM(COALESCE(NULLIF(t.room_label, ''), s.location, s.name, '')), '')
+        WHERE t.room_label IS NULL`);
+      await conn.query(`UPDATE lectures l
+        JOIN screens s ON s.id = l.screen_id
+        SET l.room_label = NULLIF(TRIM(COALESCE(NULLIF(l.room_label, ''), s.location, s.name, '')), '')
+        WHERE l.room_label IS NULL`);
+    },
+  },
+  {
+    id: '013_role_faculty',
+    async up(conn) {
+      // Teachers are not signage operators. Until now a faculty account had to be created as some
+      // admin role (the Smart Cast importer used Monitoring User), which is why a teacher signing in
+      // was handed the signage console. A real Faculty role can only open the Faculty Portal.
+      await conn.query(
+        "ALTER TABLE `users` MODIFY `role` ENUM('Super Administrator','IT Administrator','Content Manager','Monitoring User','Faculty') NOT NULL DEFAULT 'Content Manager'"
+      );
+      // Accounts the Smart Cast importer made (Monitoring User whose menus are only Dashboard + Faculty
+      // Portal) become real Faculty accounts with the portal alone. Chosen in code rather than one
+      // UPDATE, because allowed_menus is free TEXT and must be parsed before it is trusted.
+      const [rows] = await conn.query(
+        "SELECT id, allowed_menus FROM users WHERE role = 'Monitoring User' AND allowed_menus IS NOT NULL AND allowed_menus <> ''"
+      );
+      for (const row of rows) {
+        let menus;
+        try {
+          menus = JSON.parse(row.allowed_menus);
+        } catch {
+          continue;
+        }
+        if (!Array.isArray(menus)) continue;
+        const only = menus.filter((m) => m === 'faculty' || m === 'dashboard');
+        if (only.length !== menus.length || !only.includes('faculty')) continue;
+        await conn.query("UPDATE users SET role = 'Faculty', allowed_menus = ? WHERE id = ?", [
+          JSON.stringify(['faculty']),
+          row.id,
+        ]);
+      }
+    },
+  },
+  {
+    id: '014_cast_classrooms',
+    async up(conn) {
+      /* The classrooms an admin plans lessons in, as the campus writes them on the door. Until now the
+         only rooms to choose from were the registered displays, so a real classroom like "575" could
+         only be typed fresh every single time. This is the list the admin builds by typing, plus what a
+         timetable sheet brings in — deliberately NOT a copy of the display list. */
+      await conn.query(`CREATE TABLE IF NOT EXISTS cast_classrooms (
+        id VARCHAR(64) NOT NULL PRIMARY KEY,
+        name VARCHAR(120) NOT NULL,
+        room_key VARCHAR(120) NOT NULL,
+        source VARCHAR(20) NOT NULL DEFAULT 'manual',
+        screen_id VARCHAR(64) NULL,
+        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+        created_by VARCHAR(64) NULL,
+        UNIQUE KEY uniq_cast_classroom_key (room_key),
+        KEY cast_classroom_screen (screen_id)
+      ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`);
+    },
+  },
+  {
+    id: '015_cast_classroom_collation',
+    async up(conn) {
+      /* 014 created the table with the server's default collation (utf8mb4_general_ci on most XAMPP
+         installs) while every other table here is utf8mb4_unicode_ci. Comparing room_key with
+         timetable_entries.room_label then fails with "Illegal mix of collations", which broke the
+         classroom list the moment a room was matched against timetable slots. Convert the table. */
+      await conn.query(`ALTER TABLE cast_classrooms CONVERT TO CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci`);
+    },
+  },
 ];
 
 export async function runMigrations() {

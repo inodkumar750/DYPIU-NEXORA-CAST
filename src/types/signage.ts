@@ -12,6 +12,8 @@ export type PageRoute =
   | 'reports'
   | 'users'
   | 'settings'
+  | 'smartcast'
+  | 'faculty'
   | 'player';
 
 export type MediaCategory =
@@ -144,7 +146,9 @@ export type UserRole =
   | 'Super Administrator'
   | 'IT Administrator'
   | 'Content Manager'
-  | 'Monitoring User';
+  | 'Monitoring User'
+  /** A teacher. Opens the Faculty Portal only - never the signage console. */
+  | 'Faculty';
 
 export type UserStatus = 'Active' | 'Invited' | 'Suspended';
 

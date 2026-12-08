@@ -1,0 +1,45 @@
+{
+  "name": "Nexora Faculty Portal",
+  "short_name": "Faculty Portal",
+  "description": "Today's timetable and one-button screen casting to the classroom display.",
+  "id": "nexora-faculty-portal",
+  "start_url": "/?portal=1",
+  "scope": "/",
+  "display": "standalone",
+  "display_override": ["window-controls-overlay", "standalone", "minimal-ui"],
+  "background_color": "#F6F3FA",
+  "theme_color": "#290044",
+  "orientation": "any",
+  "icons": [
+    {
+      "src": "/nexora-appicon-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/nexora-appicon-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "maskable"
+    },
+    {
+      "src": "/nexora-appicon-192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/dypiu-emblem.png",
+      "sizes": "397x426",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/dypiu-logo.png",
+      "sizes": "654x844",
+      "type": "image/png",
+      "purpose": "any"
+    }
+  ]
+}

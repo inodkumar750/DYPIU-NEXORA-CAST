@@ -11,6 +11,10 @@ android-tv-app/local.properties
 android-tv-app/CampusCast-TV.apk
 
 server/.auth-secret
+# this server's Web Push identity: deleting it invalidates every browser subscription
+server/.vapid.json
+# local https key pair for screen sharing on the LAN IP — the private key never leaves this machine
+server/certs/
 server/uploads/
 *.tmp
 

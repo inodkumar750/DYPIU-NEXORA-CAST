@@ -4,6 +4,9 @@ import { deriveConnection } from '../utils/heartbeat.js';
 import { zonedNow } from '../utils/schedule.js';
 import { getSettings } from './serializers.js';
 import { logActivity } from './audit.js';
+import { tickLectures, tidyCastSessions } from './castCore.js';
+import { sessionAlive, stopCastOnReceiver } from './castSignaling.js';
+import { registerCastReminderChannels } from './castNotify.js';
 
 const offlineSince = new Map(); // screenId -> ms when first seen offline
 const alerted = new Set(); // screenIds already alerted
@@ -72,13 +75,22 @@ export async function pruneOldData() {
 
 export function startBackgroundJobs() {
   const safe = (name, fn) => () => fn().catch((err) => console.warn(`[${name}]`, err.message));
+  registerCastReminderChannels();
   const timers = [
     setInterval(safe('sweepScreens', sweepScreens), 15_000),
     setInterval(safe('campaignStatus', refreshCampaignStatuses), 60_000),
     setInterval(safe('prune', pruneOldData), 6 * 3600_000),
+    setInterval(safe('lectures', tickLectures), 30_000),
+    setInterval(
+      safe('castSessions', () =>
+        tidyCastSessions(sessionAlive, (r) => stopCastOnReceiver(r.screen_id, r.id, 'connection lost'))
+      ),
+      45_000
+    ),
   ];
   timers.forEach((t) => t.unref?.());
   safe('campaignStatus', refreshCampaignStatuses)();
   safe('sweepScreens', sweepScreens)();
+  safe('lectures', tickLectures)();
   return () => timers.forEach(clearInterval);
 }

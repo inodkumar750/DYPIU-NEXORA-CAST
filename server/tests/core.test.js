@@ -32,6 +32,23 @@ test('allowed menus: unknown keys are dropped, role defaults apply', () => {
   assert.deepEqual(auth.parseAllowedMenus(['media', 'hack'], 'Monitoring User'), ['media']);
   assert.deepEqual(auth.parseAllowedMenus(null, 'Monitoring User'), ['dashboard', 'monitoring', 'reports']);
   assert.deepEqual(auth.parseAllowedMenus('["screens"]', 'Content Manager'), ['screens']);
+  // A teacher must land on the portal alone - never on the signage console.
+  assert.deepEqual(auth.parseAllowedMenus(null, 'Faculty'), ['faculty']);
+  assert.ok(auth.ROLES.includes('Faculty'));
+});
+
+test('console access: a portal-only account may not read signage data', () => {
+  // A teacher (menus = faculty only) is refused the console, however it is worded.
+  assert.equal(auth.hasConsoleAccess({ role: 'Faculty', menus: ['faculty'] }), false);
+  assert.equal(auth.hasConsoleAccess({ role: 'Faculty', allowed_menus: '["faculty"]' }), false);
+  assert.equal(auth.hasConsoleAccess({ role: 'Monitoring User', allowed_menus: '["faculty"]' }), false);
+  // Every console role keeps what it has today.
+  assert.equal(auth.hasConsoleAccess({ role: 'Monitoring User', menus: ['dashboard', 'monitoring'] }), true);
+  assert.equal(auth.hasConsoleAccess({ role: 'Content Manager', menus: ['media'] }), true);
+  assert.equal(auth.hasConsoleAccess({ role: 'IT Administrator', menus: ['screens'] }), true);
+  assert.equal(auth.hasConsoleAccess({ role: 'Super Administrator', menus: [] }), true);
+  assert.equal(auth.hasConsoleAccess(null), false);
+  assert.ok(!auth.CONSOLE_MENUS.includes('faculty'));
 });
 
 test('device keys are stable per screen and not interchangeable', () => {

@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  Only needed when IDENTITY is set in build-mac.sh (a real Developer ID signature).
+  The app is not sandboxed: it opens a browser and writes one small file in its own folder inside the
+  user's Library, which a sandbox would block. Nothing here grants network server access beyond the
+  loopback listener it needs for reminders.
+-->
+<plist version="1.0">
+<dict>
+  <key>com.apple.security.network.client</key>
+  <true/>
+  <key>com.apple.security.network.server</key>
+  <true/>
+  <key>com.apple.security.cs.disable-library-validation</key>
+  <false/>
+</dict>
+</plist>

@@ -23,6 +23,9 @@ import {
 } from 'lucide-react';
 import { Campaign, MediaAsset, Playlist, ScreenDevice, ScreenGroup } from '../types/signage';
 import { API_BASE, formatMediaUrl, getAuthToken, getDeviceKey } from '../api/signageApi';
+import { getCastingConfigAsDevice } from '../api/castingApi';
+import { useTvReceiver } from '../cast/tvReceiver';
+import { CastReceiverOverlay } from '../components/smartcast/CastReceiverOverlay';
 import { resolveActiveCampaignForScreen } from '../utils/campaignSchedule';
 
 // Software blur backdrop: shrink the picture to a postage stamp, then stretch it
@@ -343,6 +346,34 @@ export const TvPlayerPage: React.FC<TvPlayerPageProps> = ({
   const [slideProgress, setSlideProgress] = useState(0);
   const [nowTick, setNowTick] = useState<Date>(() => new Date());
 
+  // Smart Cast receiver. A TV listens on the cast channel only when it is a real player
+  // (its own device key, not an admin previewing a screen) and the admin switched casting
+  // on for this display. The flag is re-read every 20 s so switching it off takes effect
+  // without restarting the player.
+  const [castReceiverOn, setCastReceiverOn] = useState(false);
+  useEffect(() => {
+    const id = selectedScreenId;
+    const realPlayer = !getAuthToken() || isKioskMode || isCastMode;
+    if (!id || !realPlayer) {
+      setCastReceiverOn(false);
+      return;
+    }
+    let gone = false;
+    const check = () =>
+      getCastingConfigAsDevice(id)
+        .then((c) => {
+          if (!gone) setCastReceiverOn(c.castingEnabled);
+        })
+        .catch(() => undefined);
+    check();
+    const timer = window.setInterval(check, 20_000);
+    return () => {
+      gone = true;
+      window.clearInterval(timer);
+    };
+  }, [selectedScreenId, isKioskMode, isCastMode]);
+  const castReceiver = useTvReceiver({ screenId: castReceiverOn ? selectedScreenId : '', enabled: castReceiverOn });
+
   // Real-time live records polled from MySQL backend
   const [liveScreens, setLiveScreens] = useState<ScreenDevice[] | null>(null);
   const [livePlaylists, setLivePlaylists] = useState<Playlist[] | null>(null);
@@ -352,6 +383,18 @@ export const TvPlayerPage: React.FC<TvPlayerPageProps> = ({
 
   const controlsTimeoutRef = useRef<number | null>(null);
   const videoRef = useRef<HTMLVideoElement>(null);
+  // While a cast is on the screen the scheduled media stays paused, so the classroom
+  // never hears two sources at once. It resumes when the session ends.
+  useEffect(() => {
+    if (!castReceiverOn) return;
+    const el = videoRef.current;
+    if (!el) return;
+    if (castReceiver.state.status === 'receiving' || castReceiver.state.status === 'waiting') {
+      if (!el.paused) el.pause();
+    } else if (el.paused && el.src) {
+      el.play().catch(() => undefined);
+    }
+  }, [castReceiverOn, castReceiver.state.status]);
   const logoTapCountRef = useRef<number>(0);
   const logoTapTimerRef = useRef<number | null>(null);
   const tickerSyncPauseUntilRef = useRef<number>(0);
@@ -1197,6 +1240,15 @@ export const TvPlayerPage: React.FC<TvPlayerPageProps> = ({
         <div className="absolute top-6 left-1/2 -translate-x-1/2 z-50 bg-[#290044]/95 border border-[#EEE3B0]/50 text-[#EEE3B0] px-4 py-2.5 rounded-xl text-xs font-medium shadow-xl max-w-md text-center">
           {castHint}
         </div>
+      )}
+
+      {/* Smart Cast receiver: Ready to Cast / Waiting / Connecting / Receiving / Lost / Ended */}
+      {castReceiverOn && (
+        <CastReceiverOverlay
+          state={castReceiver.state}
+          videoRef={castReceiver.videoRef}
+          screenName={activeScreen?.name}
+        />
       )}
 
       {/* Floating Header Controls (Hidden in Kiosk Mode; Appears on Hover / Tap otherwise) */}

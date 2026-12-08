@@ -1,5 +1,6 @@
 import { pool } from '../db.js';
 import {
+  hasConsoleAccess,
   parseAllowedMenus,
   verifyDeviceKey,
   verifySessionToken,
@@ -63,6 +64,17 @@ export const requireMenu =
     }
     next(forbidden());
   };
+
+/**
+ * Server-side RBAC for the signage console as a whole: the caller must hold at least one console
+ * menu. Mounted on the console routers so a faculty account (portal only) cannot read screens,
+ * media, users, … straight from the API either — hiding the menu in the UI is not enough.
+ */
+export const requireConsoleAccess = (req, res, next) => {
+  if (!req.user) return next(new HttpError(401, 'Please sign in to continue.'));
+  if (hasConsoleAccess(req.user)) return next();
+  next(forbidden());
+};
 
 export const requireRole =
   (...roles) =>

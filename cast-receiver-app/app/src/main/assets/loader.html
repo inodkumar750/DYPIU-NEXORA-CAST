@@ -1,0 +1,155 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <!-- Lay the page out 1920 CSS px wide on every TV (what the webOS TVs give the OS screen), whatever the Android density is -->
+  <meta name="viewport" content="width=1920">
+  <title>DYPIU OS</title>
+  <style>
+    /* Android twin of the webOS loader (webos-app/app/index.html). It hosts the real DYPIU OS screen, which is
+       served by the campus server, plus the NEXORA signage player, and talks to the native app through DypiuAndroid.
+       Keep this file small and stable: everything visible lives on the server. */
+    * { margin: 0; padding: 0; box-sizing: border-box; }
+    html, body { width: 100vw; height: 100vh; overflow: hidden; background: #0B0712; color: #fff; font-family: Roboto, 'Segoe UI', Arial, sans-serif; }
+    iframe { position: fixed; top: 0; left: 0; width: 100%; height: 100%; border: 0; display: none; background: #0B0712; }
+    #player { background: #000; }
+    body.v-os #os { display: block; }
+    body.v-signage #player { display: block; }
+    #fb { position: fixed; top: 0; left: 0; right: 0; bottom: 0; display: none; align-items: center; justify-content: center; text-align: center; background: #0B0712; z-index: 5; }
+    body.v-fallback #fb { display: flex; }
+    #fb h1 { font-size: 44px; letter-spacing: 4px; }
+    #fb p { font-size: 22px; color: rgba(255,255,255,.65); margin-top: 14px; line-height: 1.6; }
+    #fb .hint { font-size: 18px; color: rgba(255,255,255,.4); margin-top: 28px; }
+  </style>
+</head>
+<body class="v-fallback">
+  <iframe id="os" allow="autoplay; fullscreen"></iframe>
+  <iframe id="player" allow="autoplay; fullscreen"></iframe>
+  <div id="fb">
+    <div>
+      <h1>DYPIU OS</h1>
+      <p id="fbMsg">Starting…</p>
+      <div class="hint">OK: try again now &nbsp;·&nbsp; MENU: server and screen setup</div>
+    </div>
+  </div>
+
+  <script>
+    var LOADER_VERSION = '1.0';
+    var A = window.DypiuAndroid;
+    var info = {};
+    try { info = JSON.parse(A.getInfo()); } catch (e) {}
+    var tok = '';                                   // set by the native app after this page loads; frames from the server never see it
+    function $(id) { return document.getElementById(id); }
+    function server() { return String(info.server || '').replace(/\/+$/, ''); }
+    function serverOrigin() { var a = document.createElement('a'); a.href = server(); return a.protocol + '//' + a.host; }
+
+    var view = 'fallback';                          // 'os' | 'signage' | 'fallback'
+    var pairing = false, osReady = false, osTimer = null, retryTimer = null;
+    var paired = !!info.screen || window.localStorage.getItem('dypiu_paired') === '1';
+    var pendingUpdate = false;
+
+    // ── Talking to the hosted OS screen ──
+    function toOs(m) { m.type = 'dypiu-os-loader'; try { $('os').contentWindow.postMessage(m, serverOrigin()); } catch (e) {} }
+    function sendState() {
+      toOs({ event: 'state', server: server(), screen: info.screen || '', screenName: window.localStorage.getItem('dypiu_screen_name') || '',
+        paired: paired, loaderVersion: info.versionName || LOADER_VERSION, platform: 'android', updateLog: info.updateLog || '' });
+    }
+    function sendApps() { var l = []; try { l = JSON.parse(A.listApps()); } catch (e) {} toOs({ event: 'apps', list: l }); }
+
+    function setView(v) {
+      view = v; document.body.className = 'v-' + v;
+      try { if (v === 'os') $('os').contentWindow.focus(); else if (v === 'signage') $('player').contentWindow.focus(); } catch (e) {}
+    }
+
+    // ── Views ──
+    function playerSrc() {
+      var url = server() + '/tv?kiosk=1&ticker=1&embedded=1';
+      if (info.screen) url += '&tv=' + encodeURIComponent(info.screen);
+      if (info.key) url += '&key=' + encodeURIComponent(info.key);
+      return url;
+    }
+    function showSignage(srcOverride) {
+      toOs({ event: 'hide' });
+      var p = $('player'), want = srcOverride || playerSrc();
+      if (p.getAttribute('data-src') !== want) { p.setAttribute('data-src', want); p.src = want; }
+      setView('signage');
+    }
+    function showHome() {
+      var p = $('player'); p.removeAttribute('data-src'); p.src = 'about:blank';          // nothing runs behind the home screen
+      if (!osReady) { loadOs(false); return; }
+      setView('os'); toOs({ event: 'show' }); sendState(); sendApps();
+    }
+
+    var fbMsg = function (t) { $('fbMsg').innerHTML = t; };
+    function loadOs(boot) {
+      osReady = false; clearTimeout(osTimer);
+      fbMsg('Starting DYPIU OS…<br>' + server());
+      if (view !== 'signage') setView('fallback');
+      $('os').src = server() + '/os/?platform=android&' + (boot ? 'boot=1&' : '') + 'app=' + (info.versionName || LOADER_VERSION) + '&t=' + new Date().getTime();
+      osTimer = setTimeout(function () {
+        if (osReady) return;
+        fbMsg('Cannot reach the campus server.<br>' + server() + '<br>Retrying automatically…');
+        if (view !== 'signage') setView('fallback');
+        clearTimeout(retryTimer); retryTimer = setTimeout(function () { loadOs(boot); }, 30000);
+      }, 12000);
+    }
+
+    // ── Messages: hosted OS screen and signage page ──
+    window.addEventListener('message', function (e) {
+      var m = e.data; if (!m) return;
+      if (e.origin !== serverOrigin()) return;       // only our own server may talk to the loader
+      if (m.type === 'dypiu-os' && m.cmd) {           // commands from the OS screen
+        if (m.cmd === 'os-ready') { osReady = true; clearTimeout(osTimer); clearTimeout(retryTimer); if (view === 'fallback') setView('os'); sendState(); sendApps(); }
+        else if (m.cmd === 'getState') { sendState(); sendApps(); }
+        else if (m.cmd === 'launch') A.launch(tok, String(m.id));
+        else if (m.cmd === 'checkUpdate') A.checkUpdate(tok);
+        else if (m.cmd === 'installUpdate') { if (pendingUpdate) A.installUpdate(tok); else A.checkAndInstall(tok); }
+        else if (m.cmd === 'signage') showSignage();
+        else if (m.cmd === 'repair') {
+          A.clearPairing(tok); info.screen = ''; info.key = ''; paired = false;
+          window.localStorage.setItem('dypiu_paired', '0'); window.localStorage.removeItem('dypiu_screen_name');
+          showSignage(server() + '/tv?kiosk=1&ticker=1&embedded=1&pair=1');
+        }
+        else if (m.cmd === 'setServer' && /^https?:\/\/[^\s]+$/i.test(String(m.url))) A.setServer(tok, String(m.url));
+        else if (m.cmd === 'reload') A.reload(tok);
+        else if (m.cmd === 'lgHome') A.openSettings(tok);
+        return;
+      }
+      if (m.type !== 'dypiu-os') return;
+      if (m.event === 'ready') {                      // signage page events
+        pairing = false; paired = true; window.localStorage.setItem('dypiu_paired', '1');
+        if (m.screenName) window.localStorage.setItem('dypiu_screen_name', m.screenName);
+      } else if (m.event === 'pairing') {
+        pairing = true; paired = false; window.localStorage.setItem('dypiu_paired', '0');
+      } else if (m.event === 'key') {
+        if (pairing) return;                          // the pairing code stays on screen
+        if (view === 'signage') { showHome(); if (m.code === 405) toOs({ event: 'staff' }); }
+      }
+    });
+
+    // ── Events from the native app (remote keys that the web page never sees, update progress, launch results) ──
+    window.DypiuNative = {
+      setToken: function (t) { tok = t; },
+      emit: function (m) {
+        if (!m) return;
+        if (m.event === 'key') {                      // BACK / yellow / MENU-like keys
+          if (view === 'signage') { if (!pairing) { showHome(); if (m.code === 405) toOs({ event: 'staff' }); } }
+          else if (view === 'os') toOs(m);
+          else if (view === 'fallback' && m.code === 13) { clearTimeout(retryTimer); loadOs(false); }
+          return;
+        }
+        if (m.event === 'update') { if (m.state === 'available') pendingUpdate = true; if (m.state === 'uptodate' || m.state === 'error') pendingUpdate = false; }
+        toOs(m);
+      }
+    };
+    document.addEventListener('keydown', function (e) {
+      if (view === 'fallback' && e.keyCode === 13) { clearTimeout(retryTimer); loadOs(false); }
+    });
+
+    // ── Start ──
+    if (!server()) { fbMsg('No server address yet.<br>Press MENU to enter the server address and screen.'); }
+    else if (!paired) { showSignage(); }              // a new TV goes straight to the pairing code
+    else { loadOs(true); }                            // cold start: the OS screen plays the boot video, then home, then signage
+  </script>
+</body>
+</html>

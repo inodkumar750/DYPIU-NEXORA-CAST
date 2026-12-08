@@ -18,6 +18,8 @@ import { getOsConfig, publicOsConfig } from '../services/osConfig.js';
 import { listLiveNotices } from '../services/notices.js';
 import { getUnisyncEvents } from '../services/unisyncEvents.js';
 import { getSettings, listCampaigns, listGroups, listMedia, listPlaylists, listScreens } from '../services/serializers.js';
+import { parseCastingReport, zonedNowSql } from '../services/castCore.js';
+import { pushReceiverState } from '../services/castSignaling.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const router = Router();
@@ -393,6 +395,66 @@ router.get(
     const serverNowMs = Date.now();
     if (req.query.v === version) return res.json({ success: true, unchanged: true, version, serverNowMs });
     res.json({ success: true, version, serverNowMs, data: { screens, playlists, media, campaigns, groups, settings } });
+  })
+);
+
+/** Smart Cast: what this display must know about casting (opt-in flag + its own last report). */
+router.get(
+  '/:screenId/casting-config',
+  deviceAuth,
+  asyncHandler(async (req, res) => {
+    const [rows] = await pool.query('SELECT casting_enabled, casting_report FROM screens WHERE id=? AND is_active=1', [req.params.screenId]);
+    if (rows.length === 0) throw notFound('Screen not registered');
+    res.json({
+      success: true,
+      castingEnabled: Boolean(rows[0].casting_enabled),
+      report: parseCastingReport(rows[0].casting_report),
+      wsPath: '/ws/cast',
+      serverNowMs: Date.now(),
+    });
+  })
+);
+
+/** Smart Cast capability report (HTTP fallback for players that cannot hold a WebSocket). */
+router.post(
+  '/:screenId/casting-report',
+  deviceAuth,
+  asyncHandler(async (req, res) => {
+    const webrtc = Boolean(req.body?.webrtc);
+    const receiver = String(req.body?.receiver || 'browser').slice(0, 30);
+    await pool.query('UPDATE screens SET casting_report=? WHERE id=? AND is_active=1', [
+      JSON.stringify({ webrtc, receiver, at: zonedNowSql() }),
+      req.params.screenId,
+    ]);
+    res.json({ success: true });
+  })
+);
+
+/**
+ * Smart Cast session progress from a receiver that has no WebSocket (HTTP fallback).
+ * Only the display that owns the session may report for it; the presenter is told over
+ * the signaling socket when one is open.
+ */
+router.patch(
+  '/:screenId/casting-session/:sessionId',
+  deviceAuth,
+  asyncHandler(async (req, res) => {
+    const allowed = ['Connecting', 'Live', 'Ended', 'Failed'];
+    const status = String(req.body?.status || '');
+    if (!allowed.includes(status)) throw new HttpError(400, 'status must be Connecting, Live, Ended or Failed');
+    const reason = String(req.body?.reason || '').slice(0, 120);
+    const { sessionId } = req.params;
+    const [done] = await pool.query(
+      `UPDATE cast_sessions SET status=?, end_reason=?
+       WHERE id=? AND screen_id=? AND status IN ('Waiting','Connecting','Live','Ended','Failed')`,
+      [status, reason, sessionId, req.params.screenId]
+    );
+    if (!done.changedRows) {
+      const [rows] = await pool.query('SELECT id FROM cast_sessions WHERE id=? AND screen_id=?', [sessionId, req.params.screenId]);
+      if (rows.length === 0) throw notFound('Cast session not found for this display');
+    }
+    await pushReceiverState(sessionId, status, reason);
+    res.json({ success: true });
   })
 );
 

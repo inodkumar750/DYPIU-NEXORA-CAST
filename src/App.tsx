@@ -80,6 +80,9 @@ import { SettingsPage } from './pages/SettingsPage';
 import { TvPlayerPage } from './pages/TvPlayerPage';
 import { LoginPage } from './pages/LoginPage';
 import { TvPairingPage } from './pages/TvPairingPage';
+import { SmartCastPage } from './pages/SmartCastPage';
+import { FacultyPortalPage } from './pages/FacultyPortalPage';
+import { FacultyPortalHeader } from './components/smartcast/FacultyPortalHeader';
 
 export default function App() {
   const urlParams =
@@ -95,7 +98,12 @@ export default function App() {
       window.location.search.includes('kiosk') ||
       window.location.search.includes('cast') ||
       window.location.pathname.includes('player'));
-  const [activeRoute, setActiveRoute] = useState<PageRoute>(isPlayerUrl ? 'player' : 'dashboard');
+  // ?portal=1 is the installed Faculty Portal app's start URL (see public/faculty.webmanifest):
+  // a faculty member who clicks their desktop icon lands on their own timetable, not the CMS.
+  const isPortalUrl = typeof window !== 'undefined' && urlParams?.get('portal') === '1';
+  const [activeRoute, setActiveRoute] = useState<PageRoute>(
+    isPlayerUrl ? 'player' : isPortalUrl ? 'faculty' : 'dashboard'
+  );
   // A kiosk TV remembers the screen it was paired with; with none (or ?pair=1) it shows a pairing code instead.
   const storedScreenId = (() => {
     try {
@@ -138,6 +146,27 @@ export default function App() {
       return null;
     }
   });
+
+  // The Faculty Portal as its own window (no admin sidebar, no console):
+  //  - ?portal=1 -> the start URL of the Nexora desktop app and the faculty desktop icon;
+  //  - an account allowed nothing but "Faculty Portal" -> gets the portal on any URL, so a teacher
+  //    can never land in the signage console by typing the address.
+  // An admin who is allowed more than that can step out to the console (see FacultyPortalHeader).
+  const [portalExited, setPortalExited] = useState(false);
+  const portalRequested = React.useMemo<boolean>(() => {
+    if (portalExited) return false;
+    if (isPortalUrl) return true;
+    if (!authUser) return false;
+    const menus = getEffectiveMenus(authUser.role, authUser.allowedMenus);
+    return menus.length === 1 && menus[0] === 'faculty';
+  }, [authUser, portalExited]);
+  // ...and only when this account may actually use it: someone whose menus do not include the Faculty
+  // Portal (an admin opening ?portal=1 out of curiosity) gets the console they really have, instead
+  // of a blank page. The login screen uses portalRequested, which is known before there is a user.
+  const portalMode = React.useMemo<boolean>(() => {
+    if (!portalRequested || !authUser) return false;
+    return getEffectiveMenus(authUser.role, authUser.allowedMenus).includes('faculty');
+  }, [portalRequested, authUser]);
 
   // Domain State — starts empty and is filled from the API; empty means "nothing on record yet".
   const [mediaAssets, setMediaAssets] = useState<MediaAsset[]>(EMPTY_MEDIA_ASSETS);
@@ -200,7 +229,9 @@ export default function App() {
 
   // Load live records from the MySQL backend (requires a signed-in session; TV player URLs load their own feed)
   const reloadAll = useCallback(async () => {
-    if (isPlayerUrl) return;
+    // The portal window loads its own timetable data; the console records below are not this
+    // account's to read (and pulling them would only produce a row of permission errors).
+    if (isPlayerUrl || portalMode) return;
     {
       try {
         const [
@@ -742,7 +773,7 @@ export default function App() {
       window.localStorage.setItem('campuscast_auth_user', JSON.stringify(user));
     }
     const menus = getEffectiveMenus(user.role, user.allowedMenus);
-    setActiveRoute(menus[0] || 'dashboard');
+    setActiveRoute(portalRequested && menus.includes('faculty') ? 'faculty' : menus[0] || 'dashboard');
     getUsers()
       .then((fresh) => {
         if (Array.isArray(fresh) && fresh.length > 0) setUsers(fresh);
@@ -837,11 +868,11 @@ export default function App() {
 
   // Poll live screen heartbeats & TV ON/OFF state every 5s in Dashboard / Monitoring / Screen Management
   useEffect(() => {
-    if (!authUser || activeRoute === 'player') return;
+    if (!authUser || activeRoute === 'player' || portalMode) return;
     refreshScreensLive();
     const timer = window.setInterval(refreshScreensLive, 5000);
     return () => window.clearInterval(timer);
-  }, [authUser, activeRoute, refreshScreensLive]);
+  }, [authUser, activeRoute, portalMode, refreshScreensLive]);
 
   const allowedMenus = React.useMemo<PageRoute[]>(
     () => (authUser ? getEffectiveMenus(authUser.role, authUser.allowedMenus) : []),
@@ -850,10 +881,15 @@ export default function App() {
 
   useEffect(() => {
     if (!authUser || activeRoute === 'player') return;
+    // In the portal window the timetable is the only page there is.
+    if (portalMode) {
+      if (activeRoute !== 'faculty') setActiveRoute('faculty');
+      return;
+    }
     if (allowedMenus.length > 0 && !allowedMenus.includes(activeRoute)) {
       setActiveRoute(allowedMenus[0]);
     }
-  }, [authUser, activeRoute, allowedMenus]);
+  }, [authUser, activeRoute, allowedMenus, portalMode]);
 
   const navigateGuarded = useCallback(
     (route: PageRoute) => {
@@ -966,12 +1002,48 @@ export default function App() {
         <LoginPage
           onLoginSuccess={handleLoginSuccess}
           onOpenTvMode={() => setActiveRoute('player')}
+          portalMode={portalRequested}
         />
         <ToastContainer
           toasts={toasts}
           onDismiss={(id) => setToasts((prev) => prev.filter((t) => t.id !== id))}
         />
       </>
+    );
+  }
+
+  // The Faculty Portal window (?portal=1, which is what the Nexora desktop app opens, and any account
+  // allowed only the Faculty Portal): their own timetable and the cast button, with no admin sidebar,
+  // no console header and no console data behind it.
+  if (portalMode) {
+    return (
+      <div className="min-h-screen flex flex-col bg-[#FAF8FC] text-[#1A1025]">
+        <FacultyPortalHeader
+          user={authUser}
+          onLogout={() => {
+            setPortalExited(false);
+            handleLogout('You have signed out cleanly.');
+          }}
+          onOpenAdminConsole={
+            allowedMenus.length > 1
+              ? () => {
+                  setPortalExited(true);
+                  if (typeof window !== 'undefined' && window.location.search) {
+                    window.history.replaceState({}, '', window.location.pathname);
+                  }
+                  setActiveRoute(allowedMenus.find((m) => m !== 'faculty') || 'dashboard');
+                }
+              : undefined
+          }
+        />
+        <main className="flex-1 p-4 sm:p-6 max-w-[1180px] w-full mx-auto">
+          <FacultyPortalPage pushToast={pushToast} />
+        </main>
+        <ToastContainer
+          toasts={toasts}
+          onDismiss={(id) => setToasts((prev) => prev.filter((t) => t.id !== id))}
+        />
+      </div>
     );
   }
 
@@ -1125,6 +1197,7 @@ export default function App() {
               mediaAssets={mediaAssets}
               campusBuildings={campusBuildings}
               onSimulateReconnect={handleSimulateReconnect}
+              pushToast={pushToast}
               onPollHeartbeats={async () => {
                 await refreshScreensLive();
                 pushToast('Refreshed live TV heartbeats from MySQL.', 'success');
@@ -1171,6 +1244,14 @@ export default function App() {
               settings={settings}
               onSaveSettings={handleSaveSettings}
             />
+          )}
+
+          {activeRoute === 'smartcast' && allowedMenus.includes('smartcast') && (
+            <SmartCastPage pushToast={pushToast} />
+          )}
+
+          {activeRoute === 'faculty' && allowedMenus.includes('faculty') && (
+            <FacultyPortalPage pushToast={pushToast} />
           )}
         </main>
       </div>

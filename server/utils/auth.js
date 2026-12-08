@@ -4,7 +4,7 @@ import { config } from '../config.js';
 
 const scrypt = promisify(crypto.scrypt);
 
-export const ROLES = ['Super Administrator', 'IT Administrator', 'Content Manager', 'Monitoring User'];
+export const ROLES = ['Super Administrator', 'IT Administrator', 'Content Manager', 'Monitoring User', 'Faculty'];
 
 export const ALL_MENUS = [
   'dashboard',
@@ -20,16 +20,31 @@ export const ALL_MENUS = [
   'reports',
   'users',
   'settings',
+  'smartcast',
+  'faculty',
 ];
 
 export const DEFAULT_MENUS_BY_ROLE = {
   'Super Administrator': ALL_MENUS,
-  'IT Administrator': ['dashboard', 'screens', 'groups', 'publishing', 'monitoring', 'control', 'notifications', 'reports', 'settings'],
+  'IT Administrator': ['dashboard', 'screens', 'groups', 'publishing', 'monitoring', 'control', 'notifications', 'reports', 'settings', 'smartcast'],
   'Content Manager': ['dashboard', 'media', 'playlists', 'campaigns', 'publishing', 'notifications'],
   'Monitoring User': ['dashboard', 'monitoring', 'reports'],
+  // A teacher: the Faculty Portal and nothing else. Every signage route is gated by its own menu
+  // (requireMenu), so with only 'faculty' they cannot read or change any console data.
+  Faculty: ['faculty'],
 };
 
 export const MIN_PASSWORD_LENGTH = 8;
+
+/**
+ * Menus that belong to the signage console (everything except the faculty portal).
+ * A portal-only account — role Faculty, or any account whose menus are only 'faculty' — must not
+ * be able to read console data even by calling the API directly, so the console routers check for
+ * at least one of these. It is one list rather than a menu per router on purpose: the console
+ * screens legitimately read each other (a playlist assigns screens, a campaign targets groups), so
+ * gating each area separately would lock out roles that work across them today.
+ */
+export const CONSOLE_MENUS = ALL_MENUS.filter((m) => m !== 'faculty');
 
 export function parseAllowedMenus(rawMenus, role) {
   // A Super Administrator always sees every menu, including ones added after the account was created.
@@ -51,6 +66,19 @@ export function parseAllowedMenus(rawMenus, role) {
     if (clean.length > 0) return clean;
   }
   return DEFAULT_MENUS_BY_ROLE[role] || ['dashboard'];
+}
+
+/**
+ * True when the account may reach the signage console at all. A portal-only account (role Faculty,
+ * or menus = ['faculty']) gets false, so the console routers answer 403 instead of leaking screens,
+ * media, users or settings to a teacher who calls the API directly.
+ */
+export function hasConsoleAccess(user) {
+  if (!user) return false;
+  if (user.role === 'Super Administrator') return true;
+  // req.user from the auth middleware already carries parsed menus; a raw DB row does not.
+  const menus = Array.isArray(user.menus) ? user.menus : parseAllowedMenus(user.allowed_menus, user.role);
+  return menus.some((m) => CONSOLE_MENUS.includes(m));
 }
 
 /** Hash format: scrypt:<salt-hex>:<derived-hex> (async, does not block the event loop). */

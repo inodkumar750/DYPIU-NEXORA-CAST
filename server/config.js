@@ -41,6 +41,8 @@ function loadAuthSecret() {
 
 export const config = {
   port: intEnv('PORT', 5000),
+  // Second, secure listener (see server/index.js). 0 disables it.
+  httpsPort: intEnv('CAMPUSCAST_HTTPS_PORT', 5443),
   isProd: process.env.NODE_ENV === 'production',
   authSecret: loadAuthSecret(),
   sessionHours: intEnv('CAMPUSCAST_SESSION_HOURS', 12),
@@ -51,11 +53,34 @@ export const config = {
     .map((s) => s.trim())
     .filter(Boolean),
   requireDeviceKey: process.env.CAMPUSCAST_REQUIRE_DEVICE_KEY === '1',
+  // Smart Cast: on a normal LAN no STUN/TURN is needed (hosts discover each other directly).
+  // Set CAMPUSCAST_CAST_STUN_URL (e.g. stun:stun.l.google.com:19302) only if displays sit on another subnet.
+  castStunUrl: (process.env.CAMPUSCAST_CAST_STUN_URL || process.env.CAST_STUN_URL || '').trim(),
   heartbeatOfflineSeconds: intEnv('CAMPUSCAST_HEARTBEAT_OFFLINE_SECONDS', 60),
   // 0 (default) = no size limit: every media file goes to the server disk in full (set the env var to re-cap).
   maxImageMb: intEnv('CAMPUSCAST_MAX_IMAGE_MB', 0),
   maxVideoMb: intEnv('CAMPUSCAST_MAX_VIDEO_MB', 0),
   alertWebhookUrl: (process.env.CAMPUSCAST_ALERT_WEBHOOK_URL || '').trim(),
+  // Smart Cast reminders: how long before a lecture the faculty (and the classroom TV) are alerted.
+  reminderLeadMinutes: intEnv('CAMPUSCAST_REMINDER_LEAD_MINUTES', 10),
+  // A reminder one time only is a reminder nobody hears: the point of the lead time is that the teacher
+  // is still walking to the room or still opening the laptop. So the reminder comes again on this
+  // cadence until the class is actually being cast — and stops the second a cast session opens.
+  // E-mail stays a single message (repeating mail is spam); this drives the push + on-screen nagging.
+  reminderRepeatMinutes: intEnv('CAMPUSCAST_REMINDER_REPEAT_MINUTES', 2),
+  // E-mail reminders. Nothing is sent until a real SMTP server is configured; the app says so
+  // instead of pretending. SMTP_HOST + SMTP_USER + SMTP_PASS are the minimum.
+  smtp: {
+    host: (process.env.SMTP_HOST || '').trim(),
+    port: intEnv('SMTP_PORT', 587),
+    secure: ['1', 'true', 'yes'].includes((process.env.SMTP_SECURE || '').toLowerCase()),
+    user: (process.env.SMTP_USER || '').trim(),
+    pass: process.env.SMTP_PASS || '',
+    from: (process.env.SMTP_FROM || process.env.SMTP_USER || '').trim(),
+  },
+  // Web Push (VAPID). Keys are generated once into server/.vapid.json (or set by env);
+  // the library itself is optional — see services/pushCore.js.
+  pushSubject: (process.env.VAPID_SUBJECT || 'mailto:smartcast@dypiu.ac.in').trim(),
   // UniSync (college events portal). Set UNISYNC_URL to an empty string to hide events on the TV home screen.
   unisyncUrl: (process.env.UNISYNC_URL ?? 'https://unisync.dypiu.ac.in').trim().replace(/\/+$/, ''),
   bootstrapPassword: process.env.CAMPUSCAST_BOOTSTRAP_PASSWORD || '',

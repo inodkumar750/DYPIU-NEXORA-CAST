@@ -26,6 +26,7 @@ export async function listScreens({ includeKeys = false } = {}) {
       storageUsedPct: r.storage_used_pct,
       playbackError: r.playback_error,
       isActive: Boolean(r.is_active),
+      castingEnabled: Boolean(r.casting_enabled),
       ...(includeKeys ? { deviceKey: deviceKeyFor(r.id) } : {}),
     };
   });

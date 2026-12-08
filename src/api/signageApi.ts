@@ -85,7 +85,13 @@ async function request<T = any>(path: string, opts: RequestOptions = {}): Promis
   try {
     res = await fetch(`${API_BASE}${path}`, { method: opts.method || 'GET', headers, body });
   } catch {
-    const err = new ApiError('Cannot reach the server. Check your network connection.', 0);
+    // "Network error" alone sent people hunting for a dead server that was running fine two streets
+    // away: a laptop that changed WiFi/IP keeps its old page open, and that page still calls the
+    // address it was loaded from. Say which address could not be answered — that is the whole clue.
+    const err = new ApiError(
+      `Cannot reach the Nexora server at ${API_ORIGIN}. The address in your browser no longer matches this computer (a new IP from the college network is the usual cause), or the server is not running.`,
+      0
+    );
     if (opts.notify) window.dispatchEvent(new CustomEvent('campuscast:api-error', { detail: err.message }));
     throw err;
   }
