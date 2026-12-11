@@ -23,9 +23,20 @@ const defaults = {
   CAMPUSCAST_CAST_STUN_URL: 'stun:stun.l.google.com:19302',
 };
 
-for (const [name, value] of Object.entries(defaults)) {
-  if (!process.env[name]) process.env[name] = value;
+/* PORT is injected by a hosting platform (Hostinger, Render, a PM2 box). When it is present this file
+   is not being run as the local test copy, so the values above are skipped entirely and the deployed
+   environment is used exactly as set: otherwise a public deploy would silently take port 5100, the
+   localhost CORS list and the local test database name. */
+if (!process.env.PORT) {
+  for (const [name, value] of Object.entries(defaults)) {
+    if (!process.env[name]) process.env[name] = value;
+  }
 }
 
 // Dynamic import on purpose: the values above have to be set before server/config.js reads them.
-await import('./index.js');
+// import() and not top-level await: Hostinger's runner loads this file with require(), which refuses
+// an ES module graph containing top-level await (ERR_REQUIRE_ASYNC_MODULE) and the app never starts.
+import('./index.js').catch((err) => {
+  console.error('NEXORA CAST failed to start:', (err && err.message) || err);
+  process.exit(1);
+});
