@@ -1,4 +1,5 @@
 import { pool } from '../db.js';
+import { ensureBaseSchema } from '../schema.js';
 
 async function hasColumn(conn, table, column) {
   const [rows] = await conn.query(
@@ -372,6 +373,9 @@ const MIGRATIONS = [
 ];
 
 export async function runMigrations() {
+  // Every migration below is an ALTER, so an empty database (a hosting panel creates one blank) has
+  // to get the base tables first. Does nothing when the tables already exist.
+  await ensureBaseSchema();
   await pool.query(`CREATE TABLE IF NOT EXISTS schema_migrations (
     id VARCHAR(100) NOT NULL PRIMARY KEY,
     applied_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP

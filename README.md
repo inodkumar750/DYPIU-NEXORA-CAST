@@ -7,7 +7,8 @@ CMS (React) + API (Express/MySQL) + TV players (browser kiosk, Android TV, LG we
 ```powershell
 npm install
 copy .env.example .env          # set DB_* (XAMPP: user root, empty password)
-# import campuscast_schema.sql once (phpMyAdmin or: mysql -u root < campuscast_schema.sql)
+# create an empty database (name = DB_NAME). The server builds the tables itself on first start;
+# importing campuscast_schema.sql by hand is optional and only adds its demo rows.
 npm run server                  # API on :5000 — runs migrations + first-run account setup
 npm run dev                     # CMS on :3000
 ```
