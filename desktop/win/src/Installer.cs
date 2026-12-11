@@ -59,6 +59,8 @@ namespace NexoraSmartCast
         [STAThread]
         static int Main(string[] args)
         {
+            Settings.UseModernTls();   // the health check below has to reach an https server
+
             var options = new Options(args);
             if (options.Has("/?") || options.Has("/help")) { PrintUsage(); return 0; }
             if (options.Has("/uninstall"))

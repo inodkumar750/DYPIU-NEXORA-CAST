@@ -1,5 +1,6 @@
 using System;
 using System.IO;
+using System.Net;
 using System.Text;
 
 namespace NexoraSmartCast
@@ -19,12 +20,33 @@ namespace NexoraSmartCast
         public const int NotifyPort = 47811;
 
         /// <summary>
+        /// Allows TLS 1.2 (and 1.1) on every HTTPS call this app makes. Call it once, before any request.
+        ///
+        /// This is compiled by the .NET Framework 4.x command-line compiler and the .exe carries no
+        /// "target framework" marker, so the framework treats it as an old program and its default is
+        /// SSL 3.0 + TLS 1.0 only. Hostinger (and any modern host) refuses a TLS 1.0 handshake outright,
+        /// which showed up as "The request was aborted: Could not create SSL/TLS secure channel" against
+        /// https://...hostingersite.com while the same URL opened fine in a browser. On a LAN server over
+        /// plain http this changes nothing at all.
+        /// </summary>
+        public static void UseModernTls()
+        {
+            try
+            {
+                // 4080 = Tls | Tls11 | Tls12. Written as a number because the 4.x compiler used here
+                // only knows the Tls/Tls11/Tls12 names on some service-pack levels.
+                ServicePointManager.SecurityProtocol |= (SecurityProtocolType)4080;
+            }
+            catch { }   // an old/locked-down machine: keep going, http still works
+        }
+
+        /// <summary>
         /// The one place the version is written. build.ps1 reads it off this line and stamps it into
         /// both .exe files as real file information (right-click -> Properties -> Details), and the
         /// local health endpoint answers with it, so "which build is on this laptop?" has one answer
         /// instead of three. Bump it here when you publish a new installer.
         /// </summary>
-        public const string AppVersion = "1.0.0";
+        public const string AppVersion = "1.0.1";
 
         /// Installed program files (where the .exe lives). Per-user, so no UAC.
         public static string InstallDir

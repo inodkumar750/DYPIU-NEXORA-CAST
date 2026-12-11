@@ -13,6 +13,8 @@ namespace NexoraSmartCast
         [STAThread]
         static int Main(string[] args)
         {
+            Settings.UseModernTls();   // must be first: every https call below depends on it
+
             bool min = false;
             foreach (string a in args)
             {
