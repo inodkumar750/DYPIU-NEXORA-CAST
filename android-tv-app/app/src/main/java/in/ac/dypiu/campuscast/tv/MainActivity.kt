@@ -63,7 +63,7 @@ class MainActivity : AppCompatActivity() {
     private var otaInProgress = false
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
     private val bridge = OsBridge(this)
-    private var osMode = true
+    private var osMode = DEFAULT_OS_MODE
     private lateinit var cbOsMode: CheckBox
     private var pendingApk: File? = null
 
@@ -93,9 +93,17 @@ class MainActivity : AppCompatActivity() {
         const val KEY_OS_MODE = "os_mode"
         const val KEY_HOME_CAPTURE = "home_capture"
         const val KEY_UPDATE_LOG = "update_log"
-        // No hard-coded addresses: every TV is configured once on the setup screen.
-        const val DEFAULT_SERVER_URL = ""
+        // The campus address the APK starts with, stamped in at build time by app/build.gradle.kts
+        // (-PnexoraServerUrl=... to change it). A fresh TV therefore only has to be adopted in Screen
+        // Management, nothing is typed on the remote. Someone can still overrule it on the setup screen
+        // (it is a default, not a lock), and a TV configured by hand keeps its own stored value.
+        // Not a `const`: BuildConfig is generated, so the compiler cannot fold it.
+        val DEFAULT_SERVER_URL = BuildConfig.DEFAULT_SERVER_URL
         const val DEFAULT_SCREEN_ID = ""
+        // Whether the DYPIU OS home screen is wanted by default. The web bundle has to be installed on
+        // the server for it to answer, so a build for a server without it ships with this off; either
+        // way loadKioskPlayer() checks once and falls back to the plain signage page.
+        val DEFAULT_OS_MODE = BuildConfig.DEFAULT_OS_MODE
         const val LOADER_URL = "file:///android_asset/loader.html"
         private val ICON_PATH = Regex("^/os/icons/([A-Za-z0-9._]+)\\.png$")
 
@@ -105,13 +113,24 @@ class MainActivity : AppCompatActivity() {
         /**
          * API origin for a configured server URL. The CMS dev server (port 3000) maps to the API on port 5000;
          * any other port (production build served by the API itself) is used as-is.
+         *
+         * A secure address written without a port means the normal HTTPS port. It used to be rewritten to
+         * :5000 like a plain-http address, and that is why a campus domain had to be typed as
+         * "https://host:443" - without the ":443" every call went to a port nothing listens on. Plain
+         * http keeps the :5000 shortcut, because that is how the API runs on a campus machine.
          */
         fun apiBase(serverUrl: String): String? {
             val parsed = Uri.parse(serverUrl)
             val host = parsed.host ?: return null
             val scheme = parsed.scheme ?: "http"
-            val port = if (parsed.port == -1 || parsed.port == 3000) 5000 else parsed.port
-            return "$scheme://$host:$port"
+            val secure = scheme.equals("https", ignoreCase = true)
+            val port = when {
+                parsed.port == 3000 -> 5000
+                parsed.port != -1 -> parsed.port
+                secure -> 443
+                else -> 5000
+            }
+            return if (port == 443) "https://$host" else "$scheme://$host:$port"
         }
     }
 
@@ -156,7 +175,7 @@ class MainActivity : AppCompatActivity() {
         etScreenId.setText(savedScreen)
         etDeviceKey.setText(prefs.getString(KEY_DEVICE_KEY, "") ?: "")
         cbAutoBoot.isChecked = autoBoot
-        osMode = prefs.getBoolean(KEY_OS_MODE, true)
+        osMode = prefs.getBoolean(KEY_OS_MODE, DEFAULT_OS_MODE)
         cbOsMode.isChecked = osMode
         updateAutoBootStatusLabel()
 
@@ -172,11 +191,15 @@ class MainActivity : AppCompatActivity() {
             val server = etServerUrl.text.toString().trim().trimEnd('/')
             val screenId = etScreenId.text.toString().trim()
             val deviceKey = etDeviceKey.text.toString().trim()
-            // With the DYPIU OS home screen the Screen ID is optional: an unpaired TV shows a pairing code to pair in the CMS
-            if (server.isEmpty() || (screenId.isEmpty() && !cbOsMode.isChecked)) {
+            // The Screen ID is optional in both modes: with none saved the TV opens the player without
+            // an identity, and the player itself puts a pairing code on the screen. The teacher adopts
+            // that code in Screen Management, the page hands the Screen ID and device key back to this
+            // app, and nothing had to be typed on the TV remote.
+            if (server.isEmpty()) {
                 android.widget.Toast.makeText(
                     this,
-                    "Enter the server address (e.g. http://192.168.1.10:5000) and the Screen ID.",
+                    "Enter the server address (e.g. http://192.168.1.10:5000), or just press Launch " +
+                        "to show a pairing code.",
                     android.widget.Toast.LENGTH_LONG
                 ).show()
                 return@setOnClickListener
@@ -223,7 +246,15 @@ class MainActivity : AppCompatActivity() {
             openSetupOverlay()
         }
 
-        if (isConfigured) {
+        // A build stamped with a campus address goes straight to that server on a fresh install: there is
+        // nothing to type. The setup screen stays available - press Menu (or Info) on the remote while
+        // the TV is showing something, and it comes back up with the address already in the box.
+        if (isConfigured || savedServer.isNotEmpty()) {
+            if (!isConfigured) {
+                // Mark it configured for real, so the boot receiver and the Home-key watcher treat this
+                // TV exactly like one that was set up by hand.
+                prefs.edit().putString(KEY_SERVER_URL, savedServer).putBoolean(KEY_CONFIGURED, true).apply()
+            }
             if (autoBoot) {
                 AutoLaunchService.start(this)
             }
@@ -403,26 +434,66 @@ class MainActivity : AppCompatActivity() {
         }
         lastBaseServerUrl = normalized
         val deviceKey = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).getString(KEY_DEVICE_KEY, "") ?: ""
-        // OS mode honours the loader's viewport (1920 px wide); the signage-only player keeps its old layout
-        webView.settings.useWideViewPort = osMode
-        webView.settings.loadWithOverviewMode = osMode
-        if (osMode) {
-            // DYPIU OS: the local loader hosts the server's OS screen and the signage player (see assets/loader.html)
-            currentLoadedUrl = LOADER_URL
-        } else {
-            val uri = Uri.parse(normalized).buildUpon()
-                .appendQueryParameter("tv", screenId)
-                .appendQueryParameter("kiosk", "1")
-                .apply { if (deviceKey.isNotEmpty()) appendQueryParameter("key", deviceKey) }
-                .build()
-            currentLoadedUrl = uri.toString()
-        }
+
+        // No Screen ID yet is a normal state, not an error: opened without ?tv= the player shows a
+        // pairing code and waits to be adopted in Screen Management, which hands back the id and key.
+        val playerUrl = Uri.parse(normalized).buildUpon()
+            .apply { if (screenId.isNotEmpty()) appendQueryParameter("tv", screenId) }
+            .appendQueryParameter("kiosk", "1")
+            .apply { if (deviceKey.isNotEmpty()) appendQueryParameter("key", deviceKey) }
+            .build()
+            .toString()
+
+        // The signage-only player keeps its own layout; the loader page asks for a 1920 px viewport.
+        webView.settings.useWideViewPort = false
+        webView.settings.loadWithOverviewMode = false
         hasLoadError = false
         errorOverlay.visibility = View.GONE
-        webView.loadUrl(currentLoadedUrl)
+        currentLoadedUrl = playerUrl
+        webView.loadUrl(playerUrl)
+
+        // The DYPIU OS home screen only exists when the web bundle is installed on the server
+        // (deploy/setup-os.sh). Asking first used to be impossible, so a TV pointed at a server without
+        // it sat on a 503 page. Now the signage always shows immediately, and the OS screen takes over
+        // only if the server actually answers.
+        if (osMode) probeDypiuOs()
 
         handler.removeCallbacks(otaPeriodicRunnable)
         handler.postDelayed(otaPeriodicRunnable, 5000L)
+    }
+
+    /** Asks the server once whether the DYPIU OS bundle is there, and switches to it when it is. */
+    private fun probeDypiuOs() {
+        val base = apiBase(lastBaseServerUrl) ?: return
+        otaExecutor.execute {
+            var answers = false
+            try {
+                val conn = (URL("$base/os/?platform=android").openConnection() as HttpURLConnection).apply {
+                    connectTimeout = 3000
+                    readTimeout = 3000
+                }
+                answers = conn.responseCode == 200
+                conn.disconnect()
+            } catch (_: Exception) {
+                answers = false
+            }
+            handler.post {
+                if (!osMode || isFinishing) return@post
+                if (!answers) {
+                    // Not what the tick box asked for, but the shortcuts that belong to the DYPIU OS
+                    // home screen must not fire while the plain signage page is what is on screen.
+                    // The stored preference is left alone, so a server that gets the bundle later is
+                    // picked up by the next launch on its own.
+                    osMode = false
+                    return@post
+                }
+                if ((webView.url ?: "").startsWith(LOADER_URL)) return@post
+                webView.settings.useWideViewPort = true
+                webView.settings.loadWithOverviewMode = true
+                currentLoadedUrl = LOADER_URL
+                webView.loadUrl(LOADER_URL)
+            }
+        }
     }
 
     private fun getInstalledVersionCode(): Long {

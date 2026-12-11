@@ -11,8 +11,28 @@ android {
         applicationId = "in.ac.dypiu.campuscast.tv"
         minSdk = 21
         targetSdk = 34
-        versionCode = 14
-        versionName = "1.1.7"
+        versionCode = 15
+        versionName = "1.1.8"
+
+        // Which campus server a fresh TV starts on, and whether it wants the DYPIU OS home screen.
+        // Change them per site without editing any source:
+        //   gradlew assembleRelease -PnexoraServerUrl=http://10.74.44.246:5000 -PnexoraOsMode=true
+        // Someone at the TV can still overrule both on the setup screen (Menu / Info while it is showing).
+        buildConfigField(
+            "String",
+            "DEFAULT_SERVER_URL",
+            "\"" + (project.findProperty("nexoraServerUrl")
+                ?: "https://studious-seagreen-leopard-55.hostingersite.com") + "\""
+        )
+        buildConfigField(
+            "Boolean",
+            "DEFAULT_OS_MODE",
+            (project.findProperty("nexoraOsMode") ?: "false").toString()
+        )
+    }
+
+    buildFeatures {
+        buildConfig = true   // AGP 8 generates BuildConfig only when asked
     }
 
     // Release signing comes from the environment (CI secrets or a local keystore.env); without it the build
