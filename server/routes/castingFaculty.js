@@ -13,6 +13,9 @@ import { requireMenu } from '../middleware/auth.js';
 import { zonedNow } from '../utils/schedule.js';
 import { SESSION_COLS, castId, castLog, ensureDayLectures, parseCastingReport, roomKeySql, subjectLabel, zonedNowSql, zonedToday } from '../services/castCore.js';
 import { smtpReady } from '../services/castNotify.js';
+import { rateLimitMiddleware } from '../utils/rateLimit.js';
+import { classroomScreensFor, assignScreenClassroom } from '../services/castClassrooms.js';
+import { adoptPairingCode, lookUpPairingCode } from '../services/pairing.js';
 import { receiverPresence, startCastToReceiver, stopCastOnReceiver } from '../services/castSignaling.js';
 import { castAppStatus, findCastApp } from '../services/castAppFiles.js';
 import { forgetPushSubscription, pushIdentity, savePushSubscription, sendTestPush } from '../services/castPush.js';
@@ -32,6 +35,20 @@ function hhmm(t) {
   if (!m) return String(t || '').slice(0, 5) || 'its end time';
   const h = Number(m[1]);
   return `${h % 12 === 0 ? 12 : h % 12}:${m[2]} ${h >= 12 ? 'PM' : 'AM'}`;
+}
+
+/** 'YYYY-MM-DD' as 0=Monday…6=Sunday — the same numbering MySQL's WEEKDAY() uses. */
+function weekdayIndex(date) {
+  const d = new Date(`${date}T12:00:00Z`);
+  return Number.isNaN(d.getTime()) ? 0 : (d.getUTCDay() + 6) % 7;
+}
+
+/** 'YYYY-MM-DD' moved by whole days, in plain calendar arithmetic (no time zone involved). */
+function addDays(date, n) {
+  const d = new Date(`${date}T12:00:00Z`);
+  if (Number.isNaN(d.getTime())) return date;
+  d.setUTCDate(d.getUTCDate() + n);
+  return d.toISOString().slice(0, 10);
 }
 
 async function profileOf(userId) {
@@ -64,7 +81,7 @@ async function requireFaculty(req) {
 async function displayState(screenId) {
   const [rows] = await pool.query(
     `SELECT s.id, s.name, s.building, s.floor, s.location, s.connection_status, s.last_seen, s.casting_enabled, s.casting_report,
-            (SELECT c.name FROM cast_classrooms c WHERE c.screen_id = s.id ORDER BY c.name LIMIT 1) AS classroom
+            (SELECT c.name FROM cast_classroom_screens cs2 JOIN cast_classrooms c ON c.id = cs2.classroom_id WHERE cs2.screen_id = s.id ORDER BY c.name LIMIT 1) AS classroom
        FROM screens s WHERE s.id = ? AND s.is_active = 1 LIMIT 1`,
     [screenId]
   );
@@ -103,7 +120,7 @@ router.get('/me/portal', asyncHandler(async (req, res) => {
   // A lecture may name its classroom in text with no registered display yet: it still belongs on the
   // faculty's own list (it comes from their timetable), it just cannot offer a display to cast to.
   const [lectures] = await pool.query(
-    `SELECT l.id, ${EFFECTIVE_SCREEN} AS screenId, s.name AS screenName, l.room_label AS roomLabel,
+    `SELECT l.id, cc.id AS classroomId, ${EFFECTIVE_SCREEN} AS screenId, s.name AS screenName, l.room_label AS roomLabel,
        COALESCE(NULLIF(cc.name,''), NULLIF(l.room_label,''), s.name) AS roomName,
        l.subject, l.class_label AS classLabel,
        l.department, l.status, DATE_FORMAT(l.start_at,'%H:%i') AS startTime, DATE_FORMAT(l.end_at,'%H:%i') AS endTime,
@@ -116,14 +133,88 @@ router.get('/me/portal', asyncHandler(async (req, res) => {
   );
   const seen = new Set();
   const displays = [];
+  /* A display filed under a classroom never shows up on its own: the faculty pick the classroom
+     number, never the individual TV, and the cast fans out to every screen in the room. A display
+     with no classroom keeps its plain entry, exactly as before. */
+  const classrooms = [];
   for (const l of lectures) {
     if (!l.screenId || seen.has(l.screenId)) continue;
     seen.add(l.screenId);
+    const [group] = await pool.query(
+      `SELECT c.id, c.name FROM cast_classroom_screens cs JOIN cast_classrooms c ON c.id = cs.classroom_id
+        WHERE cs.screen_id = ? ORDER BY c.name LIMIT 1`,
+      [l.screenId]
+    );
+    if (group.length) {
+      const members = await classroomScreensFor(group[0].id);
+      const states = [];
+      for (const m of members) {
+        const d = await displayState(m.id);
+        if (d) states.push(d);
+      }
+      if (states.length) {
+        classrooms.push({
+          classroomId: group[0].id,
+          name: group[0].name,
+          screens: states,
+          readyCount: states.filter((d) => d.ready).length,
+        });
+        for (const d of states) seen.add(d.screenId);
+        continue;
+      }
+    }
     const d = await displayState(l.screenId);
     if (d) displays.push(d);
   }
+  /* A classroom that is on the timetable and exists in the classroom list, but has no display filed
+     under it yet, still gets its own entry — marked so nothing pretends it is ready. Without it the
+     picker showed "Choose a classroom…" with nothing in it, which reads as a broken portal to a
+     teacher whose lecture card right above names that very room. Casting to it is refused by name
+     further down, with the exact step that fixes it. */
+  for (const l of lectures) {
+    if (l.screenId || !l.classroomId) continue;
+    if (classrooms.some((c) => c.classroomId === l.classroomId)) continue;
+    classrooms.push({
+      classroomId: l.classroomId,
+      name: l.roomName || l.roomLabel || 'Classroom',
+      screens: [],
+      readyCount: 0,
+      noDisplay: true,
+    });
+  }
   const current = lectures.find((l) => l.status === 'Ongoing') || null;
   const next = lectures.find((l) => l.startAt > nowSql) || null;
+  /* The whole week of this teacher's own timetable, so an empty list today can be explained instead of
+     looking like the schedule was thrown away: "Monday has 3 classes" is the answer to "I scheduled
+     lectures, why is there nothing to pick?". Today's own rich list above is what can actually be
+     cast; the other days are for reference, and the portal says so — a class on Thursday cannot be
+     cast on Tuesday. WEEKDAY() is Monday=0…Sunday=6, so the bounds are Monday to Sunday of this week.
+
+  Lecture rows are made one day at a time (ensureDayLectures runs for the day being looked at), so on
+  Monday the week's later classes simply had no rows yet and the strip looked empty for them - the same
+  "I scheduled lectures, where are they?" all over again. Materialise the rest of this week first. Past
+  days are deliberately left alone: creating yesterday's rows here would invent history nobody checked.
+  ensureDayLectures is INSERT IGNORE on the (slot, date) key, so a day already materialised is untouched
+  and the ordinary daily sweep still runs the same statement later. */
+  for (let d = 1; d <= 6 - weekdayIndex(today); d += 1) await ensureDayLectures(addDays(today, d));
+  const [weekRows] = await pool.query(
+    `SELECT DATE_FORMAT(l.lecture_date,'%Y-%m-%d') AS date,
+            DATE_FORMAT(l.start_at,'%H:%i') AS startTime, DATE_FORMAT(l.end_at,'%H:%i') AS endTime,
+            l.subject, l.class_label AS classLabel, l.status,
+            COALESCE(NULLIF(cc.name,''), NULLIF(l.room_label,''), s.name) AS roomName
+       FROM lectures l ${CLASSROOM_JOIN}
+       LEFT JOIN screens s ON s.id = ${EFFECTIVE_SCREEN}
+      WHERE l.faculty_user_id = ? AND l.status <> 'Cancelled'
+        AND l.lecture_date BETWEEN DATE_SUB(?, INTERVAL WEEKDAY(?) DAY)
+                               AND DATE_ADD(?, INTERVAL 6 - WEEKDAY(?) DAY)
+      ORDER BY l.lecture_date, l.start_at`,
+    [req.user.id, today, today, today, today]
+  );
+  const week = [];
+  for (let d = 0; d < 7; d += 1) {
+    const date = addDays(today, d - weekdayIndex(today));
+    week.push({ date, lectures: weekRows.filter((r) => r.date === date) });
+  }
   const [active] = await pool.query(
     `SELECT ${SESSION_COLS}, s.name AS screenName FROM cast_sessions cs JOIN screens s ON s.id = cs.screen_id
       WHERE cs.faculty_user_id = ? AND cs.status IN ('Waiting','Connecting','Live') ORDER BY cs.started_at DESC LIMIT 1`,
@@ -135,9 +226,11 @@ router.get('/me/portal', asyncHandler(async (req, res) => {
     user: { id: req.user.id, name: req.user.name, email: req.user.email },
     profile,
     todayLectures: lectures,
+    week,
     current,
     next,
     displays,
+    classrooms,
     activeSession: active[0] || null,
     canCast: profile ? Boolean(profile.canCast) : isCastAdmin(req),
   });
@@ -209,12 +302,92 @@ router.get('/me/display/:screenId', asyncHandler(async (req, res) => {
   res.json({ success: true, display: d });
 }));
 
+/**
+ * Pair a display by the six-character code on its screen, from the cast card.
+ *
+ * This is the CMS "Pair a TV" dialog moved to where the teacher actually is: a freshly installed APK
+ * sits on its code screen with nowhere to type the code, because the CMS page that took it is an
+ * admin page. Nothing here decides anything the admin route does not also do — the same service
+ * function registers the screen and hands the TV its id.
+ *
+ * Two details:
+ *  - the code is looked up, never read through the TV's own status endpoint, because that one deletes
+ *    the row as soon as it reports 'paired' (that is the TV reading its own answer). Checking first
+ *    and claiming after is still one atomic UPDATE, so two teachers typing the same code at the same
+ *    second produce one screen, not two.
+ *  - a code that has already been claimed answers with the display it belongs to. IT adopting the TV
+ *    a minute before the teacher pressed PAIR is the common case, not an error.
+ */
+const pairLimiter = rateLimitMiddleware({ windowMs: 60_000, max: 10 });
+
+router.post('/me/pair', pairLimiter, asyncHandler(async (req, res) => {
+  await requireFaculty(req);
+  const code = String(req.body?.code ?? '').toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 10);
+  if (code.length !== 6) {
+    throw new HttpError(400, 'The code on the TV is six characters long — type those six, letters and numbers only.');
+  }
+
+  const found = await lookUpPairingCode(code);
+  if (found.state === 'none' || found.state === 'expired') {
+    throw new HttpError(404, 'No display is showing that code right now. Look at the TV and type the six characters it shows now — the code changes every 10 minutes.');
+  }
+
+  /* The room this teacher is teaching in today: the class happening now, else the next one. Filing the
+     new display under it is what makes it show up as a classroom in the picker instead of as a loose
+     display the teacher has to recognise by name. With no lecture left today it stays unfiled. */
+  const now = zonedNow(config.timezone);
+  const [roomRows] = await pool.query(
+    `SELECT COALESCE(NULLIF(cc.name,''), NULLIF(l.room_label,'')) AS room
+       FROM lectures l ${CLASSROOM_JOIN}
+      WHERE l.faculty_user_id = ? AND l.lecture_date = ? AND l.status IN ('Scheduled','Ongoing')
+        AND l.end_at >= ?
+      ORDER BY l.start_at LIMIT 1`,
+    [req.user.id, zonedToday(), `${now.date} ${now.time}:00`]
+  );
+  const room = roomRows[0]?.room || '';
+
+  if (found.state === 'claimed') {
+    const display = await displayState(found.screenId);
+    if (!display) throw new HttpError(404, 'That code belongs to a display that is no longer registered. Ask the admin to check the screen list.');
+    res.json({
+      success: true, screenId: display.screenId, display, classroom: display.classroom, created: false,
+      message: `${display.name} was already paired. Selected it for you.`,
+    });
+    return;
+  }
+
+  const { screenId, boundToTv } = await adoptPairingCode({
+    pairingCode: code,
+    screenName: room ? `${room} TV` : '',
+    building: room ? 'Classroom displays' : 'Unassigned building',
+    floor: 'Ground Floor',
+    location: room ? `Classroom ${room}` : 'Paired from the Faculty Portal',
+  });
+  if (!boundToTv) {
+    // The TV's code was taken between the look-up and the claim (IT adopted it in that second). The
+    // screen just registered is nobody's; say so rather than leave the teacher pointing at nothing.
+    await pool.query('UPDATE screens SET is_active = 0 WHERE id = ?', [screenId]);
+    throw new HttpError(409, 'That display was paired by someone else a moment ago. Type the code again, or pick the display from the list.');
+  }
+  let classroomName = '';
+  if (room) {
+    const filed = await assignScreenClassroom(screenId, room, req.user);
+    classroomName = filed?.classroom?.name || '';
+  }
+  const display = await displayState(screenId);
+  res.json({
+    success: true, screenId, display, classroom: classroomName, created: true, justPaired: true,
+    message: `${display?.name || 'The display'} is paired${classroomName ? ` and filed under classroom ${classroomName}` : ''}.`
+      + ' It appears on the TV within a few seconds.',
+  });
+}));
+
 /** Lectures this faculty may cast from (today + near future, not cancelled). */
 router.get('/me/lectures', asyncHandler(async (req, res) => {
   await requireFaculty(req);
   await ensureDayLectures(zonedToday());
   const [rows] = await pool.query(
-    `SELECT l.id, ${EFFECTIVE_SCREEN} AS screenId, s.name AS screenName, l.room_label AS roomLabel,
+    `SELECT l.id, cc.id AS classroomId, ${EFFECTIVE_SCREEN} AS screenId, s.name AS screenName, l.room_label AS roomLabel,
        COALESCE(NULLIF(cc.name,''), NULLIF(l.room_label,''), s.name) AS roomName,
        l.subject, l.class_label AS classLabel,
        l.department, l.lecture_date AS lectureDate, l.status,
@@ -233,14 +406,41 @@ router.post('/sessions', asyncHandler(async (req, res) => {
   if (profile && !profile.canCast && !isCastAdmin(req)) {
     throw new HttpError(403, 'Casting is not permitted for your account. Ask the admin to enable it.');
   }
+  /* The faculty picks a classroom number, not a TV: everything filed under that classroom is a
+     target ("A612" means its projector and both TVs). Picking one display directly keeps working
+     exactly as before — same checks, same order, same error wording. */
+  const classroomId = String(req.body?.classroomId || '').trim();
   const screenId = String(req.body?.screenId || profile?.defaultScreenId || '').trim();
-  if (!screenId) throw new HttpError(400, 'Choose which classroom display to cast to.');
-  const display = await displayState(screenId);
-  if (!display) throw new HttpError(404, 'That classroom display is not registered or is inactive.');
-  if (!display.castingEnabled) throw new HttpError(409, `Casting is switched off for ${display.name}.`);
-  if (!display.online) throw new HttpError(409, `${display.name} is offline. Check the TV and its network.`);
-  if (!display.wsConnected) throw new HttpError(409, `${display.name} is not connected for casting. Open the Nexora player page on that TV.`);
-  if (display.webrtcCapable === false) throw new HttpError(409, `${display.name} cannot receive a WebRTC stream (reported by the TV itself).`);
+  let classroom = null;
+  let targets = []; // [{ display }] — the displays this cast will actually reach
+  const skipped = []; // [{ screenId, name, reason }] — classroom members that cannot take the cast
+  if (classroomId) {
+    const [room] = await pool.query('SELECT id, name, room_key AS roomKey FROM cast_classrooms WHERE id = ? LIMIT 1', [classroomId]);
+    if (!room.length) throw new HttpError(404, 'That classroom is not in the classroom list.');
+    classroom = room[0];
+    const members = await classroomScreensFor(classroomId);
+    if (!members.length) {
+      throw new HttpError(400, `No display has been filed under ${classroom.name} yet. An admin adds them under Smart Cast → Classrooms → Screens in this classroom.`);
+    }
+    for (const m of members) {
+      const d = await displayState(m.id);
+      if (!d) { skipped.push({ screenId: m.id, name: m.name, reason: 'display is not registered or is inactive' }); continue; }
+      if (!d.ready) { skipped.push({ screenId: d.screenId, name: d.name, reason: d.blocker || 'cannot receive casting right now' }); continue; }
+      targets.push({ display: d });
+    }
+    if (!targets.length) {
+      throw new HttpError(409, `Nothing in ${classroom.name} can take the cast: ${skipped.map((s) => `${s.name} (${s.reason})`).join('; ')}.`);
+    }
+  } else {
+    if (!screenId) throw new HttpError(400, 'Choose which classroom display to cast to.');
+    const display = await displayState(screenId);
+    if (!display) throw new HttpError(404, 'That classroom display is not registered or is inactive.');
+    if (!display.castingEnabled) throw new HttpError(409, `Casting is switched off for ${display.name}.`);
+    if (!display.online) throw new HttpError(409, `${display.name} is offline. Check the TV and its network.`);
+    if (!display.wsConnected) throw new HttpError(409, `${display.name} is not connected for casting. Open the Nexora player page on that TV.`);
+    if (display.webrtcCapable === false) throw new HttpError(409, `${display.name} cannot receive a WebRTC stream (reported by the TV itself).`);
+    targets = [{ display }];
+  }
 
   // Which lecture justifies this cast? Admins may cast without one (override, logged).
   const today = zonedToday();
@@ -268,42 +468,83 @@ router.post('/sessions', asyncHandler(async (req, res) => {
     } else if (l.status !== 'Scheduled' && l.status !== 'Ongoing') lectureId = null;
   }
   if (!lectureId) {
+    /* Auto-match the class this cast belongs to. For a classroom the lecture may point at any one of
+       its screens (the timetable usually names only the first) or name the room in text only, so the
+       room_key of the classroom counts as a match too. */
+    const ids = targets.map((t) => t.display.screenId);
     const [auto] = await pool.query(
       `SELECT l.id, l.subject, l.class_label, l.status FROM lectures l ${CLASSROOM_JOIN}
-        WHERE l.faculty_user_id = ? AND ${EFFECTIVE_SCREEN} = ? AND l.lecture_date = ?
+        WHERE l.faculty_user_id = ?
+          AND ( ${EFFECTIVE_SCREEN} IN (${ids.map(() => '?').join(',')})
+                ${classroom ? `OR ${roomKeySql('l.room_label')} = ?` : ''} )
+          AND l.lecture_date = ?
           AND l.status IN ('Scheduled','Ongoing') AND l.start_at <= DATE_ADD(?, INTERVAL 15 MINUTE) AND l.end_at > ?
         ORDER BY l.start_at LIMIT 1`,
-      [req.user.id, screenId, today, nowSql, nowSql]
+      classroom
+        ? [req.user.id, ...ids, classroom.roomKey, today, nowSql, nowSql]
+        : [req.user.id, ...ids, today, nowSql, nowSql]
     );
     if (auto[0]) lectureId = auto[0].id;
   }
-  if (!lectureId && !isCastAdmin(req)) {
-    throw new HttpError(403, 'You are not scheduled to cast in this classroom right now. Pick a lecture from your timetable or ask the admin.');
+  /* A class that is not on today's list - a substitution, a room swapped at the last minute, a lab
+     session the timetable sheet never had - used to need an admin: the teacher standing in front of a
+     working projector got "ask the admin". Now they can open the room themselves, but only on purpose:
+     the portal sends this flag for that one deliberate case, the cast is written in the history as
+     untethered to any lecture, and a request with neither a lecture nor the flag is still refused - so
+     nothing reaches a classroom screen by accident, and the honest "pick your class" message stays. */
+  const unscheduled = Boolean(req.body?.unscheduled) && !lectureId;
+  if (!lectureId && !unscheduled && !isCastAdmin(req)) {
+    throw new HttpError(403, 'You are not scheduled to cast in this classroom right now. Pick a lecture from your timetable, or switch on "This class is not on today’s list" if it really is not there.');
   }
-  const [other] = await pool.query(
-    `SELECT cs.id, u.name FROM cast_sessions cs JOIN users u ON u.id = cs.faculty_user_id
-      WHERE cs.screen_id = ? AND cs.status IN ('Waiting','Connecting','Live') AND cs.faculty_user_id <> ? LIMIT 1`,
-    [screenId, req.user.id]
-  );
   const force = Boolean(req.body?.force) && isCastAdmin(req);
-  if (other.length && !force) {
-    throw new HttpError(409, `${display.name} is already being used by ${other[0].name}. Ask them to stop, or an admin can override.`);
+  /* Who is already on each display. A single picked display keeps the old hard stop; inside a classroom
+     group one busy TV must not cancel the whole lesson — that screen is skipped, named and reasoned,
+     and the cast still reaches the rest. (force ends the old session, logged.) */
+  const openTargets = [];
+  for (const t of targets) {
+    const [other] = await pool.query(
+      `SELECT cs.id, u.name FROM cast_sessions cs JOIN users u ON u.id = cs.faculty_user_id
+        WHERE cs.screen_id = ? AND cs.status IN ('Waiting','Connecting','Live') AND cs.faculty_user_id <> ? LIMIT 1`,
+      [t.display.screenId, req.user.id]
+    );
+    if (other.length && !force) {
+      if (!classroom) throw new HttpError(409, `${t.display.name} is already being used by ${other[0].name}. Ask them to stop, or an admin can override.`);
+      skipped.push({ screenId: t.display.screenId, name: t.display.name, reason: `already being used by ${other[0].name}` });
+      continue;
+    }
+    if (other.length && force) {
+      await pool.query("UPDATE cast_sessions SET status='Ended', end_reason='admin override', ended_at=? WHERE id=?", [zonedNowSql(), other[0].id]);
+      stopCastOnReceiver(t.display.screenId, other[0].id, 'replaced by admin override');
+    }
+    openTargets.push(t);
   }
-  if (other.length && force) {
-    await pool.query("UPDATE cast_sessions SET status='Ended', end_reason='admin override', ended_at=? WHERE id=?", [zonedNowSql(), other[0].id]);
-    stopCastOnReceiver(screenId, other[0].id, 'replaced by admin override');
+  if (!openTargets.length) {
+    throw new HttpError(409, `Every display in ${classroom.name} is busy: ${skipped.map((s) => `${s.name} (${s.reason})`).join('; ')}.`);
   }
 
-  const id = castId('cast');
-  const session = { id, screenId, facultyUserId: req.user.id, lectureId, status: 'Waiting' };
-  await pool.query(
-    'INSERT INTO cast_sessions (id, screen_id, faculty_user_id, lecture_id, status) VALUES (?,?,?,?,?)',
-    [id, screenId, req.user.id, lectureId, 'Waiting']
-  );
   if (lectureId) await pool.query("UPDATE lectures SET status='Ongoing' WHERE id=? AND status='Scheduled'", [lectureId]);
-  const notified = startCastToReceiver(screenId, session);
-  await castLog({ sessionId: id, screenId, facultyUserId: req.user.id, actor: req.user.id, action: 'session-start', detail: `lecture ${lectureId || 'none'}${force ? ' (admin override)' : ''}${notified ? '' : ' (receiver not notified yet)'}` });
-  res.status(201).json({ success: true, session, iceServers: config.castStunUrl ? [{ urls: config.castStunUrl }] : [], notified });
+  // One cast session per screen: the room's projector and every TV get their own row, their own
+  // receiver cue and their own WebRTC path, so one dead TV never disturbs the others.
+  const sessions = [];
+  for (const t of openTargets) {
+    const id = castId('cast');
+    const session = { id, screenId: t.display.screenId, facultyUserId: req.user.id, lectureId, status: 'Waiting' };
+    await pool.query(
+      'INSERT INTO cast_sessions (id, screen_id, faculty_user_id, lecture_id, status) VALUES (?,?,?,?,?)',
+      [id, t.display.screenId, req.user.id, lectureId, 'Waiting']
+    );
+    const notified = startCastToReceiver(t.display.screenId, session);
+    await castLog({ sessionId: id, screenId: t.display.screenId, facultyUserId: req.user.id, actor: req.user.id, action: 'session-start', detail: `lecture ${lectureId || 'none'}${classroom ? ` (classroom ${classroom.name})` : ''}${unscheduled ? ' (not on today’s list, asked for)' : ''}${force ? ' (admin override)' : ''}${notified ? '' : ' (receiver not notified yet)'}` });
+    sessions.push({ ...session, screenName: t.display.name, notified });
+  }
+  res.status(201).json({
+    success: true,
+    session: sessions[0], // kept for older callers that only know about one display
+    sessions,
+    skipped,
+    iceServers: config.castStunUrl ? [{ urls: config.castStunUrl }] : [],
+    notified: sessions[0].notified,
+  });
 }));
 
 router.post('/sessions/:id/stop', asyncHandler(async (req, res) => {

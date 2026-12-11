@@ -10,6 +10,9 @@ import { registerCastReminderChannels } from './castNotify.js';
 
 const offlineSince = new Map(); // screenId -> ms when first seen offline
 const alerted = new Set(); // screenIds already alerted
+const staleSweeps = new Map(); // screenId -> consecutive sweeps that found the heartbeat stale
+/** How many sweeps in a row must agree that a screen is silent before the wall says Offline. */
+const OFFLINE_CONFIRM = 2;
 
 async function sendAlert(text) {
   console.warn(`🚨 ${text}`);
@@ -35,11 +38,28 @@ export async function sweepScreens() {
 
   for (const r of rows) {
     const live = deriveConnection(r, nowMs);
-    if (r.connection_status !== live.connectionStatus || r.last_seen !== live.lastSeen) {
-      await pool.query('UPDATE screens SET connection_status=?, last_seen=? WHERE id=?', [live.connectionStatus, live.lastSeen, r.id]);
+    /* One late heartbeat is not a dead screen. A TV in the middle of a cast decodes video as fast as it
+       can and its heartbeat can arrive a second or two after the deadline; the old code switched the
+       dashboard to Offline on that single late reading and back to Online on the next one, which is the
+       flicker the desktop app showed while a class was running. A screen has to look silent on two
+       sweeps in a row (30 seconds) before the wall is allowed to say Offline. */
+    let connectionStatus = live.connectionStatus;
+    if (live.connectionStatus === 'Offline' && r.connection_status !== 'Offline') {
+      const seen = (staleSweeps.get(r.id) || 0) + 1;
+      if (seen < OFFLINE_CONFIRM) {
+        staleSweeps.set(r.id, seen);
+        connectionStatus = r.connection_status;
+      } else {
+        staleSweeps.delete(r.id);
+      }
+    } else {
+      staleSweeps.delete(r.id);
+    }
+    if (r.connection_status !== connectionStatus || r.last_seen !== live.lastSeen) {
+      await pool.query('UPDATE screens SET connection_status=?, last_seen=? WHERE id=?', [connectionStatus, live.lastSeen, r.id]);
     }
     const expectedOnline = Boolean(r.is_active);
-    if (expectedOnline && live.connectionStatus === 'Offline') {
+    if (expectedOnline && connectionStatus === 'Offline') {
       if (!offlineSince.has(r.id)) offlineSince.set(r.id, nowMs);
       if (nowMs - offlineSince.get(r.id) >= notifyMs && !alerted.has(r.id) && settings.emailAlertsEnabled !== false) {
         alerted.add(r.id);

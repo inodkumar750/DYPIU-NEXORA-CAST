@@ -338,6 +338,37 @@ const MIGRATIONS = [
       await conn.query(`ALTER TABLE cast_classrooms CONVERT TO CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci`);
     },
   },
+  {
+    id: '016_classroom_screen_group',
+    async up(conn) {
+      /* A classroom is an asset that can hold several displays: one projector and two TVs all carry the
+         same classroom number, and a faculty cast to that number must reach every one of them. Until now
+         cast_classrooms.screen_id held exactly one display. This join table keeps any number, and the old
+         column stays in sync with the FIRST linked screen so every existing join (timetable's
+         EFFECTIVE_SCREEN, the classroom lookups in the portal) keeps working untouched. */
+      await conn.query(`CREATE TABLE IF NOT EXISTS cast_classroom_screens (
+        classroom_id VARCHAR(64) NOT NULL,
+        screen_id VARCHAR(64) NOT NULL,
+        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+        PRIMARY KEY (classroom_id, screen_id),
+        KEY ccs_screen (screen_id)
+      ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`);
+      // Every single link made before this migration becomes the first member of its classroom group.
+      await conn.query(`INSERT IGNORE INTO cast_classroom_screens (classroom_id, screen_id)
+        SELECT id, screen_id FROM cast_classrooms WHERE screen_id IS NOT NULL AND screen_id <> ''`);
+    },
+  },
+  {
+    id: '017_timetable_semester',
+    async up(conn) {
+      /* The college keeps one timetable sheet per department per semester, so several uploads have to
+         coexist without mixing up. Department was already stored per row; semester only ever lived
+         inside the free-text class label ("BBA SEM-1 - Div-A"), which cannot be filtered on. One
+         column, canonical short text ("Semester 1"), blank when neither the sheet nor the admin said. */
+      await addColumn(conn, 'timetable_entries', 'semester', "VARCHAR(40) NOT NULL DEFAULT '' AFTER department");
+      await addIndex(conn, 'timetable_entries', 'idx_tt_dept_sem', '`department`, `semester`');
+    },
+  },
 ];
 
 export async function runMigrations() {

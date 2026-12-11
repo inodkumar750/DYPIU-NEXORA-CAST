@@ -3,6 +3,7 @@ import {
   BellRing,
   CalendarClock,
   History,
+  KeyRound,
   MonitorCheck,
   MonitorOff,
   ScreenShare,
@@ -12,10 +13,13 @@ import {
 import {
   CastLecture,
   CastSession,
+  DisplayState,
   FacultyPortal,
   getCastSecurePort,
   getFacultyPortal,
   getMyCastHistory,
+  getMyDisplay,
+  pairDisplayByCode,
 } from '../api/castingApi';
 import { CastState, createFacultyCast, FacultyCast } from '../cast/facultyCast';
 import { useFacultyAlerts } from '../cast/facultyAlerts';
@@ -23,7 +27,7 @@ import { lectureState } from '../cast/lectureTiming';
 import { CastControls } from '../components/smartcast/CastControls';
 import { CastButton, CastCard, CastPill, EmptyNote, ErrorNote, shortTime } from '../components/smartcast/castUi';
 import { ReminderSetup } from '../components/smartcast/ReminderSetup';
-import { enablePortalApp, inAppWindow } from '../cast/portalApp';
+import { inAppWindow } from '../cast/portalApp';
 
 interface Props {
   pushToast: (text: string, tone?: 'info' | 'success' | 'error') => void;
@@ -31,6 +35,8 @@ interface Props {
 
 const IDLE: CastState = {
   phase: 'idle', detail: '', sessionId: '', screenId: '', seconds: 0,
+  // No displays yet — filled with one row per screen of the room once START CASTING opens sessions.
+  targets: [],
   hasVideo: false, hasAudio: false, receiver: '', ice: '',
 };
 
@@ -38,6 +44,18 @@ const IDLE: CastState = {
 const weekdayOf = (date: string) => {
   const d = new Date(`${date}T12:00:00Z`);
   return Number.isNaN(d.getTime()) ? 'today' : d.toLocaleDateString('en-IN', { weekday: 'long', timeZone: 'UTC' });
+};
+
+/** "Tue" for a server-date 'YYYY-MM-DD' — the label on a day chip in the week strip. */
+const shortDayOf = (date: string) => {
+  const d = new Date(`${date}T12:00:00Z`);
+  return Number.isNaN(d.getTime()) ? '' : d.toLocaleDateString('en-IN', { weekday: 'short', timeZone: 'UTC' });
+};
+
+/** "10" for a server-date 'YYYY-MM-DD' — the day number under that label. */
+const dayNumOf = (date: string) => {
+  const d = new Date(`${date}T12:00:00Z`);
+  return Number.isNaN(d.getTime()) ? '' : String(d.getUTCDate());
 };
 
 /** A campus clock reading as the server sends it: 'YYYY-MM-DD' and 'HH:MM' in the campus timezone. */
@@ -112,7 +130,18 @@ export const FacultyPortalPage: React.FC<Props> = ({ pushToast }) => {
   const [error, setError] = useState('');
   const [history, setHistory] = useState<CastSession[]>([]);
   const [screenId, setScreenId] = useState('');
+  /* A classroom is one choice ("A612 — 3 screens") and the cast goes to every display filed under
+     it; a display the admin has not filed under any classroom is still picked by itself. Exactly one
+     of these two is set at a time. */
+  const [classroomId, setClassroomId] = useState('');
   const [lectureId, setLectureId] = useState('');
+  /* "This class is not on today's list" — the deliberate second way to start a cast (a substitute
+     period, a lecture moved to another day). Off by default, turned off again by picking a real
+     lecture, and written into the cast history by the server. */
+  const [unscheduled, setUnscheduled] = useState(false);
+  /* Which day of the week strip is opened for reading ('' = none). Only today can be cast from; the
+     other days are there so a class on another day reads as "it is on Tuesday", not as a lost save. */
+  const [viewDay, setViewDay] = useState('');
   const [audio, setAudio] = useState(false);
   const [busy, setBusy] = useState(false);
   const [castState, setCastState] = useState<CastState>(IDLE);
@@ -123,8 +152,20 @@ export const FacultyPortalPage: React.FC<Props> = ({ pushToast }) => {
   /* In the Nexora window the reminder setup starts folded away (the app already delivers reminders);
      this is flipped by the two buttons on the one-line strip below. */
   const [remindersOpen, setRemindersOpen] = useState(false);
+  /* Pairing by the code on the TV's screen. `paired` holds the display that was just adopted so its
+     card appears immediately — the portal list is only refreshed by the next poll, and a TV needs a
+     few seconds to notice it has been paired, so `paired` is re-read on its own until it is ready. */
+  const [pairCode, setPairCode] = useState('');
+  const [pairBusy, setPairBusy] = useState(false);
+  const [pairError, setPairError] = useState('');
+  const [pairNote, setPairNote] = useState('');
+  const [paired, setPaired] = useState<DisplayState | null>(null);
+  const [pairWatching, setPairWatching] = useState(false);
+  const pairWatch = useRef<number | null>(null);
   /* Server clock ↔ this machine's clock, re-anchored by every successful portal poll. */
   const clockAnchor = useRef<{ campus: number; local: number } | null>(null);
+  /* True after the portal has suggested a classroom/display for the first time this visit. */
+  const autoPicked = useRef(false);
   /* The campus clock at this instant: the last server reading carried forward by elapsed time, so the
      greeting, the clock line and the class list all roll over by themselves, polls or no polls. */
   const campusNow = portal ? advanceZoned(clockAnchor.current, portal.now) : null;
@@ -133,13 +174,6 @@ export const FacultyPortalPage: React.FC<Props> = ({ pushToast }) => {
      has no address bar and no browser around it, so all the "your browser cannot do this yet" setup
      instructions are noise there. A normal tab keeps them. */
   const appWindow = inAppWindow();
-
-  /* Folded away, ReminderSetup is not mounted, and it is the component that normally registers the
-     portal manifest and the service worker. Do that here too, so reminders still reach a closed
-     window whether or not the faculty ever opens the setup. (Harmless if it runs twice.) */
-  useEffect(() => {
-    if (appWindow && !remindersOpen) void enablePortalApp();
-  }, [appWindow, remindersOpen]);
 
   useEffect(() => {
     if (!needsSecureAddress()) return;
@@ -184,7 +218,37 @@ export const FacultyPortalPage: React.FC<Props> = ({ pushToast }) => {
       const p = await load();
       if (p) {
         setHistory(await getMyCastHistory().catch(() => []));
-        setScreenId((cur) => cur || p.profile?.defaultScreenId || p.current?.screenId || p.next?.screenId || p.displays[0]?.screenId || '');
+        /* Suggest a starting point once — the admin's default display, or the room of the class that
+           is running (or next). If that display lives inside a classroom, the classroom is what gets
+           suggested: the teacher casts the room, not one of its TVs. Never re-suggested afterwards,
+           so a manual choice is not quietly changed by the next poll. */
+        if (!autoPicked.current) {
+          /* The room of the class that is running (or next) comes first: it is the teacher's own
+             timetable, so it answers "which classroom?" better than any admin default. A room with no
+             display filed under it yet is picked as well — it is listed on purpose, and the card under
+             the picker says exactly what is missing, instead of leaving the box empty. */
+          const lecture = p.current || p.next;
+          const ownRoom = lecture?.classroomId
+            ? (p.classrooms || []).find((c) => c.classroomId === lecture.classroomId)
+            : null;
+          const wanted = ownRoom
+            ? ''
+            : p.profile?.defaultScreenId || p.current?.screenId || p.next?.screenId || p.displays[0]?.screenId || '';
+          if (ownRoom) {
+            setClassroomId(ownRoom.classroomId);
+            setScreenId('');
+            autoPicked.current = true;
+          } else if (wanted) {
+            const room = (p.classrooms || []).find((c) => c.screens.some((s) => s.screenId === wanted));
+            if (room) {
+              setClassroomId(room.classroomId);
+              setScreenId('');
+            } else {
+              setScreenId(wanted);
+            }
+            autoPicked.current = true;
+          }
+        }
       }
     };
     run();
@@ -233,15 +297,107 @@ export const FacultyPortalPage: React.FC<Props> = ({ pushToast }) => {
 
   const casting = castState.phase !== 'idle';
 
+  /* Stop watching a just-paired display when the page goes away. */
+  useEffect(
+    () => () => {
+      if (pairWatch.current) window.clearInterval(pairWatch.current);
+    },
+    []
+  );
+
+  /**
+   * Re-read a display that was just paired until it says it is ready.
+   * The TV asks about its code every three seconds, so the wait is normally one or two rounds; twelve
+   * rounds is long enough to cover a slow network, after which the card simply shows what the display
+   * really reports (offline, or no WebRTC) instead of hanging on "waiting".
+   */
+  const watchPaired = useCallback((id: string) => {
+    if (pairWatch.current) window.clearInterval(pairWatch.current);
+    setPairWatching(true);
+    let tries = 0;
+    const stop = () => {
+      if (pairWatch.current) window.clearInterval(pairWatch.current);
+      pairWatch.current = null;
+      setPairWatching(false);
+    };
+    pairWatch.current = window.setInterval(async () => {
+      tries += 1;
+      let d: DisplayState | null = null;
+      try {
+        d = await getMyDisplay(id);
+      } catch {
+        /* the display cannot answer yet: keep the card as it is and try again */
+      }
+      if (d) setPaired(d);
+      if ((d && d.ready) || tries >= 12) stop();
+    }, 3000);
+  }, []);
+
+  /** The TV shows the code in two groups of three; anything else typed is reduced to the six characters. */
+  const setPairChars = (raw: string) => {
+    setPairCode(raw.toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 6));
+    setPairError('');
+  };
+
+  const pairByCode = async () => {
+    const code = pairCode.toUpperCase().replace(/[^A-Z0-9]/g, '');
+    if (code.length !== 6) {
+      setPairError('The code on the TV is six characters long.');
+      return;
+    }
+    setPairBusy(true);
+    setPairError('');
+    setPairNote('');
+    try {
+      const r = await pairDisplayByCode(code);
+      /* Picking what the server just created also stops the portal from suggesting a different room on
+         the next poll. The refreshed list decides how it is picked: a display the server filed under a
+         classroom is chosen as that classroom (the teacher casts a room, not one of its TVs), a display
+         it left unfiled is chosen by itself. */
+      autoPicked.current = true;
+      setPaired(r.display);
+      setPairNote(r.message);
+      setPairCode('');
+      pushToast(r.message, 'success');
+      watchPaired(r.screenId);
+      const fresh = await load();
+      const filed = (fresh?.classrooms || []).find((c) => c.screens.some((s) => s.screenId === r.screenId)) || null;
+      if (filed) {
+        setClassroomId(filed.classroomId);
+        setScreenId('');
+      } else {
+        setClassroomId('');
+        setScreenId(r.screenId);
+      }
+    } catch (err: any) {
+      setPairError(err?.message || 'That code did not pair. Check the six characters the TV is showing.');
+    } finally {
+      setPairBusy(false);
+    }
+  };
+
   const begin = async () => {
-    if (!screenId) {
-      pushToast('Choose the classroom display first.', 'error');
+    if (!screenId && !classroomId) {
+      pushToast('Choose the classroom first.', 'error');
       return;
     }
     setBusy(true);
     try {
-      await engine.start({ screenId, lectureId: lectureId || undefined, audio });
-      pushToast('Casting started — your screen is on its way to the classroom display.', 'success');
+      /* One press, every display in the room: the server answers with one session per screen, and
+         any screen that could not take it (TV off, another cast running) is reported separately. */
+      await engine.start({
+        classroomId: classroomId || undefined,
+        screenId: classroomId ? undefined : screenId,
+        lectureId: lectureId || undefined,
+        audio,
+        /* Only meaningful when no lecture is tied to the cast — the server treats it as the faculty
+           member's own statement that this class is genuinely off today's timetable. */
+        unscheduled: unscheduled && !lectureId,
+      });
+      pushToast('Casting started — your screen is on its way to the classroom.', 'success');
+      /* The engine remembers the claim for its own re-opens; the form goes back to the honest default
+         so the next cast has to be stated as off-timetable again. */
+      setUnscheduled(false);
       await load();
     } catch (err: any) {
       pushToast(err?.message || 'Could not start casting.', 'error');
@@ -274,10 +430,18 @@ export const FacultyPortalPage: React.FC<Props> = ({ pushToast }) => {
 
   const pickLecture = (l: CastLecture) => {
     setLectureId(l.id);
+    setUnscheduled(false);   // this one *is* on today's list, so the off-timetable claim is off
     // A lecture whose classroom is only typed text has no display to switch to: the current pick is
     // kept and the reason is said out loud, instead of silently blanking the display box.
-    if (l.screenId) {
+    const room =
+      (l.classroomId ? (portal?.classrooms || []).find((c) => c.classroomId === l.classroomId) : null) ||
+      (portal?.classrooms || []).find((c) => c.screens.some((s) => s.screenId === l.screenId));
+    if (room) {
+      setClassroomId(room.classroomId);
+      setScreenId('');
+    } else if (l.screenId) {
       setScreenId(l.screenId);
+      setClassroomId('');
     } else {
       pushToast(
         `${l.roomName || 'That classroom'} has no classroom display linked yet — your reminders work, but casting needs a registered display.`,
@@ -286,10 +450,29 @@ export const FacultyPortalPage: React.FC<Props> = ({ pushToast }) => {
     }
   };
 
+  /* A display paired by its code is not in the polled list yet (the portal refreshes every 20 s and the
+     TV itself needs a few seconds), so the freshly-read state stands in until the list catches up. */
   const display = useMemo(
-    () => (portal?.displays || []).find((d) => d.screenId === screenId) || null,
-    [portal, screenId]
+    () =>
+      (portal?.displays || []).find((d) => d.screenId === screenId)
+      || (screenId && paired && paired.screenId === screenId ? paired : null),
+    [portal, screenId, paired]
   );
+
+  /** The chosen room, with its displays. */
+  const room = useMemo(
+    () => (portal?.classrooms || []).find((c) => c.classroomId === classroomId) || null,
+    [portal, classroomId]
+  );
+
+  /** Displays the classroom list does not cover — a projector never filed under a room number. */
+  const looseScreens = useMemo(() => {
+    const filed = new Set((portal?.classrooms || []).flatMap((c) => c.screens.map((s) => s.screenId)));
+    return (portal?.displays || []).filter((d) => !filed.has(d.screenId));
+  }, [portal]);
+
+  const roomOptions = portal?.classrooms || [];
+  const pickedLabel = room ? room.name : display?.name || '';
 
   // Today's rooms that are only a name so far: their lectures show on the left, but there is no
   // screen to pick. Listed once each, in timetable order.
@@ -298,6 +481,9 @@ export const FacultyPortalPage: React.FC<Props> = ({ pushToast }) => {
     const rooms: string[] = [];
     for (const l of portal?.todayLectures || []) {
       if (l.screenId) continue;
+      /* A room that is on the classroom list is in the picker now (marked "no display linked"), so it
+         is not repeated here; this note is for a room the timetable only knows as typed text. */
+      if (l.classroomId) continue;
       const name = (l.roomName || '').trim();
       if (!name || seen.has(name)) continue;
       seen.add(name);
@@ -313,6 +499,18 @@ export const FacultyPortalPage: React.FC<Props> = ({ pushToast }) => {
      reads this instead of the raw poll, so nothing on screen can sit on an hour that has gone by. */
   const now = campusNow ?? portal.now;
 
+  /* The whole teaching week from the server's `week`, Monday first. Today is the only day a cast can
+     start from — the rest exist so that a class scheduled for another day reads as "it is on Tuesday"
+     instead of looking like a save that was lost. */
+  const weekDays = (portal.week || [])
+    .map((d) => ({
+      date: d.date,
+      isToday: d.date === now.date,
+      lectures: [...d.lectures].sort((a, b) => a.startTime.localeCompare(b.startTime)),
+    }))
+    .sort((a, b) => a.date.localeCompare(b.date));
+  const shownDay = weekDays.find((d) => d.date === viewDay) || null;
+
   // Say which of the two admin switches is missing: no Smart Cast profile at all, or a profile
   // whose casting toggle is off. The teacher cannot tell them apart otherwise, and the admin
   // sees a different screen in each case.
@@ -320,9 +518,17 @@ export const FacultyPortalPage: React.FC<Props> = ({ pushToast }) => {
     ? portal.profile
       ? 'Casting is not switched on for your account. Ask the Smart Cast admin to enable it (Smart Cast → Faculty → your name).'
       : 'Smart Cast has no faculty profile for you yet, so casting is off. Ask the admin to add you under Smart Cast → Faculty.'
-    : display && display.blocker
-      ? display.blocker
-      : '';
+    : room && room.screens.length === 0
+      ? `${room.name} has no display filed under it yet — the reminders for this class work, but casting needs the IT desk to register a screen in that room.`
+      : room && room.readyCount === 0
+      /* One dead display of three does not stop the lecture; a room where none of them can receive it does,
+         and the teacher is told which screen to go switch on. */
+      ? `${room.name}: none of its ${room.screens.length} display${room.screens.length === 1 ? ' is' : 's are'} ready — ${room.screens
+          .map((s) => `${s.name} (${s.blocker || 'not ready'})`)
+          .join('; ')}.`
+      : display && display.blocker
+        ? display.blocker
+        : '';
 
   return (
     <div className="space-y-6">
@@ -429,7 +635,7 @@ export const FacultyPortalPage: React.FC<Props> = ({ pushToast }) => {
           busy={busy}
           onStop={stop}
           onReconnect={reconnect}
-          displayLabel={display?.name || ''}
+          displayLabel={pickedLabel}
         />
       ) : (
         <CastCard title="Start casting" subtitle="Pick your lecture and the classroom display, then share your screen.">
@@ -438,9 +644,11 @@ export const FacultyPortalPage: React.FC<Props> = ({ pushToast }) => {
               <span className="block text-[13px] font-semibold text-[#290044]">Lecture to cast</span>
               {portal.todayLectures.length === 0 ? (
                 <p className="text-[13px] text-[#645573] leading-snug">
-                  Nothing on your timetable for {weekdayOf(now.date)} (today). Your classroom is
-                  listed here only for a day you have a lecture: the Smart Cast admin adds it under
-                  Smart Cast → Timetable, or imports the college timetable sheet.
+                  Nothing on your timetable for {weekdayOf(now.date)} (today) — so there is nothing to
+                  pick here. This list is <span className="font-semibold">today only</span>: a class you
+                  saved for another day is under “Your week” below, and it becomes pickable here on the
+                  day it is due. Below this box there is a way to cast a class that is genuinely not on
+                  today’s list.
                 </p>
               ) : (
                 <ul className="space-y-2 max-h-[220px] overflow-y-auto pr-1">
@@ -501,33 +709,90 @@ export const FacultyPortalPage: React.FC<Props> = ({ pushToast }) => {
               {portal.todayLectures.length > 0 && (
                 <p className="text-[12px] leading-snug text-[#8A7A98]">
                   A class whose end time has gone by is finished and listed for reference only — it cannot be
-                  cast. Click the highlighted class again to cast without tying it to a lecture (admins only).
+                  cast. Click the highlighted class again to let go of it.
                 </p>
+              )}
+              {/* The honest second way to cast: a class that is genuinely not on today's timetable (a
+                  substitute period, a cancelled period taken later, a lab that moved room and day). The
+                  old way needed an admin account, which is exactly who is not standing in the room. Now
+                  anyone can say so, and the server writes that statement into the cast history. */}
+              {!lectureId && (
+                <label className="flex items-start gap-2 rounded-lg border border-[#E6E0EC] bg-white p-3 cursor-pointer hover:bg-[#FAF8FC]">
+                  <input
+                    type="checkbox"
+                    checked={unscheduled}
+                    onChange={(e) => setUnscheduled(e.target.checked)}
+                    className="mt-0.5 w-4 h-4 shrink-0 accent-[#500071] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#8A2A78]"
+                  />
+                  <span className="text-[12px] leading-snug text-[#645573]">
+                    <span className="block text-[13px] font-semibold text-[#290044]">
+                      This class is not on today’s list
+                    </span>
+                    Tick this to cast a class you are actually taking right now that the timetable does
+                    not show today. The room and display you pick are used as usual, and the cast history
+                    records that the class was off-timetable, so the session is not counted against your
+                    schedule.
+                  </span>
+                </label>
               )}
             </div>
 
             <div className="space-y-2">
-              <span className="block text-[13px] font-semibold text-[#290044]">Classroom display</span>
+              <span className="block text-[13px] font-semibold text-[#290044]">Classroom</span>
+              {/* Two ways to say where the lesson goes, side by side because they are the same
+                  decision: pick a room the timetable already knows, or hand over the code a TV that
+                  nobody has registered yet is showing. */}
+              <div className="grid gap-3 sm:grid-cols-[minmax(0,2fr)_minmax(0,1fr)] sm:items-start">
+                <div className="space-y-2">
               <select
-                value={screenId}
-                onChange={(e) => setScreenId(e.target.value)}
-                aria-label="Classroom display"
+                value={classroomId ? `room:${classroomId}` : screenId ? `scr:${screenId}` : ''}
+                onChange={(e) => {
+                  const v = e.target.value;
+                  setPairNote('');
+                  setPairError('');
+                  if (v.startsWith('room:')) {
+                    setClassroomId(v.slice(5));
+                    setScreenId('');
+                  } else if (v.startsWith('scr:')) {
+                    setScreenId(v.slice(4));
+                    setClassroomId('');
+                  } else {
+                    setClassroomId('');
+                    setScreenId('');
+                  }
+                }}
+                aria-label="Classroom"
                 className="w-full px-3 py-2 rounded-lg border border-[#E6E0EC] bg-white text-[14px] text-[#1A1025] focus:outline-none focus:ring-2 focus:ring-[#8A2A78]"
               >
-                <option value="">Choose a display…</option>
-                {portal.displays.map((d) => (
-                  <option key={d.screenId} value={d.screenId}>
-                    {/* The room name on the door comes first: that is what the teacher looks for. A
-                        classroom knows its own TV, so the display name is enough after it; the building
-                        only helps for a display the classroom list does not know yet. */}
-                    {d.classroom
-                      ? `${d.classroom} — ${d.name}`
-                      : [d.name, d.building].filter(Boolean).join(' — ')}
-                    {d.ready ? '' : ' (not ready)'}
-                  </option>
-                ))}
+                <option value="">Choose a classroom…</option>
+                {/* The number on the door is the whole choice: a room with a projector and two TVs is
+                    one option and the lesson goes to all three. Below it, the rare display that no
+                    room number covers yet. */}
+                {roomOptions.length > 0 && (
+                  <optgroup label="My classrooms today">
+                    {roomOptions.map((c) => (
+                      <option key={c.classroomId} value={`room:${c.classroomId}`}>
+                        {c.screens.length === 0
+                          ? `${c.name} — no display linked yet`
+                          : `${c.name} — ${c.screens.length} screen${c.screens.length === 1 ? '' : 's'}${
+                              c.screens.length > 1 ? ` (${c.readyCount} ready)` : ''
+                            }${c.readyCount === 0 ? ' (not ready)' : ''}`}
+                      </option>
+                    ))}
+                  </optgroup>
+                )}
+                {looseScreens.length > 0 && (
+                  <optgroup label="Displays not filed under a classroom">
+                    {looseScreens.map((d) => (
+                      <option key={d.screenId} value={`scr:${d.screenId}`}>
+                        {[d.name, d.building].filter(Boolean).join(' — ')}
+                        {d.ready ? '' : ' (not ready)'}
+                      </option>
+                    ))}
+                  </optgroup>
+                )}
               </select>
-              {portal.displays.length === 0 && (
+              {roomOptions.length === 0 && looseScreens.length === 0 && (
                 <p className="text-[12px] text-[#8A7A98] leading-snug">
                   Nothing to choose yet: a classroom appears here on a day you are scheduled to teach in it.
                 </p>
@@ -541,6 +806,97 @@ export const FacultyPortalPage: React.FC<Props> = ({ pushToast }) => {
                   work, casting needs the admin to register a screen in that room and link it under Smart
                   Cast → Timetable → Classrooms.
                 </p>
+              )}
+                </div>
+
+                {/* The TV-side half of the same choice: a freshly installed player sits on its code
+                    screen with nowhere to type the code, because the page that used to take it is an
+                    admin page. The server registers the screen, switches casting on for it and files it
+                    under the room this teacher is teaching in today. */}
+                <div className="rounded-xl border border-[#E6E0EC] bg-[#FAF7FC] p-3 space-y-2">
+                  <span className="flex items-center gap-1.5 text-[12px] font-semibold text-[#290044]">
+                    <KeyRound className="w-3.5 h-3.5 shrink-0" /> Pair a display
+                  </span>
+                  <input
+                    value={pairCode}
+                    onChange={(e) => setPairChars(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key !== 'Enter') return;
+                      e.preventDefault();
+                      if (!pairBusy) pairByCode();
+                    }}
+                    placeholder="Code from the TV"
+                    aria-label="Pairing code shown on the TV"
+                    autoComplete="off"
+                    autoCapitalize="characters"
+                    spellCheck={false}
+                    maxLength={7}
+                    className="w-full px-3 py-2 rounded-lg border border-[#E6E0EC] bg-white text-[16px] font-semibold uppercase tracking-[0.3em] text-[#1A1025] placeholder:font-normal placeholder:normal-case placeholder:tracking-normal placeholder:text-[#A99BB5] focus:outline-none focus:ring-2 focus:ring-[#8A2A78]"
+                  />
+                  <button
+                    type="button"
+                    onClick={pairByCode}
+                    disabled={pairBusy || pairCode.length !== 6}
+                    className="w-full inline-flex items-center justify-center gap-2 px-3 py-2 rounded-lg bg-[#500071] hover:bg-[#8A2A78] active:bg-[#290044] text-white text-[13px] font-semibold focus:outline-none focus-visible:ring-2 focus-visible:ring-[#EEE3B0] disabled:opacity-50 transition-colors"
+                  >
+                    {pairBusy ? 'Pairing…' : 'PAIR'}
+                  </button>
+                  {pairError && (
+                    <p className="flex items-start gap-1.5 text-[12px] text-red-700 leading-snug">
+                      <TriangleAlert className="w-3.5 h-3.5 mt-0.5 shrink-0" /> {pairError}
+                    </p>
+                  )}
+                </div>
+              </div>
+
+              {/* The same three steps the TV itself lists, from this end: a teacher reading either one
+                  gets the same answer. Shown while nothing is chosen yet. */}
+              {!room && !display && !pairNote && (
+                <ol className="list-decimal list-inside space-y-0.5 text-[12px] text-[#8A7A98] leading-snug">
+                  <li>Switch the TV on and open the Nexora player — it shows a six-character code.</li>
+                  <li>Put this laptop on the same Wi-Fi network as the TV.</li>
+                  <li>Type those six characters in the box above and press PAIR.</li>
+                </ol>
+              )}
+              {pairNote && (
+                <p className="flex items-start gap-1.5 text-[12px] text-emerald-700 leading-snug">
+                  <MonitorCheck className="w-3.5 h-3.5 mt-0.5 shrink-0" /> {pairNote}
+                </p>
+              )}
+              {pairWatching && (
+                <p className="text-[12px] text-[#8A7A98] leading-snug">
+                  Waiting for the display to come online — this line updates by itself.
+                </p>
+              )}
+
+              {/* The room the teacher picked, screen by screen: a class of thirty finds out fast that
+                  one of the three TVs is dark, so say it here, before the lecture starts. */}
+              {room && (
+                <div className="rounded-lg border border-[#E6E0EC] bg-white p-3 space-y-1.5">
+                  <p className="flex items-center gap-2 text-[13px] font-semibold text-[#290044]">
+                    {room.readyCount > 0 ? <MonitorCheck className="w-4 h-4" /> : <MonitorOff className="w-4 h-4" />}
+                    {room.name}
+                    <CastPill
+                      status={room.screens.length === 0 ? 'Unlinked' : room.readyCount === room.screens.length ? 'Live' : room.readyCount ? 'Waiting' : 'Offline'}
+                      dot={room.readyCount > 0}
+                    />
+                  </p>
+                  <p className="text-[12px] text-[#645573] leading-snug">
+                    {room.screens.length === 0
+                      ? 'No display is filed under this classroom yet, so it cannot take your screen. Your reminders for this class work as they are; the IT desk has to register a screen in the room and file it under this room number (Smart Cast → Timetable → Classrooms), and it appears here by itself.'
+                      : `Casting to this classroom sends your screen to all ${room.screens.length} of its displays at once.`}
+                  </p>
+                  <ul className="space-y-1">
+                    {room.screens.map((s) => (
+                      <li key={s.screenId} className="flex items-start justify-between gap-2 text-[12px] leading-snug">
+                        <span className="text-[#1A1025] truncate">{s.name}</span>
+                        <span className={s.ready ? 'text-emerald-700' : 'text-amber-800'}>
+                          {s.ready ? 'ready' : s.blocker || 'not ready'}
+                        </span>
+                      </li>
+                    ))}
+                  </ul>
+                </div>
               )}
               {display && (
                 <div className="rounded-lg border border-[#E6E0EC] bg-white p-3 space-y-1.5">
@@ -586,7 +942,7 @@ export const FacultyPortalPage: React.FC<Props> = ({ pushToast }) => {
             <button
               type="button"
               onClick={begin}
-              disabled={busy || !portal.canCast || !screenId}
+              disabled={busy || !portal.canCast || (!screenId && !classroomId)}
               className="inline-flex items-center gap-2 px-6 py-3 rounded-xl bg-[#500071] text-white text-[15px] font-bold hover:bg-[#8A2A78] transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#EEE3B0] disabled:opacity-50"
             >
               <ScreenShare className="w-5 h-5" />
@@ -604,6 +960,81 @@ export const FacultyPortalPage: React.FC<Props> = ({ pushToast }) => {
             program the classroom is left with a frozen picture; “Chrome tab” sends only that tab. You will be told
             on screen if the shared picture stops moving.
           </p>
+        </CastCard>
+      )}
+
+      {/* The rest of the week, in the teacher's own words: "I saved a class, where is it?" Without this
+          an edit made on Thursday to a Tuesday slot looks like a lost save, because the picker above is
+          today only — and that is deliberate, it is what keeps a lecture tied to its real day. */}
+      {weekDays.length > 0 && (
+        <CastCard
+          title="Your week"
+          subtitle="Monday to Sunday. Today is the day you can cast from; the other days are here so nothing you saved looks missing."
+        >
+          <div className="flex flex-wrap gap-2">
+            {weekDays.map((d) => {
+              const open = d.isToday || viewDay === d.date;
+              return (
+                <button
+                  key={d.date}
+                  type="button"
+                  onClick={() => setViewDay(d.isToday ? '' : d.date)}
+                  aria-pressed={open}
+                  aria-label={`${weekdayOf(d.date)} ${dayNumOf(d.date)}: ${d.lectures.length} class${d.lectures.length === 1 ? '' : 'es'}${d.isToday ? ' (today)' : ''}`}
+                  className={`min-w-[76px] rounded-lg border px-3 py-2 text-center transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#8A2A78] ${
+                    open ? 'border-[#500071] bg-[#FAF8FC]' : 'border-[#E6E0EC] bg-white hover:bg-[#FAF8FC]'
+                  }`}
+                >
+                  <span className="block text-[11px] font-semibold uppercase tracking-wide text-[#645573]">
+                    {shortDayOf(d.date)}
+                  </span>
+                  <span className="block text-[16px] font-bold leading-tight text-[#290044]">{dayNumOf(d.date)}</span>
+                  <span className={`block text-[11px] ${d.isToday ? 'font-semibold text-[#8A2A78]' : 'text-[#8A7A98]'}`}>
+                    {d.isToday ? 'today' : d.lectures.length ? `${d.lectures.length} class${d.lectures.length === 1 ? '' : 'es'}` : 'free'}
+                  </span>
+                </button>
+              );
+            })}
+          </div>
+
+          {shownDay ? (
+            <div className="mt-3 rounded-lg border border-[#E6E0EC] bg-white p-3 space-y-1.5">
+              <p className="text-[13px] font-semibold text-[#290044]">
+                {weekdayOf(shownDay.date)} {dayNumOf(shownDay.date)}
+                <span className="ml-1 font-normal text-[#645573]">
+                  — {shownDay.lectures.length ? `${shownDay.lectures.length} class${shownDay.lectures.length === 1 ? '' : 'es'}` : 'no classes for you'}
+                </span>
+              </p>
+              {shownDay.lectures.length === 0 ? (
+                <p className="text-[12px] text-[#645573] leading-snug">Nothing is scheduled for you that day.</p>
+              ) : (
+                <ul className="space-y-1">
+                  {shownDay.lectures.map((l, i) => (
+                    <li key={`${shownDay.date}-${i}`} className="text-[12px] leading-snug">
+                      <span className="font-semibold text-[#290044]">
+                        {shortTime(l.startTime)}–{shortTime(l.endTime)}
+                      </span>{' '}
+                      <span className="text-[#1A1025]">{l.subject}</span>{' '}
+                      {l.classLabel && <span className="text-[#645573]">({l.classLabel})</span>}
+                      <span className="text-[#8A7A98]"> · {l.roomName || 'classroom not named'}</span>
+                      {/cancel/i.test(l.status) && <span className="text-[#8A7A98]"> · cancelled</span>}
+                    </li>
+                  ))}
+                </ul>
+              )}
+              <p className="text-[11px] text-[#8A7A98] leading-snug">
+                {weekdayOf(shownDay.date)} is not today, so these are listed for reading only — a class
+                appears under “Lecture to cast” on the day it is due. Saving a slot does not move a day
+                that has already gone by, and it does not pull a future day into today.
+              </p>
+            </div>
+          ) : (
+            <p className="mt-3 text-[12px] text-[#645573] leading-snug">
+              Tap another day to see the classes saved for it. If the class you edited is not on today’s
+              date, that is why it is not in the list above — it is due on its own day, and that is when
+              it becomes castable.
+            </p>
+          )}
         </CastCard>
       )}
 

@@ -395,6 +395,27 @@ export const TvPlayerPage: React.FC<TvPlayerPageProps> = ({
       el.play().catch(() => undefined);
     }
   }, [castReceiverOn, castReceiver.state.status]);
+  /**
+   * While a lecture is on the wall the page behind the picture is pure black. A television's WebView
+   * often lays the page out a few pixels short of the panel edge (and several sets then zoom the
+   * picture a touch), so any gap at the edge used to show the purple signage background - which the
+   * room reads as "the cast stopped and went back to the app". Black there reads as black frame.
+   */
+  useEffect(() => {
+    if (!castReceiverOn) return;
+    const onAir = castReceiver.state.status === 'receiving' || castReceiver.state.status === 'lost';
+    if (!onAir) return;
+    const html = document.documentElement;
+    const body = document.body;
+    const wasHtml = html.style.background;
+    const wasBody = body.style.background;
+    html.style.background = '#000';
+    body.style.background = '#000';
+    return () => {
+      html.style.background = wasHtml;
+      body.style.background = wasBody;
+    };
+  }, [castReceiverOn, castReceiver.state.status]);
   const logoTapCountRef = useRef<number>(0);
   const logoTapTimerRef = useRef<number | null>(null);
   const tickerSyncPauseUntilRef = useRef<number>(0);
@@ -1113,15 +1134,36 @@ export const TvPlayerPage: React.FC<TvPlayerPageProps> = ({
   }
 
   if (!currentSlide || !currentSlide.media) {
+    /* A display with no playlist is still a cast target. This branch used to replace the whole page,
+       so the cast layer (which lives in the main return below) was never mounted here and a faculty
+       cast arrived on a screen that kept showing this notice - exactly the room-355 symptom. The
+       overlay is a sibling rather than a child so the card's space-y-5 cannot nudge the full-screen
+       video out of place. */
     return (
-      <div className="fixed inset-0 bg-[#1A0B2E] text-white flex flex-col items-center justify-center space-y-5 p-6 text-center">
+      <>
+        {castReceiverOn && (
+          <CastReceiverOverlay
+            state={castReceiver.state}
+            videoRef={castReceiver.videoRef}
+            screenName={activeScreen?.name}
+            onPlay={castReceiver.resume}
+          />
+        )}
+        <div className="fixed inset-0 bg-[#1A0B2E] text-white flex flex-col items-center justify-center space-y-5 p-6 text-center">
         <Monitor className="w-16 h-16 text-[#EEE3B0] animate-pulse" />
         <h2 className="text-2xl font-bold font-display">
-          {assignedPlaylist ? 'Playlist Has No Media Slides' : 'No Playlist Assigned'}
+          {castReceiverOn
+            ? 'Ready for Class Casting'
+            : assignedPlaylist ? 'Playlist Has No Media Slides' : 'No Playlist Assigned'}
         </h2>
         <p className="text-white/75 text-sm max-w-md">
-          Screen <strong>{activeScreen?.id || selectedScreenId}</strong> ({activeScreen?.name || 'TV'}) currently has{' '}
-          {assignedPlaylist ? `empty playlist "${assignedPlaylist.name}"` : 'no playlist assigned'}.
+          {castReceiverOn ? (
+            <>No playlist is assigned to <strong>{activeScreen?.id || selectedScreenId}</strong>, so this
+              display is kept free for live lectures. Start a cast from the faculty laptop and it appears here.</>
+          ) : (
+            <>Screen <strong>{activeScreen?.id || selectedScreenId}</strong> ({activeScreen?.name || 'TV'}) currently has{' '}
+              {assignedPlaylist ? `empty playlist "${assignedPlaylist.name}"` : 'no playlist assigned'}.</>
+          )}
         </p>
         {!isKioskMode && (
           <div className="bg-black/40 border border-white/15 rounded-xl p-4 space-y-3 w-full max-w-md text-left">
@@ -1172,7 +1214,8 @@ export const TvPlayerPage: React.FC<TvPlayerPageProps> = ({
             </div>
           </div>
         )}
-      </div>
+        </div>
+      </>
     );
   }
 
@@ -1248,6 +1291,7 @@ export const TvPlayerPage: React.FC<TvPlayerPageProps> = ({
           state={castReceiver.state}
           videoRef={castReceiver.videoRef}
           screenName={activeScreen?.name}
+          onPlay={castReceiver.resume}
         />
       )}
 

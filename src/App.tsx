@@ -98,8 +98,8 @@ export default function App() {
       window.location.search.includes('kiosk') ||
       window.location.search.includes('cast') ||
       window.location.pathname.includes('player'));
-  // ?portal=1 is the installed Faculty Portal app's start URL (see public/faculty.webmanifest):
-  // a faculty member who clicks their desktop icon lands on their own timetable, not the CMS.
+  // ?portal=1 is the start URL the Nexora desktop app opens when its tray icon says "Open Faculty
+  // Portal": the faculty member lands on their own timetable, not the CMS.
   const isPortalUrl = typeof window !== 'undefined' && urlParams?.get('portal') === '1';
   const [activeRoute, setActiveRoute] = useState<PageRoute>(
     isPlayerUrl ? 'player' : isPortalUrl ? 'faculty' : 'dashboard'

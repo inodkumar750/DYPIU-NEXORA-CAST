@@ -1,6 +1,7 @@
 using System;
 using System.IO;
 using System.Net;
+using System.Net.Sockets;
 using System.Text;
 
 namespace NexoraSmartCast
@@ -23,8 +24,14 @@ namespace NexoraSmartCast
     ///      warning to accept;
     ///   3. otherwise open the plain address as typed, exactly as before.
     ///
-    /// The classroom display is deliberately not touched: a receiver needs no secure address, so
-    /// the TVs and the APK keep the plain http port and keep showing signage after a restart.
+    /// Step 1 looks on more than the one port in the settings file. A laptop that runs the server
+    /// itself keeps the campus address it was installed with (that is the address to use at
+    /// college), while the server on it is started on its own development port - and opening the
+    /// campus address then gives the browser's own "can't reach this page" page, which reads as a
+    /// broken app. So: this laptop answers as a Nexora server on any of the ports it is run on,
+    /// open it there. The classroom display is deliberately not touched: a receiver needs no
+    /// secure address, so the TVs and the APK keep the plain http port and keep showing signage
+    /// after a restart.
     /// </summary>
     internal static class PortalAddress
     {
@@ -33,9 +40,24 @@ namespace NexoraSmartCast
         /// longer push reminders to this laptop (Notifier.OriginAllowed).
         public static string OpenedHost = "";
 
+        /// The other ports the server is run on, tried when the port in the settings file does not
+        /// answer on this laptop: 5100 is the port the DYPIU server runs on here, 5000 the campus
+        /// default, the rest are the ports the CMS is served from while it is being worked on. A
+        /// closed port on this laptop refuses at once, so trying five costs nothing.
+        static readonly int[] KnownPorts = { 5100, 5000, 4173, 3000, 8080 };
+
         static string cached = "";
         static DateTime cachedAt = DateTime.MinValue;
         const int FreshSeconds = 300;
+
+        /// Drops the five-minute memory of which address was chosen. The tray app calls this whenever
+        /// the campus address is re-read, so a server that has since started - or moved to another port
+        /// on this laptop - is picked up at once instead of up to five minutes later.
+        public static void Forget()
+        {
+            cached = "";
+            cachedAt = DateTime.MinValue;
+        }
 
         /// The Faculty Portal address to open. Empty when no campus server is configured.
         public static string Resolve()
@@ -51,22 +73,20 @@ namespace NexoraSmartCast
             string best = plain;
             string host = typed.Host;
 
-            // Already a local name: the plain address is secure as it stands, probe nothing.
-            if (!IsLoopback(host))
+            // The server answers on this laptop (usually: it runs on it): open it there, on the port
+            // it really uses. A loopback address counts as secure, so casting works in this window.
+            int local = LocalPort(typed.Port);
+            if (local > 0)
             {
-                string local = TryLoopback(typed.Port);
-                if (local.Length > 0)
+                best = "http://127.0.0.1:" + local + "/?portal=1";
+                host = "127.0.0.1";
+            }
+            else if (!IsLoopback(host))
+            {
+                int secure = SecurePort(Settings.Origin);
+                if (secure > 0 && secure != typed.Port)
                 {
-                    best = local;
-                    host = "127.0.0.1";
-                }
-                else
-                {
-                    int secure = SecurePort(Settings.Origin);
-                    if (secure > 0 && secure != typed.Port)
-                    {
-                        best = "https://" + host + ":" + secure + "/?portal=1";
-                    }
+                    best = "https://" + host + ":" + secure + "/?portal=1";
                 }
             }
 
@@ -74,6 +94,25 @@ namespace NexoraSmartCast
             cached = best;
             cachedAt = DateTime.Now;
             return best;
+        }
+
+        /// True when the portal would answer something, so a window opened now is worth opening.
+        /// The tray app asks this before it opens or reopens the portal: a window against a server
+        /// that is switched off, or against a campus address this laptop cannot reach, shows the
+        /// browser's own error page and answers nothing.
+        public static bool Reachable()
+        {
+            Uri typed;
+            if (!Addr.Try(Settings.ServerUrl, out typed)) return false;
+
+            string origin = Settings.Origin;
+            if (origin.Length > 0 && IsNexora(Get(origin + "/api/health", 1500))) return true;
+            if (LocalPort(typed.Port) > 0) return true;
+
+            /* Nothing was recognised, but something is listening there: an older server that does
+               not say CampusCast, or an https address this plain probe cannot read. Open it and let
+               the page speak for itself rather than refusing a portal that works. */
+            return Listening(typed.Host, typed.Port, 1000);
         }
 
         static bool IsLoopback(string host)
@@ -88,10 +127,22 @@ namespace NexoraSmartCast
             return body.Length > 0 && body.IndexOf("CampusCast", StringComparison.OrdinalIgnoreCase) >= 0;
         }
 
-        static string TryLoopback(int port)
+        /// A port on this laptop that is serving the Nexora portal, or 0 when it serves none. The
+        /// configured port is asked first, so a working setup is never moved sideways.
+        static int LocalPort(int preferred)
         {
-            string body = Get("http://127.0.0.1:" + port + "/api/health", 1200);
-            return IsNexora(body) ? "http://127.0.0.1:" + port + "/?portal=1" : "";
+            if (preferred > 0 && NexoraHere(preferred)) return preferred;
+            foreach (int port in KnownPorts)
+            {
+                if (port == preferred) continue;
+                if (NexoraHere(port)) return port;
+            }
+            return 0;
+        }
+
+        static bool NexoraHere(int port)
+        {
+            return IsNexora(Get("http://127.0.0.1:" + port + "/api/health", 900));
         }
 
         static int SecurePort(string origin)
@@ -101,6 +152,29 @@ namespace NexoraSmartCast
             if (!IsNexora(body)) return 0;
             int port = JsonNumber(body, "castSecurePort");
             return (port > 0 && port < 65536) ? port : 0;
+        }
+
+        /// Does anything answer at all? Capped in milliseconds on purpose: Windows waits around
+        /// twenty seconds for an address that drops packets, which is exactly the long "took too
+        /// long to respond" page this method exists to avoid.
+        static bool Listening(string host, int port, int milliseconds)
+        {
+            try
+            {
+                var client = new TcpClient();
+                try
+                {
+                    IAsyncResult start = client.BeginConnect(host, port, null, null);
+                    if (!start.AsyncWaitHandle.WaitOne(milliseconds)) return false;
+                    client.EndConnect(start);
+                    return true;
+                }
+                finally { client.Close(); }
+            }
+            catch
+            {
+                return false;
+            }
         }
 
         static string Get(string url, int milliseconds)

@@ -12,8 +12,8 @@ import multer from 'multer';
 import { pool } from '../db.js';
 import { asyncHandler, HttpError } from '../utils/http.js';
 import { requireMenu } from '../middleware/auth.js';
-import { castId, castLog, findTimeClash, ensureDayLectures, zonedToday, zonedNowSql } from '../services/castCore.js';
-import { analyse, commitImport, templateCsv } from '../services/castImport.js';
+import { cancelSlot, castId, castLog, findTimeClash, ensureDayLectures, syncSlotLectures, zonedToday, zonedNowSql } from '../services/castCore.js';
+import { analyse, commitImport, normalizeSemester, templateCsv } from '../services/castImport.js';
 import { addClassroom, listClassrooms, registerClassroom, removeClassroom, updateClassroom } from '../services/castClassrooms.js';
 
 const router = Router();
@@ -39,17 +39,29 @@ const sheetUpload = multer({
   },
 }).single('file');
 
-const forgetSheet = (file) => { if (file?.path) fs.promises.unlink(file.path).catch(() => undefined); };
+/* Uploads are deleted as soon as the sheet has been read. For diagnosis only: when CAST_IMPORT_KEEP names a
+   folder, the last sheet is also copied there before deletion, so a preview that read too few rows can be
+   checked afterwards. Off unless that variable is set when the server starts. */
+const forgetSheet = (file) => {
+  if (!file?.path) return;
+  const keep = (process.env.CAST_IMPORT_KEEP || '').trim();
+  if (!keep) { fs.promises.unlink(file.path).catch(() => undefined); return; }
+  const copy = path.join(keep, `last-sheet${path.extname(file.path)}`);
+  fs.promises.mkdir(keep, { recursive: true })
+    .then(() => fs.promises.copyFile(file.path, copy))
+    .catch(() => undefined)
+    .then(() => fs.promises.unlink(file.path).catch(() => undefined));
+};
 
 /* A slot may name its classroom in text instead of being tied to a registered display, so the screen
    join is a LEFT JOIN and roomName is whatever the campus actually knows about that classroom. */
 const TT_SELECT = `SELECT t.id, t.facultyUserId, u.name AS facultyName, t.screenId, s.name AS screenName,
   t.roomLabel, COALESCE(NULLIF(t.roomLabel,''), s.name) AS roomName,
-  s.building, s.floor, t.department, t.subject, t.classLabel, t.dayOfWeek,
+  s.building, s.floor, t.department, t.semester, t.subject, t.classLabel, t.dayOfWeek,
   DATE_FORMAT(t.startTime24,'%H:%i') AS startTime, DATE_FORMAT(t.endTime24,'%H:%i') AS endTime,
   t.status, t.notes
   FROM (SELECT id, faculty_user_id AS facultyUserId, screen_id AS screenId, room_label AS roomLabel,
-          department, subject, class_label AS classLabel, day_of_week AS dayOfWeek, start_time AS startTime24,
+          department, semester, subject, class_label AS classLabel, day_of_week AS dayOfWeek, start_time AS startTime24,
           end_time AS endTime24, status, notes FROM timetable_entries) t
   JOIN users u ON u.id = t.facultyUserId
   LEFT JOIN screens s ON s.id = t.screenId`;
@@ -72,6 +84,9 @@ function cleanBody(b = {}) {
     screenId: String(b.screenId || '').trim(),
     roomLabel: String(b.roomLabel || '').trim().slice(0, 80),
     department: String(b.department || '').trim().slice(0, 120),
+    // Written the same way the import writes it, so "Sem 2" typed here and "SEM-2" in a sheet both
+    // become "Semester 2" and land in the same bucket when the admin filters by semester.
+    semester: normalizeSemester(b.semester).slice(0, 40),
     subject: String(b.subject || '').trim().slice(0, 120),
     classLabel: String(b.classLabel || '').trim().slice(0, 80),
     dayOfWeek: day,
@@ -111,6 +126,8 @@ router.patch('/classrooms/:id', canManage, asyncHandler(async (req, res) => {
     name: body.name,
     // screenId is only touched when the request mentions it, so a rename never unlinks the display.
     ...(body.screenId === undefined ? {} : { screenId: body.screenId }),
+    // screenIds (a list) is the group editor: it replaces every display filed under this classroom.
+    ...(body.screenIds === undefined ? {} : { screenIds: body.screenIds }),
   }, req.user);
   res.json({ success: true, ...out });
 }));
@@ -136,8 +153,37 @@ router.get('/timetable', canManage, asyncHandler(async (req, res) => {
     if (rooms[0].screenId) { parts.push('t.screenId = ?'); args.push(rooms[0].screenId); }
     where += ` AND (${parts.join(' OR ')})`;
   }
+  /* The college keeps one sheet per department per semester, so both are first-class filters: a
+     department narrows to its own stream, a semester narrows to the year of study inside it. The
+     values come from /timetable/facets, so what can be picked is always what is actually saved. */
+  if (req.query.department) {
+    const v = String(req.query.department);
+    /* NO_TAG: the "No department" choice, for slots no sheet ever named — everything imported before
+       tagging existed, and rows from a sheet whose Department column was left empty. */
+    if (v === '__none__') where += " AND t.department = ''";
+    else { where += ' AND t.department = ?'; args.push(v); }
+  }
+  if (req.query.semester) {
+    const v = String(req.query.semester);
+    if (v === '__none__') where += " AND t.semester = ''";
+    else { where += ' AND t.semester = ?'; args.push(v); }
+  }
   const [rows] = await pool.query(`${TT_SELECT} WHERE 1=1 ${where.replace(/t\./g, 't.')} ORDER BY t.dayOfWeek, t.startTime24`, args);
   res.json({ success: true, entries: rows });
+}));
+
+/* What the timetable can be filtered by: the departments and semesters the saved slots actually
+   carry, each with how many slots it holds so the dropdown can show "BBA (24)". A blank tag is
+   returned as "" — a slot from an old sheet with neither column — so those are reachable too. */
+router.get('/timetable/facets', canManage, asyncHandler(async (req, res) => {
+  const grab = async (column) => {
+    const [rows] = await pool.query(
+      `SELECT ${column} AS value, COUNT(*) AS slots FROM timetable_entries
+        WHERE status = 'Active' GROUP BY ${column} ORDER BY slots DESC, value ASC`
+    );
+    return rows.map((r) => ({ value: String(r.value ?? ''), slots: Number(r.slots) }));
+  };
+  res.json({ success: true, departments: await grab('department'), semesters: await grab('semester') });
 }));
 
 router.post('/timetable', canManage, asyncHandler(async (req, res) => {
@@ -151,10 +197,10 @@ router.post('/timetable', canManage, asyncHandler(async (req, res) => {
   }
   const id = castId('tte');
   await pool.query(
-    `INSERT INTO timetable_entries (id, faculty_user_id, screen_id, room_label, department, subject, class_label,
+    `INSERT INTO timetable_entries (id, faculty_user_id, screen_id, room_label, department, semester, subject, class_label,
        day_of_week, start_time, end_time, notes, created_by)
-     VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`,
-    [id, b.facultyUserId, b.screenId || null, b.roomLabel || null, b.department, b.subject, b.classLabel, b.dayOfWeek, b.startTime, b.endTime, b.notes, req.user.id]
+     VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+    [id, b.facultyUserId, b.screenId || null, b.roomLabel || null, b.department, b.semester, b.subject, b.classLabel, b.dayOfWeek, b.startTime, b.endTime, b.notes, req.user.id]
   );
   if (clash) await castLog({ actor: req.user.id, action: 'timetable-force', detail: `overrode clash with ${clash.what} on create ${id}` });
   /* A typed classroom on a slot is a classroom the campus has: keep it in the list so the next slot
@@ -190,75 +236,14 @@ router.patch('/timetable/:id', canManage, asyncHandler(async (req, res) => {
     throw new HttpError(409, `Clash: ${clash.by === 'faculty' ? 'this faculty already has' : 'this classroom already hosts'} ${clash.what} at the same time.`);
   }
   await pool.query(
-    `UPDATE timetable_entries SET faculty_user_id=?, screen_id=?, room_label=?, department=?, subject=?, class_label=?,
+    `UPDATE timetable_entries SET faculty_user_id=?, screen_id=?, room_label=?, department=?, semester=?, subject=?, class_label=?,
        day_of_week=?, start_time=?, end_time=?, notes=? WHERE id=?`,
-    [base.facultyUserId, base.screenId || null, base.roomLabel || null, base.department, base.subject, base.classLabel, base.dayOfWeek, base.startTime, base.endTime, base.notes, req.params.id]
+    [base.facultyUserId, base.screenId || null, base.roomLabel || null, base.department, base.semester, base.subject, base.classLabel, base.dayOfWeek, base.startTime, base.endTime, base.notes, req.params.id]
   );
-  /* A class whose old window already passed was closed as Missed (never cast) or Completed (cast at
-     least once), and every update below only touches Scheduled/Ongoing rows — so moving the slot to a
-     later time today left the portal showing the dead time forever and the teacher could not cast in
-     the new window at all. Give the row back as today's class when the new window has not finished yet.
-     "Has any cast session" is the wrong test and was the bug: a class already cast in the old window is
-     exactly the one that must be castable in the new one, and its past sessions stay in cast history.
-     Only an *unfinished* session — that classroom is on air at this very moment — may not have the
-     window pulled out from under it. */
-  await pool.query(
-    `UPDATE lectures SET start_at=CONCAT(DATE(lecture_date), ' ', ?), end_at=CONCAT(DATE(lecture_date), ' ', ?),
-       status='Scheduled', cancel_reason='', reminded_at=NULL, tv_cue_soon_at=NULL, tv_cue_now_at=NULL,
-       notify_email_at=NULL, notify_push_at=NULL
-      WHERE timetable_entry_id=? AND lecture_date=? AND status IN ('Missed','Completed')
-        AND DAYOFWEEK(lecture_date)-1=?
-        AND CONCAT(DATE(lecture_date), ' ', ?) > ?
-        AND NOT EXISTS (SELECT 1 FROM cast_sessions s WHERE s.lecture_id = lectures.id
-                         AND s.status IN ('Waiting','Connecting','Live'))`,
-    [base.startTime, base.endTime, req.params.id, zonedToday(), base.dayOfWeek, base.endTime, zonedNowSql()]
-  );
-  /* "Ongoing" written by the clock is not "someone is teaching": the row is opened the moment its start
-     time arrives, whether or not anybody ever cast it. The updates below deliberately skip Ongoing rows
-     (a classroom in the middle of a live cast must not have its window pulled away), so moving a slot to
-     a later time left the portal showing the old window for the rest of the day. A row whose cast
-     sessions have all ended is not on air - close it back to Scheduled first and the updates below
-     bring it up to date; the next tick opens it again if the new window has already started, or closes
-     it as Missed if the new window is over. Only an unfinished session holds the row where it is. */
-  await pool.query(
-    `UPDATE lectures SET status='Scheduled', cancel_reason='', reminded_at=NULL, tv_cue_soon_at=NULL,
-       tv_cue_now_at=NULL, notify_email_at=NULL, notify_push_at=NULL
-      WHERE timetable_entry_id=? AND lecture_date >= ? AND status='Ongoing'
-        AND NOT EXISTS (SELECT 1 FROM cast_sessions s WHERE s.lecture_id = lectures.id
-                         AND s.status IN ('Waiting','Connecting','Live'))`,
-    [req.params.id, zonedToday()]
-  );
-  // Today's and later lectures keep up with the slot. Attaching a display to a slot that only had a
-  // typed classroom hands its screen cues back, so the classroom display still gets the card for the
-  // rest of the day (the reminder channels each look at their own stamp).
-  const attached = !old[0].screen_id && base.screenId;
-  await pool.query(
-    `UPDATE lectures SET screen_id=?, room_label=?, subject=?, class_label=?, department=?,
-       tv_cue_soon_at = CASE WHEN ? = 1 THEN NULL ELSE tv_cue_soon_at END,
-       tv_cue_now_at = CASE WHEN ? = 1 THEN NULL ELSE tv_cue_now_at END,
-       reminded_at = CASE WHEN ? = 1 THEN NULL ELSE reminded_at END
-      WHERE timetable_entry_id=? AND lecture_date >= ? AND status IN ('Scheduled','Ongoing')`,
-    [base.screenId || null, base.roomLabel || null, base.subject, base.classLabel, base.department,
-      attached ? 1 : 0, attached ? 1 : 0, attached ? 1 : 0, req.params.id, zonedToday()]
-  );
-  // The new times too, otherwise a time you change here is not the time the portal and the classroom
-  // display show (the lecture row was generated from the slot when the day started). A lecture still
-  // Ongoing after the step above is one being cast at this moment - that window is left alone on
-  // purpose, because a class on air must not have its window moved under it.
-  await pool.query(
-    `UPDATE lectures SET start_at=CONCAT(DATE(lecture_date), ' ', ?), end_at=CONCAT(DATE(lecture_date), ' ', ?),
-       cancel_reason='', reminded_at=NULL, tv_cue_soon_at=NULL, tv_cue_now_at=NULL
-      WHERE timetable_entry_id=? AND lecture_date >= ? AND status='Scheduled'
-        AND (start_at <> CONCAT(DATE(lecture_date), ' ', ?) OR end_at <> CONCAT(DATE(lecture_date), ' ', ?))`,
-    [base.startTime, base.endTime, req.params.id, zonedToday(), base.startTime, base.endTime]
-  );
-  // Moved to another weekday: the rows materialised on the old weekday are no longer this slot's
-  // class, so drop the not-yet-held ones. The right date's row comes back by itself — today's row on
-  // the ensureDayLectures below, a later date's row when that day is generated.
-  await pool.query(
-    "DELETE FROM lectures WHERE timetable_entry_id=? AND status='Scheduled' AND lecture_date >= ? AND DAYOFWEEK(lecture_date)-1 <> ?",
-    [req.params.id, zonedToday(), base.dayOfWeek]
-  );
+  // Everything that has to follow the slot — today's lecture row, the ones for the rest of the week,
+  // a display that was just attached, a weekday that moved — lives in one helper the import's replace
+  // mode uses too, so the two paths cannot drift apart.
+  await syncSlotLectures(req.params.id, base, { prevScreenId: old[0].screen_id || null });
   // Same as on create: a typed classroom is filed in the classroom list, so it is there to pick next
   // time (a room renamed on this slot adds the new spelling).
   if (!base.screenId) await registerClassroom({ name: base.roomLabel, actor: req.user });
@@ -268,13 +253,8 @@ router.patch('/timetable/:id', canManage, asyncHandler(async (req, res) => {
 }));
 
 router.post('/timetable/:id/cancel', canManage, asyncHandler(async (req, res) => {
-  const [r] = await pool.query("UPDATE timetable_entries SET status='Cancelled' WHERE id=?", [req.params.id]);
-  if (!r.affectedRows && !r.changedRows) throw new HttpError(404, 'Timetable entry not found.');
-  await pool.query(
-    "UPDATE lectures SET status='Cancelled', cancel_reason=? WHERE timetable_entry_id=? AND lecture_date >= ? AND status IN ('Scheduled','Ongoing')",
-    [String(req.body?.reason || 'Cancelled by admin').slice(0, 255), req.params.id, zonedToday()]
-  );
-  await castLog({ actor: req.user.id, action: 'timetable-cancel', detail: `entry ${req.params.id}` });
+  const done = await cancelSlot(req.params.id, { reason: req.body?.reason, actor: req.user });
+  if (!done) throw new HttpError(404, 'Timetable entry not found.');
   res.json({ success: true });
 }));
 
@@ -408,12 +388,23 @@ router.get('/timetable/import/template', canManage, asyncHandler(async (req, res
   res.send(templateCsv());
 }));
 
+/* What the admin picked in the upload dialog: "From the sheet" is sent as an empty value, which the
+   importer reads as "work it out from the rows" — so the dialog can always send both fields. */
+const sheetTags = (body = {}) => ({
+  department: String(body.department || '').trim().slice(0, 120),
+  semester: String(body.semester || '').trim().slice(0, 40),
+});
+
 router.post('/timetable/import/preview', canManage, (req, res, next) => {
   sheetUpload(req, res, (err) => (err ? next(err) : next()));
 }, asyncHandler(async (req, res) => {
   if (!req.file) throw new HttpError(400, 'Choose the timetable sheet to upload.');
   try {
-    const report = await analyse(req.file, { createFaculty: yesFlag(req.body?.createFaculty) });
+    const report = await analyse(req.file, {
+      createFaculty: yesFlag(req.body?.createFaculty),
+      facultyDomain: req.body?.facultyDomain,
+      ...sheetTags(req.body),
+    });
     res.json({ success: true, ...report });
   } finally {
     forgetSheet(req.file);
@@ -429,7 +420,16 @@ router.post('/timetable/import/commit', canManage, (req, res, next) => {
     const force = yesFlag(req.body?.force) && isOverrideRole(req);
     const result = await commitImport(
       req.file,
-      { createFaculty: yesFlag(req.body?.createFaculty), force },
+      {
+        createFaculty: yesFlag(req.body?.createFaculty),
+        force,
+        facultyDomain: req.body?.facultyDomain,
+        // "replace" is the sheet winning its own timetable: classes it describes are rewritten in
+        // place instead of added a second time. removeStale is the extra, ticked-by-hand half of it.
+        mode: req.body?.mode === 'replace' ? 'replace' : 'append',
+        removeStale: yesFlag(req.body?.removeStale),
+        ...sheetTags(req.body),
+      },
       req.user
     );
     res.json({ success: true, ...result });

@@ -16,6 +16,7 @@ import {
 import { PageRoute, UserAccount, UserRole, UserStatus } from '../types/signage';
 import { StatusBadge } from '../components/ui/StatusBadge';
 import { Modal } from '../components/ui/Modal';
+import { FacultySetupPanel } from '../components/auth/FacultySetupPanel';
 import { ALL_ADMIN_MENUS, DEFAULT_MENUS_BY_ROLE, getEffectiveMenus } from '../utils/rbac';
 import { uploadUserAvatarApi, removeUserAvatarApi } from '../api/signageApi';
 import { userInitials } from '../utils/userInitials';
@@ -267,6 +268,10 @@ export const UserManagementPage: React.FC<UserManagementPageProps> = ({
           />
         </div>
       </div>
+
+      {/* Teachers whose e-mail address the college does not hold finish their own account on the
+          login screen; this is where that hand-over is switched on and its code handed out. */}
+      <FacultySetupPanel />
 
       {/* Users Table */}
       <div className="bg-white border border-[#E8E2EE] rounded-xl overflow-hidden">

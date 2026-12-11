@@ -1,5 +1,5 @@
-import React, { useCallback, useEffect, useState } from 'react';
-import { Plus, RefreshCw, Trash2 } from 'lucide-react';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import { Plus, RefreshCw, Search, Trash2 } from 'lucide-react';
 import {
   CastDevice,
   FacultyProfile,
@@ -25,6 +25,9 @@ interface Draft {
   canCast: boolean;
 }
 
+/** Filter value meaning "profile with no department written yet" (matches the timetable tab). */
+const NO_TAG = '__none__';
+
 const blank = (): Draft => ({
   userId: '',
   facultyId: '',
@@ -44,6 +47,8 @@ export const CastFaculty: React.FC<Props> = ({ pushToast }) => {
   const [saving, setSaving] = useState(false);
   const [removing, setRemoving] = useState('');
   const [draft, setDraft] = useState<Draft>(blank());
+  const [deptFilter, setDeptFilter] = useState('');
+  const [search, setSearch] = useState('');
 
   const load = useCallback(async (quiet = false) => {
     if (!quiet) setBusy(true);
@@ -117,6 +122,31 @@ export const CastFaculty: React.FC<Props> = ({ pushToast }) => {
   const taken = new Set((rows || []).map((r) => r.userId));
   const castable = displays.filter((d) => d.castingEnabled);
 
+  // Department choices come from what the faculty profiles actually hold, so the list
+  // stays in step with the departments arriving from the timetable imports.
+  const departmentOptions = useMemo(() => {
+    const counts = new Map<string, number>();
+    (rows || []).forEach((p) => {
+      const key = p.department.trim();
+      if (key) counts.set(key, (counts.get(key) || 0) + 1);
+    });
+    return [...counts.entries()].sort((a, b) => a[0].localeCompare(b[0]));
+  }, [rows]);
+
+  const shown = useMemo(() => {
+    const needle = search.trim().toLowerCase();
+    return (rows || []).filter((p) => {
+      if (deptFilter === NO_TAG) {
+        if (p.department.trim()) return false;
+      } else if (deptFilter && p.department.trim() !== deptFilter) {
+        return false;
+      }
+      if (!needle) return true;
+      return [p.name, p.email, p.facultyId, p.subject, p.defaultScreenName]
+        .some((field) => String(field || '').toLowerCase().includes(needle));
+    });
+  }, [rows, deptFilter, search]);
+
   return (
     <CastCard
       title="Faculty management"
@@ -139,10 +169,59 @@ export const CastFaculty: React.FC<Props> = ({ pushToast }) => {
       }
     >
       {error && <div className="mb-4"><ErrorNote>{error}</ErrorNote></div>}
+
+      {/* One line, equal shares: the box and the department list grow with the card instead of
+          leaving the row ragged, and every control is the same height so the line stays straight. */}
+      {rows && rows.length > 0 && (
+        <div className="mb-4 flex flex-wrap items-center gap-2">
+          <div className="relative flex-1 min-w-[190px]">
+            <Search className="w-4 h-4 absolute left-3 top-1/2 -translate-y-1/2 text-[#645573] pointer-events-none" />
+            <input
+              className={`${inputClass} pl-9`}
+              value={search}
+              onChange={(e) => setSearch(e.target.value)}
+              placeholder="Search name, ID, subject…"
+              aria-label="Search faculty"
+            />
+          </div>
+          <select
+            className={`${inputClass} flex-1 min-w-[170px] max-w-[280px]`}
+            value={deptFilter}
+            onChange={(e) => setDeptFilter(e.target.value)}
+            aria-label="Filter by department"
+          >
+            <option value="">All departments ({rows.length})</option>
+            {departmentOptions.map(([name, count]) => (
+              <option key={name} value={name}>
+                {name} ({count})
+              </option>
+            ))}
+            <option value={NO_TAG}>No department set ({(rows || []).filter((p) => !p.department.trim()).length})</option>
+          </select>
+          {(deptFilter || search) && (
+            <>
+              <span className="text-[12px] text-[#645573]">
+                {shown.length} of {rows.length} shown
+              </span>
+              <CastButton
+                onClick={() => {
+                  setDeptFilter('');
+                  setSearch('');
+                }}
+              >
+                Clear filters
+              </CastButton>
+            </>
+          )}
+        </div>
+      )}
+
       {!rows ? (
         <p className="text-[13px] text-[#645573] py-8 text-center">Loading faculty…</p>
       ) : rows.length === 0 ? (
         <EmptyNote>No faculty profiles yet — add one to publish a timetable and allow casting.</EmptyNote>
+      ) : shown.length === 0 ? (
+        <EmptyNote>No faculty match this filter — clear it to see all {rows.length} profiles.</EmptyNote>
       ) : (
         <div className="overflow-x-auto">
           <table className="w-full text-left border-collapse min-w-[820px]">
@@ -158,7 +237,7 @@ export const CastFaculty: React.FC<Props> = ({ pushToast }) => {
               </tr>
             </thead>
             <tbody>
-              {rows.map((p) => (
+              {shown.map((p) => (
                 <tr key={p.userId} className="border-b border-[#F0EBF4] hover:bg-[#FAF8FC]">
                   <td className="py-3 pr-3">
                     <p className="text-[14px] font-semibold text-[#290044]">{p.name}</p>

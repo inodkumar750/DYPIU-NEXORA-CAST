@@ -98,12 +98,59 @@ namespace NexoraSmartCast
     }
 
     /// <summary>
-    /// The tray icon is drawn at run time (a purple tile with a white cast mark), so the build needs
-    /// no .ico file, no resource compiler and nothing to commit.
+    /// The picture in the tray corner, in the reminder bubbles and on the taskbar button.
+    ///
+    /// It is the same Nexora mark the program's own icon carries: build.ps1 embeds
+    /// assets\appicon-64.png (drawn by make-icon.ps1 from the college's logo) into the .exe as
+    /// "NexoraAppIcon.png", and it is scaled down here to the tray's size, so the corner of the
+    /// screen and the Desktop shortcut can never show two different pictures.
+    ///
+    /// The hand-drawn purple tile below is kept as a fallback: the installer compiles this same file
+    /// without that resource, and a tray with nothing in it would look like a broken app.
     /// </summary>
     internal static class AppIcon
     {
         public static Icon Make()
+        {
+            return FromArtwork() ?? FromShapes();
+        }
+
+        static Icon FromArtwork()
+        {
+            try
+            {
+                using (var stream = typeof(AppIcon).Assembly.GetManifestResourceStream("NexoraAppIcon.png"))
+                {
+                    if (stream == null) return null;
+                    using (var art = new Bitmap(stream))
+                    using (var scaled = Scaled(art, 32))
+                        return Icon.FromHandle(scaled.GetHicon());
+                }
+            }
+            catch { return null; }
+        }
+
+        /// <summary>
+        /// Shrinks the artwork to the tray's size properly. The mark is thin curved lines, and a
+        /// careless shrink breaks them into speckles. It is laid over the tile's own purple rather
+        /// than left transparent: a tray icon made from a bitmap loses its semi-transparency and the
+        /// see-through corners would come back as black notches.
+        /// </summary>
+        static Bitmap Scaled(Image art, int side)
+        {
+            var bmp = new Bitmap(side, side, System.Drawing.Imaging.PixelFormat.Format32bppArgb);
+            using (var g = Graphics.FromImage(bmp))
+            {
+                using (var back = new SolidBrush(Color.FromArgb(41, 0, 68))) g.FillRectangle(back, 0, 0, side, side);
+                g.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
+                g.InterpolationMode = System.Drawing.Drawing2D.InterpolationMode.HighQualityBicubic;
+                g.PixelOffsetMode = System.Drawing.Drawing2D.PixelOffsetMode.HighQuality;
+                g.DrawImage(art, 0, 0, side, side);
+            }
+            return bmp;
+        }
+
+        static Icon FromShapes()
         {
             using (var bmp = new Bitmap(32, 32))
             {

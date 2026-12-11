@@ -72,6 +72,16 @@ export const TvPairingPage: React.FC = () => {
   const mm = String(Math.floor(secondsLeft / 60)).padStart(2, '0');
   const ss = String(secondsLeft % 60).padStart(2, '0');
 
+  /* The three steps in the order a person actually follows them, in the same words the Faculty Portal
+     uses for the same job, so whichever screen is read gives the same answer. It replaces the old
+     sentence that sent a teacher to the CMS — a page a faculty account cannot open, which is why a
+     freshly installed TV used to sit on this screen with its code and nothing else. */
+  const guide = [
+    { title: 'Nothing to install', text: 'This player is already running on the TV. Nothing to download here.' },
+    { title: 'Same Wi-Fi network', text: 'The laptop you cast from has to be on the same network as this display.' },
+    { title: 'Enter this code', text: 'On the laptop open the Faculty Portal → Class casting → Pair a display, and type the six characters above.' },
+  ];
+
   return (
     <div
       style={{
@@ -109,9 +119,32 @@ export const TvPairingPage: React.FC = () => {
       >
         {code || '······'}
       </div>
-      <div style={{ fontSize: 20, maxWidth: 720, lineHeight: 1.5, opacity: 0.85 }}>
-        On your computer open the NEXORA CMS → <b>Control Center</b> → <b>New TVs found on the network</b>, give this
-        TV a name and click <b>Adopt TV</b>.
+      <div style={{ display: 'flex', gap: 26, maxWidth: 1120, justifyContent: 'center', flexWrap: 'wrap' }}>
+        {guide.map((g, i) => (
+          <div key={g.title} style={{ width: 306, textAlign: 'left', display: 'flex', gap: 12, alignItems: 'flex-start' }}>
+            <span
+              style={{
+                flex: '0 0 auto',
+                width: 34,
+                height: 34,
+                borderRadius: '50%',
+                border: '2px solid rgba(238,227,176,0.55)',
+                color: '#EEE3B0',
+                fontSize: 18,
+                fontWeight: 700,
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'center',
+              }}
+            >
+              {i + 1}
+            </span>
+            <span>
+              <b style={{ fontSize: 19, color: '#EEE3B0' }}>{g.title}</b>
+              <span style={{ display: 'block', fontSize: 17, opacity: 0.78, lineHeight: 1.45 }}>{g.text}</span>
+            </span>
+          </div>
+        ))}
       </div>
       <div style={{ fontSize: 16, opacity: 0.5 }}>
         {error || (code ? `Code valid for ${mm}:${ss}` : 'Requesting a code…')}

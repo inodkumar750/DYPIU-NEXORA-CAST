@@ -26,7 +26,13 @@ import { StatusBadge } from '../components/ui/StatusBadge';
 import { Modal } from '../components/ui/Modal';
 import { MediaThumbnail, formatDuration } from '../components/ui/MediaThumbnail';
 import { resolveActiveCampaignForScreen } from '../utils/campaignSchedule';
-import { adoptPairingApi, getPendingPairings, PendingPairing } from '../api/signageApi';
+import {
+  adoptPairingApi,
+  getClassroomOptions,
+  getPendingPairings,
+  ClassroomOption,
+  PendingPairing,
+} from '../api/signageApi';
 import { BASE_FLOORS } from '../data/floors';
 
 interface ScreenManagementPageProps {
@@ -120,6 +126,11 @@ export const ScreenManagementPage: React.FC<ScreenManagementPageProps> = ({
   const [formDeviceType, setFormDeviceType] = useState('');
   const [formPlaylistId, setFormPlaylistId] = useState(playlists[0]?.id || '');
   const [formError, setFormError] = useState('');
+  // Classroom numbers come from Smart Cast's own classroom list, so a room typed here and a room typed
+  // on the Classrooms tab are the same room. "__new__" is the "type a new number" choice.
+  const [classrooms, setClassrooms] = useState<ClassroomOption[]>([]);
+  const [formClassroom, setFormClassroom] = useState('');
+  const [newClassroom, setNewClassroom] = useState('');
 
   useEffect(() => {
     if (openAddSignal > 0) {
@@ -165,7 +176,9 @@ export const ScreenManagementPage: React.FC<ScreenManagementPageProps> = ({
       !q ||
       s.id.toLowerCase().includes(q) ||
       s.name.toLowerCase().includes(q) ||
-      s.location.toLowerCase().includes(q);
+      s.location.toLowerCase().includes(q) ||
+      // Typing a classroom number lists that room's displays — how an admin checks a group.
+      (s.classroom || '').toLowerCase().includes(q);
     const matchesBuilding = buildingFilter === 'All' || s.building === buildingFilter;
     const matchesFloor = floorFilter === 'All' || s.floor === floorFilter;
     const matchesStatus = statusFilter === 'All' || s.connectionStatus === statusFilter;
@@ -278,6 +291,16 @@ export const ScreenManagementPage: React.FC<ScreenManagementPageProps> = ({
     );
   };
 
+  // The classroom dropdown reads the same list Smart Cast uses; if the server is unreachable the field
+  // still offers "type a new classroom number", so a screen can always be registered.
+  const loadClassrooms = useCallback(async () => {
+    try {
+      setClassrooms(await getClassroomOptions());
+    } catch {
+      setClassrooms([]);
+    }
+  }, []);
+
   const openAddModal = () => {
     // Suggest the next serial from the trailing number of existing screen IDs.
     // The field stays editable, so a different ID can always be typed in by hand.
@@ -293,7 +316,10 @@ export const ScreenManagementPage: React.FC<ScreenManagementPageProps> = ({
     setFormLocation('');
     setFormDeviceType('');
     setFormPlaylistId(playlists[0]?.id || '');
+    setFormClassroom('');
+    setNewClassroom('');
     setFormError('');
+    loadClassrooms();
     setAddOpen(true);
   };
 
@@ -306,13 +332,40 @@ export const ScreenManagementPage: React.FC<ScreenManagementPageProps> = ({
     setFormLocation(scr.location);
     setFormDeviceType(scr.deviceType);
     setFormPlaylistId(scr.assignedPlaylistId || '');
+    setFormClassroom(scr.classroom || '');
+    setNewClassroom('');
     setFormError('');
+    loadClassrooms();
+  };
+
+  // What the two classroom controls add up to: an existing number, a freshly typed one, or "" for
+  // "not grouped" (which takes the display out of any classroom it was filed under).
+  const chosenClassroom = () => (formClassroom === '__new__' ? newClassroom.trim() : formClassroom.trim());
+
+  const classroomProblem = () =>
+    formClassroom === '__new__' && !newClassroom.trim()
+      ? 'Type the classroom number (for example A612), or pick an existing one.'
+      : '';
+
+  // How many displays the room would hold after this save (this one included), so the hint under the
+  // dropdown can say what the cast will do: reach one screen, or reach the whole group.
+  const classroomSize = () => {
+    const name = chosenClassroom();
+    if (!name) return 0;
+    const known = classrooms.find((c) => c.name.toLowerCase() === name.toLowerCase());
+    if (!known) return 1; // a number typed for the first time: this screen would be the room's first display
+    const alreadyHere = (editScreen?.classroom || '').toLowerCase() === known.name.toLowerCase();
+    return known.screenCount + (alreadyHere ? 0 : 1);
   };
 
   const handleCreateScreen = (e: React.FormEvent) => {
     e.preventDefault();
     if (!formId.trim() || !formName.trim() || !formBuilding.trim()) {
       setFormError('Screen ID, Screen Name, and Building are required.');
+      return;
+    }
+    if (classroomProblem()) {
+      setFormError(classroomProblem());
       return;
     }
     const created: ScreenDevice = {
@@ -336,6 +389,9 @@ export const ScreenManagementPage: React.FC<ScreenManagementPageProps> = ({
       storageUsedPct: 0,
       playbackError: null,
       isActive: true,
+      // Chosen here, filed by the server: the screen row is created first, then it joins that
+      // classroom's group, so a cast to the number reaches it along with its roommates.
+      classroom: chosenClassroom() || null,
     };
     onAddScreen(created);
     onAddBuilding?.(formBuilding.trim());
@@ -348,6 +404,10 @@ export const ScreenManagementPage: React.FC<ScreenManagementPageProps> = ({
       setFormError('Screen Name is required.');
       return;
     }
+    if (classroomProblem()) {
+      setFormError(classroomProblem());
+      return;
+    }
     onUpdateScreen({
       ...editScreen,
       name: formName.trim(),
@@ -356,6 +416,7 @@ export const ScreenManagementPage: React.FC<ScreenManagementPageProps> = ({
       location: formLocation.trim(),
       deviceType: formDeviceType,
       assignedPlaylistId: formPlaylistId || null,
+      classroom: chosenClassroom() || null,
     });
     onAddBuilding?.(formBuilding.trim());
     setEditScreen(null);
@@ -516,6 +577,7 @@ export const ScreenManagementPage: React.FC<ScreenManagementPageProps> = ({
                 <th className="py-3 px-4">Screen ID</th>
                 <th className="py-3 px-4 min-w-[230px]">Screen Name</th>
                 <th className="py-3 px-4">Building &amp; Floor</th>
+                <th className="py-3 px-4">Classroom</th>
                 <th className="py-3 px-4">Device Type</th>
                 <th className="py-3 px-4">Status</th>
                 <th className="py-3 px-4">Last Seen</th>
@@ -544,6 +606,17 @@ export const ScreenManagementPage: React.FC<ScreenManagementPageProps> = ({
                   </td>
                   <td className="py-3 px-4 text-[#290044] whitespace-nowrap">
                     {scr.building} · <span className="text-[#645573]">{scr.floor}</span>
+                  </td>
+                  {/* The classroom number is the cast target: faculty pick this number and every display
+                      filed under it takes the lesson. Same chip the Smart Cast device list uses. */}
+                  <td className="py-3 px-4 whitespace-nowrap">
+                    {scr.classroom ? (
+                      <span className="inline-flex items-center px-2 py-0.5 rounded font-mono text-[10px] font-semibold bg-[#F0E6F5] text-[#500071] whitespace-nowrap">
+                        {scr.classroom}
+                      </span>
+                    ) : (
+                      <span className="text-[11px] text-[#6E607D]">not grouped</span>
+                    )}
                   </td>
                   <td className="py-3 px-4 text-[#645573] whitespace-nowrap">
                     {scr.deviceType}
@@ -701,6 +774,56 @@ export const ScreenManagementPage: React.FC<ScreenManagementPageProps> = ({
                 className="w-full px-3 py-2 text-xs border border-[#E8E2EE] rounded-lg focus:outline-none focus:border-[#8A2A78]"
               />
             </div>
+          </div>
+
+          {/* The classroom number is what groups displays and what faculty cast to, so it sits right
+              under the name — first thing in the dialog, never below the fold. */}
+          <div className="rounded-lg border border-[#D9C2E0] bg-[#FBF7FC] p-3">
+            <label className="block text-xs font-semibold text-[#290044] mb-1">
+              Classroom{' '}
+              <span className="font-normal text-[#645573]">— the number faculty cast to</span>
+            </label>
+            <select
+              value={formClassroom}
+              onChange={(e) => {
+                setFormClassroom(e.target.value);
+                if (e.target.value !== '__new__') setNewClassroom('');
+                setFormError('');
+              }}
+              className="w-full px-3 py-2 text-xs border border-[#E8E2EE] rounded-lg bg-white focus:outline-none focus:border-[#8A2A78]"
+            >
+              <option value="">— Not grouped (corridor / reception display) —</option>
+              {editScreen?.classroom &&
+                !classrooms.some((c) => c.name.toLowerCase() === editScreen.classroom?.toLowerCase()) && (
+                  <option value={editScreen.classroom}>{editScreen.classroom}</option>
+                )}
+              {classrooms.map((c) => (
+                <option key={c.id} value={c.name}>
+                  {c.name} · {c.screenCount === 1 ? '1 screen' : `${c.screenCount} screens`}
+                </option>
+              ))}
+              <option value="__new__">+ Type a new classroom number…</option>
+            </select>
+            {formClassroom === '__new__' ? (
+              <input
+                autoFocus
+                type="text"
+                value={newClassroom}
+                onChange={(e) => {
+                  setNewClassroom(e.target.value);
+                  setFormError('');
+                }}
+                placeholder="Classroom number, e.g. A612"
+                className="mt-2 w-full px-3 py-2 text-xs font-mono border border-[#8A2A78] rounded-lg focus:outline-none focus:border-[#8A2A78]"
+              />
+            ) : null}
+            <p className="mt-1 text-[10px] text-[#645573]">
+              {classroomSize() === 0
+                ? 'Not grouped displays are still cast to one by one; only a classroom number casts to a group.'
+                : classroomSize() === 1
+                  ? `Only display in ${chosenClassroom()}, so a cast to ${chosenClassroom()} reaches this screen alone.`
+                  : `${chosenClassroom()} holds ${classroomSize()} displays — this one joins them, and a cast to ${chosenClassroom()} reaches all of them.`}
+            </p>
           </div>
 
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">

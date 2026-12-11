@@ -20,15 +20,60 @@ function send(ws, msg) {
   if (ws && ws.readyState === 1) ws.send(JSON.stringify(msg));
 }
 
-/** One heartbeat pass over a socket: second silence in a row means the machine is gone. */
+/** How often the heartbeat runs, and how long a socket may stay totally silent before it is dropped. */
+const PROBE_MS = 20_000;
+const SILENCE_LIMIT_MS = 2 * PROBE_MS;
+
+/**
+ * One heartbeat pass over a socket.
+ *
+ * A raw WebSocket ping is not proof of life on its own: the Chromium-based browsers on smart TVs and
+ * Android TV answer our messages but do not always answer unsolicited ping frames, so a TV that was
+ * awake, connected and waiting was killed here every other round - the picture reached it for about
+ * fifteen seconds at a time, never long enough to go Live, and the wall flickered as the player kept
+ * reconnecting. So liveness is "anything at all came from that machine": a ping answer OR any message
+ * it sent us (the players keepalive, a state update, a signal). Only a socket silent on both counts
+ * for two full rounds is treated as a machine that went away without saying so.
+ */
 function probeSocket(ws) {
   if (!ws || ws.readyState !== 1) return;
-  if (ws.__castPong === false) {
+  const lastProof = Math.max(ws.__castPongAt || 0, ws.__castTalkAt || 0);
+  if (Date.now() - lastProof >= SILENCE_LIMIT_MS) {
+    ws.__castDropped = true;
     try { ws.terminate(); } catch { /* already gone */ }
     return;
   }
-  ws.__castPong = false;
   try { ws.ping(); } catch { /* the close event handles it */ }
+}
+
+/**
+ * Keeps the screens row honest for a display whose only connection is this socket.
+ *
+ * A screen is marked Online by the signage heartbeat (the player fetching its playlist), which the
+ * Android TV and LG apps send on their own. The browser player on a smart TV has no heartbeat of its
+ * own: it opens this cast socket and waits. So a TV that was plainly awake, connected and showing the
+ * idle screen was filed as "Offline" in Screen Registration, and the Faculty Portal refused to start
+ * the class on it with "The display is offline" - the one message that tells the faculty to go check
+ * a cable that is fine. An open cast socket means this machine is here right now, so it counts as the
+ * heartbeat it does not have: stamped when the display connects, and again on every pong below (every
+ * twenty seconds, well inside the sixty-second window the monitor uses). When the socket dies the
+ * stamp simply goes stale and the normal sweep marks the screen Offline again.
+ */
+async function markReceiverAlive(screenId, ip = '') {
+  try {
+    await pool.query(
+      `UPDATE screens SET connection_status='Online', last_seen='Just now', last_heartbeat=?,
+              ip_address=IF(? = '', ip_address, ?)
+        WHERE id=? AND is_active=1`,
+      [new Date().toISOString(), ip, ip, String(screenId)],
+    );
+  } catch { /* a status write must never interrupt a live cast */ }
+}
+
+/** The address the display connected from, without the IPv6 wrapper Node puts on IPv4 peers. */
+function clientIp(req) {
+  const raw = (req && req.socket && req.socket.remoteAddress) || '';
+  return raw.startsWith('::ffff:') ? raw.slice(7) : raw;
 }
 
 /** Same rule as GET /casting/ice: LAN-only unless the admin sets CAST_STUN_URL. */
@@ -39,6 +84,25 @@ function iceServers() {
 export function receiverPresence(screenId) {
   const ws = receiverSockets.get(String(screenId));
   return Boolean(ws && ws.readyState === 1);
+}
+
+/**
+ * How recently a screen changed players, so a handoff fight can be recognised: a TV running the old
+ * player page reconnects every few seconds when it is superseded, and without a bound the two machines
+ * would trade the screen back and forth forever. Entries are only read when a screen re-registers, so
+ * they cost nothing between casts.
+ */
+const receiverHandoffs = new Map(); // screenId -> { at: number, count: number }
+
+function handoffIsFlapping(screenId) {
+  const h = receiverHandoffs.get(String(screenId));
+  return Boolean(h && Date.now() - h.at < 30_000 && h.count >= 3);
+}
+
+function noteHandoff(screenId) {
+  const key = String(screenId);
+  const h = receiverHandoffs.get(key);
+  receiverHandoffs.set(key, h && Date.now() - h.at < 30_000 ? { at: Date.now(), count: h.count + 1 } : { at: Date.now(), count: 1 });
 }
 
 export function facultyPresence(userId) {
@@ -124,16 +188,40 @@ function replayPendingCue(screenId) {
 }
 
 /**
+ * Ended frees the classroom at once. Failed does not.
+ *
+ * "Failed" on this channel is usually one peer connection giving up, not the lecture ending: both sides
+ * now open a fresh one and meet again within seconds. Dropping the member and the buffered offers here
+ * is what turned a two-second wobble into a dead cast - the laptop's next offer had nowhere to be
+ * routed, the display went back to its idle screen, and the faculty's laptop stayed on ON AIR. So the
+ * session is kept for the same grace the presenter's own recovery run lasts (see SESSION_GRACE_MS) and
+ * released by the sweep in attachCastSignaling if nobody brings the picture back.
+ */
+function releaseSession(sessionId, status) {
+  const key = String(sessionId);
+  if (status !== 'Failed') {
+    sessionMembers.delete(key);
+    sessionTails.delete(key);
+    return;
+  }
+  const m = sessionMembers.get(key);
+  if (m && !m.failedSince) m.failedSince = Date.now();
+}
+
+/** True while a Failed session may still be picked up again by either side. */
+function sessionDead(sessionId) {
+  const m = sessionMembers.get(String(sessionId));
+  return Boolean(m && m.failedSince && Date.now() - m.failedSince >= SESSION_GRACE_MS);
+}
+
+/**
  * For a receiver that cannot hold a WebSocket: the same state arrives over HTTP
  * (device route) and still has to reach the presenter's socket.
  */
 export async function pushReceiverState(sessionId, status, reason = '') {
   await resolveSession(sessionId); // a session created before a restart is not in the map yet
   notifyFaculty(sessionId, { t: 'session-state', sessionId, status, reason });
-  if (status === 'Ended' || status === 'Failed') {
-    sessionMembers.delete(String(sessionId));
-    sessionTails.delete(String(sessionId));
-  }
+  if (status === 'Ended' || status === 'Failed') releaseSession(sessionId, status);
 }
 
 function notifyFaculty(sessionId, msg) {
@@ -166,11 +254,102 @@ async function applyReceiverState(ws, msg) {
     'UPDATE cast_sessions SET status=?, end_reason=? WHERE id=? AND status IN (?,?,?,?,?)',
     [status, String(msg.reason || '').slice(0, 120), msg.sessionId, 'Waiting', 'Connecting', 'Live', 'Ended', 'Failed']
   );
-  if (status === 'Ended' || status === 'Failed') {
-    sessionMembers.delete(String(msg.sessionId));
-    sessionTails.delete(String(msg.sessionId));
+  if (status === 'Ended' || status === 'Failed') releaseSession(msg.sessionId, status);
+  // The picture came back on a new path: this session is alive again, hold nothing against it.
+  if (status === 'Live') {
+    const alive = sessionMembers.get(String(msg.sessionId));
+    if (alive) { alive.failedSince = 0; alive.gapSince = 0; }
   }
-  notifyFaculty(msg.sessionId, { t: 'session-state', sessionId: msg.sessionId, status, reason: msg.reason || '' });
+  /* Which way the picture came in matters to the presenter: "Live, via webrtc" means the direct
+     laptop-to-TV path worked and the server can stop forwarding bytes for this room; "Live, via
+     relay" means it is on the server route and has to keep going. Passed through as it came - the
+     status in the database stays the same either way, since the class sees a picture either way. */
+  const via = msg.via === 'relay' || msg.via === 'webrtc' ? msg.via : '';
+  /* The display's own verdict, written down. Until now the log stopped at "we forwarded bytes to it",
+     which left the real question unanswered: bytes arriving is not the class seeing a picture. This
+     row is the proof either way - "Live" with the route it came in on, or "Failed" with the player's
+     reason (a browser that cannot decode the forwarded video shows up here, not as a mystery). */
+  if (status === 'Live' || status === 'Failed') {
+    castLog({
+      sessionId: String(msg.sessionId), screenId: ws.__castScreen, action: 'display-verdict',
+      detail: status === 'Live'
+        ? `The player for ${ws.__castScreen} reports the picture is on the wall (came in over ${via || 'the network'}).`
+        : `The player for ${ws.__castScreen} could not show the picture${msg.reason ? `: ${String(msg.reason).slice(0, 140)}` : '.'}`,
+      actor: 'display',
+    });
+  }
+  notifyFaculty(msg.sessionId, { t: 'session-state', sessionId: msg.sessionId, status, reason: msg.reason || '', via });
+}
+
+/**
+ * Media relay: the picture, sent by the presenter to the display through THIS socket instead of
+ * direct peer-to-peer. Needed because the classroom TVs and the faculty laptops sit on different
+ * campus subnets, where the router drops the unsolicited inbound packets WebRTC needs - signalling
+ * works, the picture never does. Both sides only ever make outbound connections to this server, so
+ * forwarding here always gets through. The trade is about a second of delay, which is why the direct
+ * path is always tried first and takes over again the moment it delivers a frame.
+ *
+ * Frame: [0xC5][uint16 BE header length][header JSON {"s":sessionId,"k":"init"|"chunk","m":mime}]
+ * [recorder bytes]. Nothing is buffered here on purpose: video that is two seconds old is worse for
+ * a classroom than a blank screen, so a chunk with no display waiting is dropped and the display
+ * asks for a fresh start (relay-sync) when it comes back - the presenter then restarts its recorder,
+ * which begins again with a keyframe the TV can decode on its own.
+ */
+const MEDIA_FRAME = 0xc5;
+/* Per session: whether bytes reached the display on the last chunk we saw, and whether a display has
+   gone missing since (so it must be given a fresh start, not the middle of the stream). */
+const mediaPaths = new Map(); // sessionId -> { flowing: boolean, syncPending: boolean }
+
+function relayMedia(ws, buf) {
+  if (ws.__castRole !== 'faculty' || buf.length < 5 || buf[0] !== MEDIA_FRAME) return;
+  const hlen = buf.readUInt16BE(1);
+  if (hlen <= 0 || buf.length < 3 + hlen) return;
+  let head;
+  try { head = JSON.parse(buf.toString('utf8', 3, 3 + hlen)); } catch { return; }
+  const sessionId = String(head.s || '');
+  if (!sessionId) return;
+  const m = sessionMembers.get(sessionId);
+  if (!m || m.facultyUserId !== ws.__castUser) return; // not your session, not one byte
+  m.lastActivity = Date.now();
+  const rws = receiverSockets.get(m.screenId);
+  const path = mediaPaths.get(sessionId) || { flowing: false, syncPending: false };
+  if (!rws || rws.readyState !== 1) {
+    /* The presenter is encoding and sending, and there is nobody to send it to. This is the failure
+       the classroom sees as a blank wall while the laptop says ON AIR, so it is worth one row: it
+       separates "the display was never on this server" from "the picture left the laptop fine". */
+    if (!path.dropLogged) {
+      path.dropLogged = true;
+      castLog({ sessionId, screenId: m.screenId, facultyUserId: m.facultyUserId, action: 'relay-no-display',
+        detail: 'The presenter is sending the picture but no player for this screen is connected to the server right now.', actor: 'server' });
+      /* The teacher is watching "waiting for the display to answer" while the real problem is that the
+         TV itself is not on this server at all — a sentence they can act on, once, is better than a
+         spinner. */
+      notifyFaculty(sessionId, { t: 'display-missing', sessionId, screenId: m.screenId });
+    }
+    path.flowing = false;
+    path.syncPending = true;
+    mediaPaths.set(sessionId, path);
+    return;
+  }
+  /* The display came back while the presenter was still recording. A webm stream can only be decoded
+     from its header + keyframe, so say so instead of feeding the TV the middle of a stream: the
+     presenter restarts the recorder, which starts with both. */
+  if (path.syncPending) {
+    path.syncPending = false;
+    notifyFaculty(sessionId, { t: 'relay-sync', sessionId });
+  }
+  if (rws.bufferedAmount > 4 * 1024 * 1024) return; // the way to the TV is congested, skip a chunk
+  /* Once per session, the other half of the evidence: the picture reached the display's socket here,
+     so if the wall is still blank the problem is on the TV (its player cannot play this video), not
+     on the network. */
+  if (!path.flowing) {
+    castLog({ sessionId, screenId: m.screenId, facultyUserId: m.facultyUserId, action: 'relay-to-display',
+      detail: `Forwarding the picture to ${m.screenId} through the server (${head.k === 'init' ? 'starting from a keyframe' : 'mid-stream'}).`, actor: 'server' });
+  }
+  path.flowing = true;
+  path.dropLogged = false;
+  mediaPaths.set(sessionId, path);
+  try { rws.send(buf, { binary: true }); } catch { path.flowing = false; }
 }
 
 async function relaySignal(ws, msg) {
@@ -202,7 +381,7 @@ function facultySocketFor(userId, msg) {
   return null;
 }
 
-async function authConnection(ws, url) {
+async function authConnection(ws, url, req) {
   const token = url.searchParams.get('token') || '';
   const screen = url.searchParams.get('screen') || '';
   const key = url.searchParams.get('key') || '';
@@ -221,15 +400,64 @@ async function authConnection(ws, url) {
     if (!rows.length) { send(ws, { t: 'reject' }); return ws.close(); }
     ws.__castRole = 'receiver';
     ws.__castScreen = String(screen);
+    /* One player per screen, and the newest registration wins. Before this, a second machine opening
+       the same screen id (a laptop tab left on the TV's ?tv=… address is the common one) simply
+       replaced the map entry and the first socket stayed open, silent and orphaned: the classroom TV
+       kept showing its signage while the portal — which only asks "is a socket open for this screen?" —
+       insisted the display was ready, and the lecture went to the wrong machine. The superseded player
+       is now told (4001 + 'replaced') so it can say so on its own screen and stand down instead of
+       reconnecting every few seconds and fighting the new holder for the screen. */
+    const previous = receiverSockets.get(ws.__castScreen);
+    if (previous && previous !== ws && previous.readyState === 1 && handoffIsFlapping(ws.__castScreen)) {
+      // The same screen id has changed hands several times in half a minute: an old player that has
+      // not been refreshed is fighting the new one. Let the holder keep the screen (the cast works)
+      // and refuse the challenger, whose own screen says the server did not accept it.
+      console.log(`🖥️  Cast: ${ws.__castScreen} keeps its current player; a second player is retrying too fast.`);
+      castLog({ screenId: ws.__castScreen, action: 'display-refused',
+        detail: `A second player asked for ${ws.__castScreen} while its current player is still answering; the new one was refused.`, actor: 'display' });
+      send(ws, { t: 'reject' });
+      return ws.close();
+    }
     receiverSockets.set(ws.__castScreen, ws);
+    if (previous && previous !== ws && previous.readyState === 1) {
+      noteHandoff(ws.__castScreen);
+      console.log(`🖥️  Cast: ${ws.__castScreen} moved to a newly registered player; the previous one stands down.`);
+      castLog({ screenId: ws.__castScreen, action: 'display-moved',
+        detail: `${ws.__castScreen} switched to a newly opened player; the previous machine stopped receiving for it.`, actor: 'display' });
+      send(previous, { t: 'replaced', screenId: ws.__castScreen });
+      try { previous.close(4001, 'replaced'); } catch { /* already gone */ }
+    }
+    await markReceiverAlive(ws.__castScreen, clientIp(req));
+    /* Recorded because "the portal says the display is online" is not the same fact as "the display's
+       player is on this socket" — the online dot also comes from the signage heartbeat the TV app sends
+       by itself. This row says the player really is here, and from which address. */
+    castLog({ screenId: ws.__castScreen, action: 'display-connected',
+      detail: `The TV player for ${ws.__castScreen} is connected to the server from ${clientIp(req) || 'an unknown address'}.`, actor: 'display' });
     send(ws, { t: 'hello', role: 'receiver' });
-    // A receiver coming back mid-session gets the pending session replayed.
+    /* A receiver coming back mid-session gets the pending session replayed. A session that just
+       reported Failed counts too, while it is still inside the recovery window (the display's own peer
+       connection is the thing that usually failed, and it is about to open a new one): asked only for
+       Waiting/Connecting/Live, a TV that blinks for ten seconds comes back to its idle screen and the
+       laptop goes on offering the lecture to nothing. The bound is the database's own clock against the
+       row's own updated_at, so no time-zone conversion is involved. */
     const [live] = await pool.query(
-      "SELECT id, faculty_user_id, lecture_id, status FROM cast_sessions WHERE screen_id=? AND status IN ('Waiting','Connecting','Live') ORDER BY started_at DESC LIMIT 1",
-      [ws.__castScreen]
+      `SELECT id, faculty_user_id, lecture_id, status FROM cast_sessions
+        WHERE screen_id=? AND (status IN ('Waiting','Connecting','Live')
+                               OR (status='Failed' AND updated_at >= DATE_SUB(NOW(), INTERVAL ? MINUTE)))
+        ORDER BY started_at DESC LIMIT 1`,
+      [ws.__castScreen, Math.round(SESSION_GRACE_MS / 60_000)]
     );
-    if (live[0]) send(ws, { t: 'cast:start', iceServers: iceServers(), session: { id: live[0].id, sessionId: live[0].id, facultyUserId: live[0].faculty_user_id, lectureId: live[0].lecture_id } });
-    else replayPendingCue(ws.__castScreen);
+    const row = live[0];
+    // A Failed session is only worth taking the screen over for while its presenter is still on the
+    // server: with nobody left to send the picture, the honest thing is the idle screen and the cue.
+    if (row && (row.status !== 'Failed' || facultyPresence(row.faculty_user_id))) {
+      const held = sessionMembers.get(String(row.id)) || {
+        screenId: ws.__castScreen, facultyUserId: String(row.faculty_user_id), lastActivity: Date.now(), gapSince: 0,
+      };
+      held.failedSince = 0; // it is trying again now
+      sessionMembers.set(String(row.id), held);
+      send(ws, { t: 'cast:start', iceServers: iceServers(), session: { id: row.id, sessionId: row.id, facultyUserId: row.faculty_user_id, lectureId: row.lecture_id } });
+    } else replayPendingCue(ws.__castScreen);
   } else {
     send(ws, { t: 'reject' });
     ws.close();
@@ -237,15 +465,35 @@ async function authConnection(ws, url) {
   }
 
   ws.__castSessions = new Set();
-  // Set by the WebSocket heartbeat below: a socket that stops answering pings is dropped, so
-  // "this socket is open" can be trusted as "this machine is still here".
-  ws.__castPong = true;
-  ws.on('pong', () => { ws.__castPong = true; });
-  ws.on('message', async (buf) => {
+  // Two stamps the heartbeat below compares: when this socket last answered a ping, and when it last
+  // sent us anything at all. Either one counts as proof the machine is still there, which is what lets
+  // "this socket is open" be trusted as "this machine is still here" (see probeSocket).
+  ws.__castPongAt = Date.now();
+  ws.__castTalkAt = Date.now();
+  ws.on('pong', () => {
+    ws.__castPongAt = Date.now();
+    // The display answered its ping, so it is still awake: refresh its liveness (see markReceiverAlive).
+    if (ws.__castRole === 'receiver') markReceiverAlive(ws.__castScreen);
+  });
+  ws.on('message', async (buf, isBinary) => {
+    ws.__castTalkAt = Date.now();
+    /* Media chunks arrive as raw bytes (see relayMedia). Text frames arrive as a Buffer here as
+       well - the ws library hands over bytes for both - so only the isBinary flag tells them apart. */
+    if (isBinary) {
+      if (Buffer.isBuffer(buf)) relayMedia(ws, buf);
+      return;
+    }
     let msg;
     try { msg = JSON.parse(buf.toString('utf8')); } catch { return; }
     if (!msg || typeof msg !== 'object') return;
-    if (msg.t === 'ping') return send(ws, { t: 'pong' });
+    if (msg.t === 'ping') {
+      // The player's own keepalive. It counts as proof of life even on a browser that never answers a
+      // raw ping frame, and it refreshes the screens row the same way a pong does, so a TV that is
+      // plainly awake is not filed as Offline five seconds later.
+      ws.__castTalkAt = Date.now();
+      if (ws.__castRole === 'receiver') markReceiverAlive(ws.__castScreen);
+      return send(ws, { t: 'pong' });
+    }
     if (msg.t === 'join' && ws.__castRole === 'faculty') ws.__castSessions.add(String(msg.sessionId));
     if (msg.t === 'leave') ws.__castSessions.delete(String(msg.sessionId));
     if (msg.t === 'signal') return relaySignal(ws, msg);
@@ -263,23 +511,42 @@ async function authConnection(ws, url) {
     }
   });
 
-  ws.on('close', () => {
+  ws.on('close', (code, reason) => {
     if (ws.__castRole === 'faculty') {
       const set = facultySockets.get(ws.__castUser);
       if (set) { set.delete(ws); if (!set.size) facultySockets.delete(ws.__castUser); }
     } else if (ws.__castRole === 'receiver' && receiverSockets.get(ws.__castScreen) === ws) {
       receiverSockets.delete(ws.__castScreen);
+      // Who ended it matters: the TV closing (page reloaded, Wi-Fi off) and the server giving up on a
+      // silent socket look the same on the wire but mean opposite things.
+      castLog({ screenId: ws.__castScreen, action: 'display-disconnected',
+        detail: ws.__castDropped
+          ? `The server dropped the player for ${ws.__castScreen}: nothing at all came from it for ${Math.round(SILENCE_LIMIT_MS / 1000)} seconds.`
+          : `The TV player for ${ws.__castScreen} closed its connection to the server${code ? ` (code ${code}${reason && reason.length ? `: ${reason.toString('utf8').slice(0, 60)}` : ''})` : ''}.`,
+        actor: 'display' });
+      // A display that drops off the wire mid-relay must not come back to the middle of a stream.
+      for (const [sessionId, m] of sessionMembers.entries()) {
+        if (m.screenId === ws.__castScreen && mediaPaths.has(sessionId)) {
+          const path = mediaPaths.get(sessionId);
+          path.flowing = false;
+          path.syncPending = true;
+          // If the presenter is still recording, the next chunk should tell them the wall went dark.
+          path.dropLogged = false;
+        }
+      }
     }
   });
 }
 
 export function attachCastSignaling(server) {
-  const wss = new WebSocketServer({ noServer: true, maxPayload: 256 * 1024 });
+  /* Relayed media arrives as binary frames here: one second of screen video at the rates we record is
+     a few hundred kilobytes, so the old 256 KB cap would drop the picture. */
+  const wss = new WebSocketServer({ noServer: true, maxPayload: 2 * 1024 * 1024 });
   server.on('upgrade', (req, socket, head) => {
     let url;
     try { url = new URL(req.url, `http://${req.headers.host || 'localhost'}`); } catch { return socket.destroy(); }
     if (url.pathname !== '/ws/cast') return socket.destroy();
-    wss.handleUpgrade(req, socket, head, (ws) => authConnection(ws, url));
+    wss.handleUpgrade(req, socket, head, (ws) => authConnection(ws, url, req));
   });
   /* A closed laptop lid or a TV that lost Wi-Fi often leaves no goodbye on the wire, and a socket
      left half-open looks connected forever. Ping everything on this channel and drop what stops
@@ -287,10 +554,19 @@ export function attachCastSignaling(server) {
   const heartbeat = setInterval(() => {
     for (const set of facultySockets.values()) for (const ws of set) probeSocket(ws);
     for (const ws of receiverSockets.values()) probeSocket(ws);
-  }, 20_000);
+  }, PROBE_MS);
   heartbeat.unref?.();
-  // Buffered faculty offers waiting for a receiver socket get flushed periodically.
+  // Buffered faculty offers waiting for a receiver socket get flushed periodically, and a session that
+  // failed and never came back is released once its grace window is over (see releaseSession).
   const flusher = setInterval(() => {
+    for (const sessionId of sessionMembers.keys()) {
+      if (!sessionDead(sessionId)) continue;
+      sessionMembers.delete(sessionId);
+      sessionTails.delete(sessionId);
+    }
+    for (const sessionId of mediaPaths.keys()) {
+      if (!sessionMembers.has(sessionId)) mediaPaths.delete(sessionId);
+    }
     for (const [sessionId, tail] of sessionTails.entries()) {
       const m = sessionMembers.get(sessionId);
       if (!m) { sessionTails.delete(sessionId); continue; }

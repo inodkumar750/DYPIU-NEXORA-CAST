@@ -28,7 +28,11 @@ namespace NexoraSmartCast
             var listener = new ReminderListener();
             if (!listener.Start())
             {
-                // Another copy already owns the reminder port: that one is the live app.
+                // Another copy already owns the reminder port: that one is the live app. Asked to open
+                // by double-clicking the shortcut, this copy must hand the wish over rather than exit
+                // without a word (that silence is what read as "the icon does nothing"). Started
+                // quietly by Windows at logon (/min) nobody asked for anything, so that stays silent.
+                if (!min) AlreadyRunning();
                 return 0;
             }
 
@@ -39,6 +43,44 @@ namespace NexoraSmartCast
             listener.Dispose();
             tray.Dispose();
             return 0;
+        }
+
+        /// <summary>
+        /// This copy found another one already running (only one can hold 127.0.0.1:47811). The live
+        /// copy is asked to open the Faculty Portal - the same thing this copy would have done - which
+        /// is what somebody means when they double-click the Desktop icon a second time. That request
+        /// is posted to the loopback address only and is answered by the tray app within a second.
+        ///
+        /// When nothing answers, the app is in a state this copy cannot fix (a hung copy, or some other
+        /// program sitting on the port), so it says so plainly and says where the icon really is,
+        /// instead of leaving the double-click with no result at all.
+        /// </summary>
+        static void AlreadyRunning()
+        {
+            bool answered = false;
+            try
+            {
+                var request = (HttpWebRequest)WebRequest.Create(
+                    "http://127.0.0.1:" + Settings.NotifyPort + "/open");
+                request.Method = "POST";
+                request.ContentLength = 0;
+                request.Timeout = 1500;
+                request.ReadWriteTimeout = 1500;
+                using (var reply = (HttpWebResponse)request.GetResponse())
+                {
+                    answered = reply.StatusCode == HttpStatusCode.OK;
+                }
+            }
+            catch { answered = false; }
+
+            if (answered) return;   // the portal window is opening from the copy that is running
+            MessageBox.Show(
+                "Nexora Smart Cast is already running on this laptop, but it did not answer, so its "
+                + "window could not be opened from here.\n\n"
+                + "Its icon is in the taskbar corner at the bottom right of the screen (click the small "
+                + "up arrow if the corner is folded away). Right-click that icon for the Faculty Portal, "
+                + "the class reminders and the settings.",
+                Settings.AppName, MessageBoxButtons.OK, MessageBoxIcon.Information);
         }
     }
 
@@ -70,6 +112,9 @@ namespace NexoraSmartCast
             // screen sharing needs a secure address (see PortalAddress.cs).
             Say("  portal    : " + (Settings.HasServer ? PortalAddress.Resolve() : "(not set)"));
             Say("  autostart : " + (Autostart.IsEnabled() ? "on" : "off"));
+            // Whether this app can ask the server for reminders on its own. The session itself is never
+            // printed - it is a live login - only whether one is held.
+            Say("  reminders : " + Session.Status());
 
             var listener = new ReminderListener();
             if (!listener.Start())
@@ -104,6 +149,12 @@ namespace NexoraSmartCast
                     return 1;
                 }
                 Say("  queued    : " + title + " / " + text);
+
+                // The portal answers on /beat to say a window of it is open; the self-test only
+                // proves the route is there, so it asks for a probe that records nothing.
+                string beat = Post("http://127.0.0.1:" + Settings.NotifyPort + "/beat-probe", "{}");
+                Say("  /beat     : " + beat);
+                Say("  portal    : " + PortalAge());
                 Say("  OK        : reminders reach this laptop.");
                 return 0;
             }
@@ -116,6 +167,23 @@ namespace NexoraSmartCast
             {
                 listener.Dispose();
             }
+        }
+
+        /// How long ago a portal window last answered, in words a faculty member can act on. A window
+        /// that is open notifies on its own; when none is, the app asks the server itself.
+        ///
+        /// /register is deliberately not posted here: it is the route the browser uses to hand over a
+        /// session, and a test value would overwrite the teacher's real one. Its state is reported
+        /// from what is already stored instead.
+        static string PortalAge()
+        {
+            double seconds = PortalBeat.AgeSeconds;
+            if (seconds > 1e12) return "the portal has never been opened on this laptop";
+            if (seconds < 90) return "a portal window answered " + (int)seconds + " seconds ago (that window shows the reminders itself)";
+            int minutes = (int)(seconds / 60);
+            string quiet = minutes < 120 ? minutes + " minutes" : (minutes / 60) + " hours";
+            return "the portal has been quiet for about " + quiet
+                + (Session.HasToken ? " - the app asks the server for reminders itself" : " - and no session has been handed over yet, so nothing can be asked");
         }
 
         /// A tray app has no window and (from some terminals) no visible console, so the self-test

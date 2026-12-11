@@ -1,6 +1,7 @@
 import crypto from 'crypto';
 import { pool } from '../db.js';
 import { deviceKeyFor } from '../utils/auth.js';
+import { HttpError } from '../utils/http.js';
 
 const ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
 
@@ -33,6 +34,50 @@ export async function claimPairingCode(code, screenId) {
     [screenId, code]
   );
   return r.affectedRows > 0;
+}
+
+/**
+ * What a code means right now, without consuming it.
+ * `pairingStatus()` deletes the row as soon as it reports 'paired' (that is the TV reading its own
+ * answer), so an admin or faculty route must not use it to decide what to do — it would destroy the
+ * very row it is about to claim. This reads the same row and changes nothing.
+ */
+export async function lookUpPairingCode(code) {
+  const [rows] = await pool.query(
+    'SELECT screen_id, ip_address, expires_at < NOW() AS expired FROM pairing_requests WHERE code=?',
+    [code]
+  );
+  const row = rows[0];
+  if (!row) return { state: 'none' };
+  if (row.screen_id) return { state: 'claimed', screenId: row.screen_id };
+  if (row.expired) return { state: 'expired' };
+  return { state: 'waiting', ipAddress: row.ip_address || '' };
+}
+
+/**
+ * Register the TV that is showing this code, and hand it the screen it waits for.
+ *
+ * One function on purpose: the CMS "Pair a TV" dialog and the Faculty Portal card must not keep two
+ * copies of this in step by accident. The INSERT used to sit in the admin route only, and it left
+ * `casting_enabled` at its table default of 0 — which is why a freshly adopted display registered fine
+ * and then answered "Casting is switched off for this display" forever. Casting is switched on here.
+ */
+export async function adoptPairingCode({ pairingCode, screenName, building, floor, location, deviceType = 'Android TV 4K' }) {
+  let screenId = null;
+  for (let i = 0; i < 20 && !screenId; i++) {
+    const candidate = `DYPIU-TV-${Math.floor(1000 + Math.random() * 9000)}`;
+    const [rows] = await pool.query('SELECT id FROM screens WHERE id=?', [candidate]);
+    if (rows.length === 0) screenId = candidate;
+  }
+  if (!screenId) throw new HttpError(409, 'Could not allocate a free screen id. Try again.');
+
+  await pool.query(
+    `INSERT INTO screens (id, name, building, floor, location, device_type, connection_status, last_seen, ip_address, pairing_code, is_active, casting_enabled)
+     VALUES (?, ?, ?, ?, ?, ?, 'Offline', 'Never', '0.0.0.0', ?, 1, 1)`,
+    [screenId, screenName, building, floor, location, deviceType, pairingCode]
+  );
+  const boundToTv = await claimPairingCode(pairingCode, screenId);
+  return { screenId, deviceKey: deviceKeyFor(screenId), boundToTv };
 }
 
 /** TV side: poll until an admin has claimed the code. */

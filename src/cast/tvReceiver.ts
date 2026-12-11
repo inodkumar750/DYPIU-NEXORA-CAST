@@ -2,8 +2,14 @@
  * Receiver side of Smart Cast, used by the existing TV player page.
  *
  * The TV never guesses about its own hardware: it reports what this browser can actually do
- * (RTCPeerConnection + media playback) and only then accepts a stream. The picture arrives as a
- * WebRTC media stream from the faculty laptop directly — the Node server only passes small JSON.
+ * (RTCPeerConnection + media playback) and only then accepts a stream. The picture normally arrives
+ * as a WebRTC media stream from the faculty laptop directly, with the Node server passing small JSON.
+ *
+ * When the classroom is on a different network to the laptop, that direct path cannot always be made
+ * to work: signalling (outbound) gets through, the picture (inbound to the laptop) does not. In that
+ * case the laptop records the same screen and pushes it down the WebSocket this TV already holds,
+ * and the server forwards it. Those bytes land in onRelayBytes below and are played with MediaSource,
+ * which is why this file has to know about both routes and always prefers the direct one.
  */
 import { useEffect, useRef, useState } from 'react';
 import {
@@ -18,7 +24,14 @@ export type ReceiverStatus =
   | 'connecting'
   | 'receiving'
   | 'lost'
-  | 'ended';
+  | 'ended'
+  /**
+   * Another player opened this same screen id somewhere else (a laptop tab left on the TV's address
+   * is the usual one), and the server gave the screen to it. Only one player can hold a screen, so
+   * this one stands down instead of reconnecting forever — and says why on the screen, because
+   * otherwise the room sees plain signage and the portal insists the display is ready.
+   */
+  | 'taken';
 
 /**
  * A lecture cue comes from the server's timetable clock, not from anyone clicking a button.
@@ -50,6 +63,18 @@ export interface ReceiverState {
   capable: boolean;
   connection: string;
   cue: LectureCue | null;
+  /**
+   * The picture arrived but this TV would not start playing it by itself (smart-TV browsers block
+   * autoplay until a person touches the page). Without this flag the room sees a black screen with
+   * nothing to press, which reads as "the cast did not come through" when it did.
+   */
+  needsPlay: boolean;
+  /**
+   * The picture is playing but this TV will not let it carry sound until someone touches the
+   * remote — browsers only allow unmuting after a real press. The lecture is visible meanwhile;
+   * this flag is what tells the room one button press brings the voice.
+   */
+  needsSound: boolean;
 }
 
 export interface ReceiverOptions {
@@ -63,8 +88,14 @@ export interface ReceiverOptions {
 export interface TvReceiver {
   readonly state: ReceiverState;
   attachVideo(el: HTMLVideoElement | null): void;
+  /** Start the picture when this TV refused to play it by itself (the "Play on this TV" button). */
+  resume(): void;
   dispose(): void;
 }
+
+/** How often this player tells the server it is still there, on the cast socket. Comfortably inside
+ *  the two-round silence window the server allows (2 × 20 s), with room for a slow TV. */
+const KEEPALIVE_MS = 12_000;
 
 const base: ReceiverState = {
   status: 'ready',
@@ -75,6 +106,8 @@ const base: ReceiverState = {
   capable: false,
   connection: '',
   cue: null,
+  needsPlay: false,
+  needsSound: false,
 };
 
 /** Honest capability probe — nothing is assumed about the TV or the LAN port. */
@@ -90,6 +123,8 @@ export function webrtcCapable(): boolean {
 export function createTvReceiver(opts: ReceiverOptions): TvReceiver {
   let state: ReceiverState = { ...base, capable: webrtcCapable() };
   let ws: WebSocket | null = null;
+  /** Set when the server hands this screen to another player: stand down, do not reconnect. */
+  let superseded = false;
   let pc: RTCPeerConnection | null = null;
   let stream: MediaStream | null = null;
   let video: HTMLVideoElement | null = null;
@@ -100,7 +135,65 @@ export function createTvReceiver(opts: ReceiverOptions): TvReceiver {
   let retryTimer: number | null = null;
   let wsTimer: number | null = null;
   let cueTimer: number | null = null;
+  /** The player's own "still here" beat on the cast socket — see KEEPALIVE_MS. */
+  let keepTimer: number | null = null;
   let closed = false;
+  /** The ICE servers that came with this session. Kept so the peer connection can be rebuilt later
+   *  (buildPeer is otherwise only ever called once, when the session starts). */
+  let sessionIce: { urls: string }[] = [];
+  /** How many fresh peer connections this TV has opened for the current session. */
+  let liveTries = 0;
+  /** Has a frame actually been drawn for this session? "Live" is reported only after that. */
+  let announced = false;
+  /** Is the "someone pressed the remote, let the sound in" listener installed? */
+  let gestureHooked = false;
+  /** Has someone already unlocked the sound with a real press? A re-attached video must stay unmuted. */
+  let soundOn = false;
+  /** How many times the cast socket has been reopened in a row — drives the reconnect spacing. */
+  let wsTries = 0;
+  /** When this session started, for the "nothing ever painted" bound in retryFromHere. */
+  let noPictureSince = 0;
+  /** Whether THIS session has painted a single frame yet. A session that has shown the lecture to the
+   *  room is never abandoned over a drop; only one that never showed anything is given a time limit. */
+  let everPainted = false;
+  /** The frozen-picture watchdog (see startWatch): its timer and its reading of the last check. */
+  let watchTimer: number | null = null;
+  let lastRxBytes = -1;
+  let watchQuiet = 0;
+
+  /* ------------------------------------------------------------------ *
+   * The server-routed picture (fallback when the direct path is blocked)
+   * ------------------------------------------------------------------ */
+  /** The MediaSource the relayed blocks are poured into, while the server route is in use. */
+  let ms: MediaSource | null = null;
+  let sb: SourceBuffer | null = null;
+  /** Object URL ms is exposed as — revoked when the sink goes away, or the page leaks a blob. */
+  let relayUrl = '';
+  /** Blocks waiting for the player to finish its current append (appends must not overlap). */
+  let pending: ArrayBuffer[] = [];
+  /** True once the browser has accepted an append; cleared by its updateend event. */
+  let appending = false;
+  /** Changes every time a fresh sink is built, so a late updateend from the old one is ignored. */
+  let relayGen = 0;
+  /** Mime the current sink was built for ('' = no sink). */
+  let relayMime = '';
+  /** A frame from the server route has actually been painted (not just accepted by the parser). */
+  let relayFed = false;
+  /* True only after a WebRTC frame has really been painted. A remote description alone already makes
+     a track exist, and on this campus the track exists while carrying nothing — so the routes have to
+     be settled by what reached the screen, not by what the offer promised. */
+  let directFed = false;
+  /** Complaint about this TV not being able to play the relayed format is said once, not per block. */
+  let relayUnsupportedSaid = false;
+
+  /** First byte of a relayed frame; must match MEDIA_FRAME in server/services/castSignaling.js. */
+  const RELAY_MAGIC = 0xc5;
+  /** About a minute of one-second blocks. Past this the TV is falling behind, so new blocks are
+   *  dropped rather than buffering a picture the class would see minutes late. */
+  const RELAY_MAX_PENDING = 60;
+
+  /** Is the class looking at a picture that came through the server right now? */
+  const relayFeeding = () => Boolean(ms) && relayFed;
 
   const emit = (patch: Partial<ReceiverState> = {}) => {
     state = { ...state, ...patch };
@@ -111,9 +204,15 @@ export function createTvReceiver(opts: ReceiverOptions): TvReceiver {
     if (ws && ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(msg));
   };
 
-  const tell = (status: string, reason = '') => {
+  /**
+   * Tells the presenter how this display is doing. `via` says how the picture actually arrived:
+   * 'webrtc' means the direct laptop-to-TV path worked (the laptop can stop copying bytes to the
+   * server), 'relay' means the class is watching the server route and the laptop must keep sending.
+   * Left empty for the statuses that are not about a picture at all (Waiting, Ended).
+   */
+  const tell = (status: string, reason = '', via: 'relay' | 'webrtc' | '' = '') => {
     if (!state.sessionId) return;
-    send({ t: 'state', sessionId: state.sessionId, status, reason });
+    send({ t: 'state', sessionId: state.sessionId, status, reason, via });
     reportSessionStatusAsDevice(opts.screenId, state.sessionId, status, reason).catch(() => undefined);
   };
 
@@ -138,7 +237,216 @@ export function createTvReceiver(opts: ReceiverOptions): TvReceiver {
     wsTimer = null;
   };
 
-  function closeStream() {
+  /** Throws away the server-routed player: the object URL, the pending blocks, the MediaSource. */
+  function destroyRelay() {
+    relayGen += 1;
+    pending = [];
+    appending = false;
+    relayFed = false;
+    sb = null;
+    relayMime = '';
+    if (ms) {
+      /* endStreaming tells the player no more blocks are coming, so it can let go of the buffer.
+         It is in the MediaSource spec but missing from TypeScript's DOM types, hence the narrow
+         shape instead of a cast that would hide a real typo. */
+      const end = (ms as { endStreaming?: () => void }).endStreaming;
+      try {
+        if (ms.readyState === 'open' && typeof end === 'function') end.call(ms);
+      } catch {
+        /* the parser was already past the end */
+      }
+      ms = null;
+    }
+    if (relayUrl) {
+      if (video && video.src === relayUrl) {
+        try {
+          video.pause();
+          video.removeAttribute('src');
+          video.load();
+        } catch {
+          /* element was already detached */
+        }
+      }
+      URL.revokeObjectURL(relayUrl);
+      relayUrl = '';
+    }
+  }
+
+  /**
+   * Opens a player for one block of recorded screen. The first block of a webm/mp4 recording carries
+   * the container header, so it starts a fresh MediaSource; everything after it is appended to that
+   * one player. `sequence` mode is what lets blocks written at different times play back to back
+   * without the timeline being rewritten — a recorded screen has no idea when the TV will get them.
+   */
+  function openRelaySink(mime: string, first: ArrayBuffer): boolean {
+    if (directFed) return false; // a direct picture is already on the wall; the copy is not needed
+    if (typeof MediaSource === 'undefined') {
+      if (!relayUnsupportedSaid) {
+        relayUnsupportedSaid = true;
+        emit({ detail: 'The picture is coming through the server, but this TV cannot play that video format.' });
+        opts.onNotice?.('This TV cannot play a server-routed picture — it needs MediaSource, which this browser does not have.', 'error');
+      }
+      return false;
+    }
+    let supported = false;
+    try {
+      supported = !mime || MediaSource.isTypeSupported(mime);
+    } catch {
+      supported = false;
+    }
+    if (!supported) {
+      if (!relayUnsupportedSaid) {
+        relayUnsupportedSaid = true;
+        emit({ detail: `The picture is coming through the server, but this TV cannot play ${mime}.` });
+        opts.onNotice?.(`This TV cannot play the video format the laptop is sending (${mime}).`, 'error');
+      }
+      return false;
+    }
+    destroyRelay();
+    const source = new MediaSource();
+    ms = source;
+    relayMime = mime;
+    const gen = relayGen;
+    relayUrl = URL.createObjectURL(source);
+    const ready = () => {
+      if (gen !== relayGen || !ms) return;
+      try {
+        sb = ms.addSourceBuffer(mime || 'video/webm');
+      } catch {
+        sb = null;
+      }
+      if (!sb) {
+        emit({ detail: 'This TV cannot open the video format the laptop is sending.' });
+        return;
+      }
+      sb.mode = 'sequence';
+      sb.onupdateend = () => {
+        if (gen !== relayGen) return;
+        appending = false;
+        pumpRelay();
+      };
+      sb.onerror = () => {
+        if (gen !== relayGen) return;
+        appending = false;
+      };
+      pumpRelay();
+    };
+    if (source.readyState === 'open') ready();
+    else source.addEventListener('sourceopen', ready, { once: true });
+    pending.push(first);
+    if (video) {
+      video.src = relayUrl;
+      video.muted = !soundOn;
+    }
+    startPlaying('relay');
+    return true;
+  }
+
+  /** Feeds the player one block at a time — MediaSource refuses a second append while one is running. */
+  function pumpRelay() {
+    if (!sb || appending || !pending.length) return;
+    const block = pending.shift();
+    if (!block) return;
+    appending = true;
+    try {
+      sb.appendBuffer(block);
+    } catch {
+      /* buffer full or closed mid-append: drop this block, the next one is a second later */
+      appending = false;
+    }
+  }
+
+  /**
+   * A frame of recorded screen arrived from the server: [0xC5][2-byte header length][header JSON]
+   * [the recorded bytes]. The header says which session it belongs to and whether it opens a new
+   * player ('init', with the format) or continues the one that is open ('chunk').
+   */
+  function onRelayBytes(data: ArrayBuffer) {
+    if (data.byteLength < 3) return;
+    const head = new DataView(data);
+    if (head.getUint8(0) !== RELAY_MAGIC) return;
+    const hlen = head.getUint16(1, false);
+    if (data.byteLength < 3 + hlen) return;
+    let hdr: any;
+    try {
+      hdr = JSON.parse(new TextDecoder().decode(new Uint8Array(data, 3, hlen)));
+    } catch {
+      return;
+    }
+    // Blocks for a session this TV is not in are somebody else's lesson; ignore them quietly.
+    if (!state.sessionId || String(hdr?.s || '') !== state.sessionId) return;
+    /* And ignore them once a direct frame has actually been drawn: the laptop keeps copying bytes to
+       the server for a moment after that, and opening a recording player here would knock the better
+       picture off the wall. A track that exists but carries nothing (the campus case) leaves this
+       false, so the server route is still allowed to start. */
+    if (directFed) return;
+    const body = data.slice(3 + hlen);
+    if (!body.byteLength) return;
+    if (hdr.k === 'init') {
+      relayUnsupportedSaid = false;
+      openRelaySink(String(hdr.m || ''), body);
+      return;
+    }
+    if (!ms || !relayMime) return; // no player open: wait for the next header rather than guess one
+    if (pending.length >= RELAY_MAX_PENDING) return; // further behind than a minute: shed the newest
+    pending.push(body);
+    pumpRelay();
+  }
+
+  /* ------------------------------------------------------------------ *
+   * The frozen-picture watchdog (direct path only)
+   * ------------------------------------------------------------------ */
+  /** How often the watchdog looks, and how many silent looks in a row prove the path is dead. */
+  const WATCH_MS = 5_000;
+  const WATCH_SILENT = 3;
+
+  /**
+   * A peer connection that has quietly gone half-dead keeps reporting "connected" for a while, and
+   * the class sits in front of a frozen slide while every status line says the cast is fine. So while
+   * a direct picture is on the wall, this asks the connection how many bytes it has actually received.
+   * A still slide does not trip it — the connection keeps its own keepalives, so the count keeps
+   * moving whenever the way to the laptop is really open. Three silent checks in a row (~15 s) means
+   * the path is dead, and the TV opens a fresh one instead of holding a corpse.
+   */
+  function startWatch() {
+    if (watchTimer !== null) return;
+    watchTimer = window.setInterval(() => {
+      if (!pc || !stream) {
+        stopWatch();
+        return;
+      }
+      pc.getStats().then((stats) => {
+        let rx = 0;
+        stats.forEach((s) => {
+          if (s.type === 'transport') rx = Math.max(rx, Number(s.bytesReceived) || 0);
+        });
+        if (rx <= 0) return; // this player does not report transport stats: nothing to judge by
+        if (lastRxBytes < 0 || rx > lastRxBytes) {
+          lastRxBytes = rx;
+          watchQuiet = 0;
+          return;
+        }
+        watchQuiet += 1;
+        if (watchQuiet < WATCH_SILENT) return;
+        watchQuiet = 0;
+        lastRxBytes = -1;
+        if (state.status !== 'receiving') return;
+        emit({ status: 'lost', detail: 'The picture stopped arriving from the laptop — opening a new path.' });
+        retryFromHere('the picture stopped arriving');
+      }).catch(() => stopWatch());
+    }, WATCH_MS);
+  }
+
+  function stopWatch() {
+    if (watchTimer !== null) window.clearInterval(watchTimer);
+    watchTimer = null;
+    lastRxBytes = -1;
+    watchQuiet = 0;
+  }
+
+  function closeStream(keepRelay = false) {
+    stopWatch(); // a direct picture is on this connection; restarting it is startWatch's job
+    if (!keepRelay) destroyRelay();
     if (pc) {
       pc.onicecandidate = pc.onconnectionstatechange = pc.ontrack = null;
       try { pc.close(); } catch { /* already closed */ }
@@ -146,12 +454,21 @@ export function createTvReceiver(opts: ReceiverOptions): TvReceiver {
     }
     if (stream) stream.getTracks().forEach((t) => t.stop());
     stream = null;
+    directFed = false; // whatever this path carried belongs to the connection being replaced
     remoteSet = false;
     queued = [];
+    /* `keepRelay` is used while the server route is feeding the wall and only the dead WebRTC path
+       is being replaced. Then the screen itself must be left alone — pausing it would blank a class
+       that is watching the lesson, and this TV would have to announce its own first frame again. */
+    if (keepRelay) return;
+    announced = false; // the next session has to draw its own first frame before it may say Live
+    soundOn = false; // and the next one is on mute again until a press opens it
     if (video) {
+      video.onplaying = video.onloadeddata = null;
       video.pause();
       video.srcObject = null;
     }
+    if (state.needsPlay || state.needsSound) emit({ needsPlay: false, needsSound: false });
   }
 
   const clearCue = () => {
@@ -186,6 +503,29 @@ export function createTvReceiver(opts: ReceiverOptions): TvReceiver {
     emit({ cue });
   }
 
+  /**
+   * Another player registered this same screen id, and the server gave the screen to it. Let go of
+   * any picture we hold and stay put WITHOUT reconnecting: if this player grabbed the screen back
+   * every few seconds, the two machines would trade the lecture back and forth and the room would
+   * see a screen blinking between signage and a half-open cast. The message says what to do about it.
+   */
+  function standDown() {
+    superseded = true;
+    clearTimers();
+    closeStream();
+    clearCue();
+    emit({
+      status: 'taken',
+      sessionId: '',
+      facultyName: '',
+      seconds: 0,
+      connection: '',
+      needsPlay: false,
+      needsSound: false,
+      detail: 'Another player opened this screen somewhere else, so the cast is going there. Close that other tab or app, then reload this page to take the screen back.',
+    });
+  }
+
   /** Back to the normal signage content — the reason is shown for a moment first. */
   function returnToReady(reason: string) {
     closeStream();
@@ -198,18 +538,104 @@ export function createTvReceiver(opts: ReceiverOptions): TvReceiver {
     }, 5000);
   }
 
+  /**
+   * Puts the arriving stream on the screen. Two things used to stand between "the track is here"
+   * and a picture the class can see: a smart-TV browser (and the Android TV app's WebView, which
+   * requires a user gesture by default) refuses play() for a video with sound, and a connection can
+   * deliver the track's header while carrying no frames at all. So the video starts MUTED — a muted
+   * video is allowed to start by itself everywhere — and the sound comes in on the first real press
+   * of the remote. And "Live" is sent only once a frame has actually been drawn, so a laptop can no
+   * longer read "display reports Live" about a television that is showing nothing.
+   */
+  function startPlaying(via: 'relay' | 'webrtc' | '' = '') {
+    if (!video) return;
+    if (via === 'relay') {
+      if (!ms) return; // the sink is built by openRelaySink; nothing to put on the screen yet
+    } else {
+      if (!stream) return;
+      video.srcObject = stream;
+    }
+    video.muted = !soundOn;
+    const route = via === 'relay' ? ' via the server' : '';
+    const drawn = () => {
+      if (!video || video.readyState < 2 || video.paused) return; // 2 = enough data to paint a frame
+      everPainted = true;
+      if (via === 'relay') relayFed = true;
+      else if (via === 'webrtc') {
+        directFed = true;
+        startWatch(); // a real frame is on the wall: start watching for it stopping
+      }
+      const first = !announced;
+      announced = true;
+      if (first) tell('Live', '', via);
+      // Only speak when there is something new to say — attachVideo calls this on a timer.
+      if (first || state.status !== 'receiving' || state.needsPlay || state.needsSound !== video.muted) {
+        emit({
+          status: 'receiving',
+          needsPlay: false,
+          needsSound: video.muted,
+          detail: video.muted ? `Receiving the presentation${route}.` : `Receiving the presentation${route}, sound on.`,
+        });
+      }
+      startTick();
+    };
+    video.onplaying = drawn;
+    video.onloadeddata = drawn;
+    video.play().then(drawn, () => {
+      if (state.needsPlay) return; // already asked; the button on screen is the way out
+      emit({ needsPlay: true, detail: 'The picture arrived — this TV is waiting for someone to press play.' });
+    });
+    hookRemote();
+  }
+
+  /** One press of the remote (or a tap) is all a TV needs to allow sound: let it in and stop asking. */
+  function hookRemote() {
+    if (gestureHooked) return;
+    gestureHooked = true;
+    const wake = () => {
+      // Either route counts: a relayed picture needs the same press to open its sound.
+      if (!video || (!stream && !ms)) return;
+      if (video.paused) video.play().catch(() => undefined);
+      if (video.muted) {
+        video.muted = false;
+        if (video.paused) video.muted = true; // refused as well: still waiting for a press that works
+      }
+      if (!video.muted) {
+        soundOn = true;
+        document.removeEventListener('keydown', wake, true);
+        document.removeEventListener('pointerdown', wake, true);
+        gestureHooked = false;
+        emit({ needsSound: false, needsPlay: false, detail: 'Receiving the presentation, sound on.' });
+      }
+    };
+    document.addEventListener('keydown', wake, true);
+    document.addEventListener('pointerdown', wake, true);
+  }
+
   function buildPeer(iceServers: { urls: string }[] = []) {
     pc = new RTCPeerConnection({ iceServers });
     pc.onicecandidate = (ev) => {
       if (ev.candidate) send({ t: 'signal', sessionId: state.sessionId, data: { candidate: ev.candidate.toJSON() } });
     };
     pc.ontrack = (ev) => {
-      stream = ev.streams[0] || new MediaStream([ev.track]);
-      if (video) {
-        video.srcObject = stream;
-        video.muted = false;
-        video.play().catch(() => emit({ detail: 'The stream arrived but the TV blocked autoplay — press play once.' }));
+      const incoming = ev.streams[0] || new MediaStream([ev.track]);
+      /* A track exists as soon as the offer is accepted, whether or not any video comes through it —
+         so this is not proof the direct path works. The server route only starts after the direct one
+         has already had its chance and failed, so once it is open it keeps the wall for the rest of
+         this session: one element cannot show two pictures, and handing the screen to an empty track
+         would blank a room in the middle of a lecture. */
+      if (ms) {
+        try { incoming.getTracks().forEach((t) => t.stop()); } catch { /* already gone */ }
+        emit({ status: 'receiving', detail: 'Picture coming via the server; a direct path opened but is not needed.' });
+        return;
       }
+      stream = incoming;
+      liveTries = 0; // the picture is here: a later drop gets its own fresh set of tries
+      /* The recording route is not needed for a direct picture and must not keep playing into the
+         same element. Clearing `announced` makes this picture announce itself Live over WebRTC —
+         which is what tells the laptop to stop copying bytes to the server for this display. */
+      destroyRelay();
+      announced = false;
       try {
         const req = document.documentElement.requestFullscreen?.();
         if (req && typeof (req as Promise<void>).catch === 'function') (req as Promise<void>).catch(() => undefined);
@@ -217,33 +643,103 @@ export function createTvReceiver(opts: ReceiverOptions): TvReceiver {
         /* fullscreen needs a user gesture on some players */
       }
       emit({ status: 'receiving', detail: 'Receiving the presentation.', connection: 'Peer connection: connected.' });
-      startTick();
-      tell('Live');
+      startPlaying('webrtc');
     };
     pc.onconnectionstatechange = () => {
       if (!pc) return;
       const c = pc.connectionState;
       emit({ connection: `Peer connection: ${c}.` });
-      if (c === 'failed') {
-        emit({ status: 'lost', detail: 'Connection lost with the presenter.' });
-        tell('Failed', 'receiver peer connection failed');
-        if (retryTimer === null) {
-          retryTimer = window.setTimeout(() => {
-            retryTimer = null;
-            send({ t: 'state', sessionId: state.sessionId, status: 'Connecting', reason: 'receiver retrying' });
-            emit({ status: 'connecting', detail: 'Waiting for the presenter to re-offer the screen…' });
-          }, 5000);
-        }
-      } else if (c === 'disconnected' && state.status === 'receiving') {
+      if (c === 'failed') retryFromHere('receiver peer connection failed');
+      else if (c === 'disconnected' && state.status === 'receiving' && !relayFeeding()) {
         emit({ status: 'lost', detail: 'Lost a few packets — holding the picture for a moment.' });
-      } else if (c === 'closed') {
+      } else if (c === 'closed' && !relayFeeding()) {
         emit({ status: 'ready', detail: '' });
       }
     };
   }
 
+  /** A failed peer connection is dead for good — an offer sent to it is quietly thrown away, which is
+   *  exactly how a laptop that kept "ON AIR" ended up talking to nothing. So the TV drops its dead
+   *  connection too and opens a clean one from the ICE settings this session came with. */
+  function ensureLivePc() {
+    if (pc && pc.signalingState !== 'closed' && pc.connectionState !== 'failed' && pc.connectionState !== 'closed') return;
+    const fed = Boolean(ms);
+    closeStream(fed); // while the server route is this session's picture, replacing the dead path must not touch it
+    buildPeer(sessionIce);
+    if (fed) {
+      emit({ status: 'receiving', needsPlay: false, detail: 'Picture coming via the server; answering on a new path…' });
+      return;
+    }
+    emit({ status: 'connecting', needsPlay: false, detail: 'Answering on a new path…' });
+  }
+
+  /** Fresh paths tried at the fast pace before the TV settles into a slower, patient beat. */
+  const TV_FAST_TRIES = 5;
+  const FAST_RETRY_MS = 7_000;
+  const SLOW_RETRY_MS = 15_000;
+  /** How long to keep asking when THIS session never painted a single frame. Past this the room gets
+   *  its normal signage back with an honest reason, instead of an hour of "Connecting…". */
+  const GIVE_UP_MS = 4 * 60_000;
+
+  /**
+   * Both sides used to wait for the other after a break: the TV sat in "lost" doing nothing, the
+   * laptop re-offered the screen to a dead connection, and the room stayed on its idle screen while
+   * the faculty's laptop showed ON AIR. Now the TV opens a new path at once, says "Connecting" so
+   * the laptop's recovery run lands on a connection that is really listening, and checks a few
+   * seconds later whether the picture arrived — with a bounded number of tries and an honest ending.
+   */
+  function retryFromHere(why: string) {
+    if (closed || !state.sessionId || state.status === 'ended') return;
+    /* A server-routed player is open for this session — whether it has painted yet or not. It is the
+       picture the class will see, so a failing direct path underneath must not close it, blank the
+       screen, or tell the laptop this display gave up. */
+    const fed = Boolean(ms);
+    liveTries += 1;
+    if (fed) {
+      emit({ status: 'receiving', detail: 'Picture coming via the server; still trying for a faster path.' });
+      closeStream(true);
+      buildPeer(sessionIce);
+      return;
+    }
+    /* Running out of fast tries no longer ends the lecture on the wall. On this campus the direct
+       laptop-to-TV path is routinely blocked by the subnet split, and the old "five tries then give
+       up" pulled a working class off the screen in front of the room while the laptop was still
+       sharing. The TV now keeps the session open and keeps asking, at a patient 15-second beat, until
+       the presenter ends the session (its own ten-minute window) or this session never showed a frame
+       at all and four minutes have gone by. Telling the laptop "Failed" is deliberate even here: that
+       is what keeps it copying the picture to the server for this display. */
+    if (!everPainted && noPictureSince && Date.now() - noPictureSince > GIVE_UP_MS) {
+      tell('Failed', why);
+      returnToReady('This TV could not take the picture — it may be asleep, on another network, or too slow to decode it.');
+      return;
+    }
+    emit({ status: 'lost', detail: 'Connection lost with the presenter.' });
+    tell('Failed', why);
+    closeStream();
+    buildPeer(sessionIce);
+    emit({
+      status: 'connecting',
+      needsPlay: false,
+      detail: liveTries > TV_FAST_TRIES
+        ? 'No direct path to the laptop yet — keeping the session open and asking again…'
+        : `Opening a new path to the laptop (try ${liveTries})…`,
+    });
+    tell('Connecting', 'receiver opened a new path');
+    if (retryTimer !== null) window.clearTimeout(retryTimer);
+    retryTimer = window.setTimeout(() => {
+      retryTimer = null;
+      if (closed || !state.sessionId || state.status === 'receiving' || state.status === 'ended' || state.status === 'ready') return;
+      retryFromHere('the new path carried nothing either');
+    }, liveTries > TV_FAST_TRIES ? SLOW_RETRY_MS : FAST_RETRY_MS);
+  }
+
   async function handleSignal(data: any) {
-    if (!pc || !data) return;
+    if (!data) return;
+    if (data.sdp && data.type === 'offer') {
+      ensureLivePc(); // the offer is proof the presenter is re-offering: meet it with a live connection
+      if (retryTimer !== null) { window.clearTimeout(retryTimer); retryTimer = null; }
+    }
+    if (!pc) return;
     if (data.sdp && data.type === 'offer') {
       await pc.setRemoteDescription({ type: 'offer', sdp: String(data.sdp) });
       remoteSet = true;
@@ -254,7 +750,10 @@ export function createTvReceiver(opts: ReceiverOptions): TvReceiver {
       const answer = await pc.createAnswer();
       await pc.setLocalDescription(answer);
       send({ t: 'signal', sessionId: state.sessionId, data: { type: 'answer', sdp: pc.localDescription?.sdp } });
-      emit({ status: 'connecting', detail: 'Answering the presenter…' });
+      // While the server route is feeding the wall this answer is only a second attempt at a faster
+      // picture, so the lesson on the screen must keep its own message.
+      if (relayFeeding()) emit({ status: 'receiving', detail: 'Picture coming via the server; answering the presenter…' });
+      else emit({ status: 'connecting', detail: 'Answering the presenter…' });
     } else if (data.candidate !== undefined) {
       if (remoteSet) {
         try { await pc.addIceCandidate(data.candidate); } catch { /* stale */ }
@@ -267,6 +766,10 @@ export function createTvReceiver(opts: ReceiverOptions): TvReceiver {
     if (!id) return;
     clearTimers();
     closeStream();
+    sessionIce = Array.isArray(iceServers) ? iceServers : [];
+    liveTries = 0;
+    noPictureSince = Date.now();
+    everPainted = false;
     emit({
       status: 'waiting',
       detail: 'Waiting for the presenter to send the screen…',
@@ -274,24 +777,38 @@ export function createTvReceiver(opts: ReceiverOptions): TvReceiver {
       facultyName: String(session?.facultyName || ''),
       seconds: 0,
       connection: '',
+      needsPlay: false,
     });
-    buildPeer(iceServers || []);
+    buildPeer(sessionIce);
     tell('Waiting');
   }
 
   function connect() {
-    if (closed || !opts.screenId) return;
+    if (closed || superseded || !opts.screenId) return;
     if (ws) {
       // Deliberately replaced: the old socket's close event must not schedule another connect.
       ws.onclose = ws.onmessage = ws.onopen = null;
       try { ws.close(); } catch { /* ignore */ }
       ws = null;
     }
+    superseded = false; // a deliberate retry (new screen id, page reload) is allowed to try again
     const sock = new WebSocket(castSignalingUrl('receiver', opts.screenId));
+    // Server-routed video arrives as binary frames on this same socket; text frames stay JSON.
+    sock.binaryType = 'arraybuffer';
     sock.onopen = () => {
       ws = sock;
+      wsTries = 0; // the link is back: the next drop starts again at the fast end
       sock.send(JSON.stringify({ t: 'hello', role: 'receiver' }));
       sock.send(JSON.stringify({ t: 'webrtc-capable', webrtc: state.capable }));
+      /* Say "I'm here" on the socket, on a timer. The server also asks with a raw WebSocket ping, but
+         the browsers on smart TVs and Android TV do not always answer those, and a player killed off
+         for silence lost the picture about every fifteen seconds — flicker on the wall, never Live.
+         This is a plain message, so it works everywhere, and it also keeps the screen marked Online. */
+      if (keepTimer !== null) window.clearInterval(keepTimer);
+      keepTimer = window.setInterval(() => {
+        if (sock.readyState !== WebSocket.OPEN) return;
+        sock.send(JSON.stringify({ t: 'ping' }));
+      }, KEEPALIVE_MS);
       // A player without a working socket still has to tell the admin something.
       if (!state.capable) {
         reportCastingCapabilityAsDevice(opts.screenId, false, 'This browser cannot open a WebRTC peer connection.').catch(() => undefined);
@@ -299,8 +816,14 @@ export function createTvReceiver(opts: ReceiverOptions): TvReceiver {
       if (state.status === 'ready') emit({ detail: 'Ready to cast — waiting for a scheduled lecture.' });
     };
     sock.onmessage = (ev) => {
+      // Binary frame: recorded screen coming through the server instead of direct.
+      if (ev.data instanceof ArrayBuffer) {
+        onRelayBytes(ev.data);
+        return;
+      }
+      if (typeof ev.data !== 'string') return; // a player that hands us Blobs cannot take this route
       let msg: any;
-      try { msg = JSON.parse(String(ev.data)); } catch { return; }
+      try { msg = JSON.parse(ev.data); } catch { return; }
       if (msg.t === 'reject') {
         emit({ detail: 'The server did not accept this screen for casting. Check the device key.' });
         return;
@@ -314,6 +837,10 @@ export function createTvReceiver(opts: ReceiverOptions): TvReceiver {
         beginSession(msg.session, msg.iceServers || []);
         return;
       }
+      if (msg.t === 'replaced') {
+        standDown();
+        return;
+      }
       if (msg.t === 'cast:stop' && String(msg.sessionId || '') === state.sessionId) {
         tell('Ended', String(msg.reason || 'session ended'));
         returnToReady('Session ended by the presenter.');
@@ -323,19 +850,64 @@ export function createTvReceiver(opts: ReceiverOptions): TvReceiver {
         handleSignal(msg.data).catch(() => undefined);
       }
     };
-    sock.onclose = () => {
+    sock.onclose = (ev) => {
       ws = null;
+      if (keepTimer !== null) {
+        window.clearInterval(keepTimer);
+        keepTimer = null;
+      }
       if (closed) return;
+      // 4001 is the server's own code for "this screen belongs to another player now" (the 'replaced'
+      // message above is the polite version; the code catches a player that never saw the message).
+      // Reconnecting here would steal the screen back and start a fight over it.
+      if (superseded || ev.code === 4001) {
+        standDown();
+        return;
+      }
       if (state.status === 'receiving' || state.status === 'connecting') {
         emit({ status: 'lost', detail: 'Connection lost with the server.' });
       }
       if (wsTimer !== null) window.clearTimeout(wsTimer);
+      /* Spaced retries instead of a fixed 4 seconds. On this campus the TV and the laptop sit on
+         different subnets and the server goes down for a few seconds now and then; a TV that reopened
+         the socket every four seconds while the network was still broken just kept re-failing, and
+         several TVs doing it together is load on a server that is trying to come back. First try is
+         nearly immediate, then 2s, 4s, 8s, capped at 15s, with a little random spread so a whole
+         corridor of TVs does not knock at the same instant. A wake-up event (Wi-Fi back, tab shown)
+         skips the wait entirely - see wakeNow. */
+      const backoff = Math.min(1000 * 2 ** Math.max(0, wsTries - 1), 15_000);
+      const wait = wsTries === 0 ? 300 : backoff + Math.floor(Math.random() * 500);
+      wsTries += 1;
       wsTimer = window.setTimeout(() => {
         wsTimer = null;
         connect();
-      }, 4000);
+      }, wait);
     };
   }
+
+  /** Reconnect right now instead of waiting out the backoff - used when the TV's own network or screen
+   *  comes back. Nothing is forced if the socket is already open; it just says "I'm here" again. */
+  function wakeNow() {
+    if (closed || superseded) return;
+    if (navigator.onLine === false) return; // still no network; let the backoff run
+    if (ws && ws.readyState === WebSocket.OPEN) {
+      try { ws.send(JSON.stringify({ t: 'ping' })); } catch { /* the socket is on its way out */ }
+      return;
+    }
+    if (wsTimer !== null) {
+      window.clearTimeout(wsTimer);
+      wsTimer = null;
+    }
+    wsTries = 0;
+    connect();
+  }
+
+  const onWake = () => wakeNow();
+  const onVisible = () => {
+    if (document.visibilityState === 'visible') onWake();
+  };
+  window.addEventListener('online', onWake);
+  document.addEventListener('visibilitychange', onVisible);
 
   connect();
   if (!state.capable) {
@@ -348,16 +920,49 @@ export function createTvReceiver(opts: ReceiverOptions): TvReceiver {
     },
     attachVideo(el) {
       video = el;
-      if (el && stream && el.srcObject !== stream) {
-        el.srcObject = stream;
-        el.play().catch(() => undefined);
+      // The player page hands the element over again and again (React remounts it, and on a TV it can
+      // be recreated when the signage layout changes). If a cast is already arriving, put it on the
+      // new element and start it the same muted way — otherwise the old element kept the only stream.
+      if (el && stream && (el.srcObject !== stream || el.paused)) startPlaying('webrtc');
+      // Same for a picture arriving through the server: a remounted element lost its player.
+      else if (el && ms && (el.src !== relayUrl || el.paused)) {
+        el.src = relayUrl;
+        startPlaying('relay');
       }
+    },
+    resume() {
+      const el = video; // the element can be swapped while the play promise is pending
+      if (!el || (!stream && !ms)) return;
+      try {
+        const req = document.documentElement.requestFullscreen?.();
+        if (req && typeof (req as Promise<void>).catch === 'function') (req as Promise<void>).catch(() => undefined);
+      } catch {
+        /* some players need a real click for fullscreen — this is one */
+      }
+      // This button is a real press, so the TV now allows sound as well: the class should hear the
+      // lecture, not watch it silently until the presenter notices.
+      el.muted = false;
+      el.play().then(
+        () => {
+          soundOn = true;
+          emit({ needsPlay: false, needsSound: false, detail: 'Receiving the presentation, sound on.' });
+        },
+        () => {
+          el.muted = true; // still refused: go back to muted so the next try can start by itself
+          emit({ needsPlay: true });
+        },
+      );
     },
     dispose() {
       closed = true;
+      window.removeEventListener('online', onWake);
+      document.removeEventListener('visibilitychange', onVisible);
+      stopWatch();
       clearTimers();
       if (cueTimer !== null) window.clearTimeout(cueTimer);
       cueTimer = null;
+      if (keepTimer !== null) window.clearInterval(keepTimer);
+      keepTimer = null;
       closeStream();
       if (ws) {
         try { ws.close(); } catch { /* ignore */ }
@@ -402,5 +1007,8 @@ export function useTvReceiver(opts: UseReceiverOptions) {
     ref.current?.attachVideo(videoRef.current);
   });
 
-  return { state, videoRef };
+  /** For the overlay's "Play on this TV" button (autoplay blocked by the TV's browser). */
+  const resume = () => ref.current?.resume();
+
+  return { state, videoRef, resume };
 }

@@ -4,6 +4,18 @@ import { deviceKeyFor, parseAllowedMenus } from '../utils/auth.js';
 
 export async function listScreens({ includeKeys = false } = {}) {
   const [rows] = await pool.query('SELECT * FROM screens ORDER BY id ASC');
+  // Which classroom each display is filed under (Smart Cast casts by that number). The group table is
+  // the authority; the old single-display column only fills a gap for rows that predate it.
+  const classrooms = new Map();
+  const [legacyRooms] = await pool.query(
+    'SELECT screen_id AS screenId, name FROM cast_classrooms WHERE screen_id IS NOT NULL AND screen_id <> ""'
+  );
+  for (const row of legacyRooms) classrooms.set(row.screenId, row.name);
+  const [grouped] = await pool.query(
+    `SELECT cs.screen_id AS screenId, c.name FROM cast_classroom_screens cs
+       JOIN cast_classrooms c ON c.id = cs.classroom_id`
+  );
+  for (const row of grouped) classrooms.set(row.screenId, row.name);
   const nowMs = Date.now();
   return rows.map((r) => {
     const live = deriveConnection(r, nowMs);
@@ -27,6 +39,7 @@ export async function listScreens({ includeKeys = false } = {}) {
       playbackError: r.playback_error,
       isActive: Boolean(r.is_active),
       castingEnabled: Boolean(r.casting_enabled),
+      classroom: classrooms.get(r.id) || null,
       ...(includeKeys ? { deviceKey: deviceKeyFor(r.id) } : {}),
     };
   });

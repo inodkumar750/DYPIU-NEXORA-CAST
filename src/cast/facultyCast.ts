@@ -2,8 +2,18 @@
  * Faculty side of Smart Cast.
  *
  * The laptop's screen (and optional tab audio) is captured with getDisplayMedia and sent
- * straight to the classroom display with WebRTC. Only SDP + ICE candidates travel over the
- * server's /ws/cast socket — the media itself never touches the Node server.
+ * straight to the classroom displays with WebRTC. Only SDP + ICE candidates travel over the
+ * server's /ws/cast socket normally; when a direct path cannot be made to work the recorded
+ * picture is shipped down that same socket instead (see castRelay), so the class still sees the
+ * lesson while a direct path is retried underneath it.
+ *
+ * A classroom is one asset with several displays (a projector plus two TVs under the same room
+ * number), so one START CASTING press shares the screen ONCE (the browser picker appears once,
+ * the teacher picks his window once) and opens one peer connection per display in the room. Each
+ * display has its own session, its own recovery run and its own state; the line above them all
+ * says what the room actually looks like — "Live on 2 of 3 — A612 TV-3: display offline".
+ * A classroom with one display, and an ungrouped display picked by name, go through exactly the
+ * same engine with one peer: the teacher never has to know which case he is in.
  */
 import {
   castSignalingUrl,
@@ -11,7 +21,9 @@ import {
   startCastSession,
   stopCastSession,
   updateCastSession,
+  type SkippedScreen,
 } from '../api/castingApi';
+import { relayAvailable, startCastRelay, type CastRelay, type RelaySegment } from './castRelay';
 
 export type CastPhase =
   | 'idle'
@@ -23,16 +35,29 @@ export type CastPhase =
   | 'stopped'
   | 'failed';
 
+/** Where one display in the room currently is. */
+export type TargetPhase = 'connecting' | 'live' | 'reconnecting' | 'failed' | 'stopped';
+
+export interface CastTarget {
+  screenId: string;
+  name: string;
+  phase: TargetPhase;
+  detail: string;
+}
+
 export interface CastState {
   phase: CastPhase;
-  /** Short human line shown under the status dot. */
+  /** Short human line shown under the status dot, worded for the whole room. */
   detail: string;
+  /** First session/screen — kept so older callers keep working; a classroom cast has several. */
   sessionId: string;
   screenId: string;
+  /** One row per display in the room, each with its own state. */
+  targets: CastTarget[];
   seconds: number;
   hasVideo: boolean;
   hasAudio: boolean;
-  /** What the TV reported back about the stream. */
+  /** What the TV reported back about the stream (first display). */
   receiver: string;
   ice: string;
 }
@@ -47,6 +72,7 @@ const base: CastState = {
   detail: '',
   sessionId: '',
   screenId: '',
+  targets: [],
   seconds: 0,
   hasVideo: false,
   hasAudio: false,
@@ -63,7 +89,7 @@ const shareVideo: MediaTrackConstraints = { frameRate: { ideal: 30 }, width: { i
 
 export interface FacultyCast {
   readonly state: CastState;
-  start(args: { screenId?: string; lectureId?: string; audio: boolean; force?: boolean }): Promise<void>;
+  start(args: { screenId?: string; classroomId?: string; lectureId?: string; audio: boolean; force?: boolean; unscheduled?: boolean }): Promise<void>;
   stop(reason?: string): Promise<void>;
   reconnect(): Promise<void>;
   /** Point a <video> at the captured screen so the presenter can see (and full-screen) it. */
@@ -73,31 +99,57 @@ export interface FacultyCast {
   dispose(): void;
 }
 
+/** One display of the room: its own session, its own peer connection, its own recovery run. */
+interface Peer {
+  sessionId: string;
+  screenId: string;
+  name: string;
+  pc: RTCPeerConnection | null;
+  pendingLocal: RTCSessionDescriptionInit | null;
+  remoteSet: boolean;
+  queued: RTCIceCandidateInit[];
+  /** True once the picture actually reached this display (reported by the display, not guessed). */
+  wentLive: boolean;
+  /** Fresh peer connections tried after the display said it could not take the stream. A display
+   *  that is off, asleep or on another network gets a few real attempts and then an honest
+   *  "failed" — neither one hopeless try nor ten minutes of pretending. */
+  noLiveTries: number;
+  /** Fires a few seconds after an offer goes out: if the display has not confirmed the picture by
+   *  then, this display gets another fresh path instead of the laptop showing "ON AIR" alone. */
+  confirmTimer: number | null;
+  /** True once the far end closed this session (the display stopped it, or the server gave up). */
+  sessionClosed: boolean;
+  /** True while this display is being fed through the server (castRelay): either the server is
+   *  already carrying its picture or it is about to. Cleared when the display reports the picture
+   *  arriving over its own direct path, which is the better route and is always preferred. */
+  relaying: boolean;
+  /** Set when this display's player was thrown away — it restarted, or dropped off the server and
+   *  came back. It needs the first block (the container header) again before later video makes sense. */
+  relayInitNeeded: boolean;
+  /** How the picture last reached this display, as the display itself reported it ('' = it did not say). */
+  mediaVia: 'webrtc' | 'relay' | '';
+  /** Set when the server says it has the picture for this display and nowhere to put it: the TV's own
+   *  player is not on the server, so waiting is pointless and the teacher needs to go turn it on. */
+  displayMissing: boolean;
+  phase: TargetPhase;
+  detail: string;
+  /* Recovery state lives per display: one TV rebooting must not drag the projector's healthy
+     connection into "recovering", and one dead TV must not stop the other two from recovering. */
+  recoveryTimer: number | null;
+  recoveryTry: number;
+  recoverySince: number;
+}
+
 export function createFacultyCast(opts: CastOptions): FacultyCast {
   let state: CastState = { ...base };
   let ws: WebSocket | null = null;
-  let pc: RTCPeerConnection | null = null;
   let stream: MediaStream | null = null;
-  let pendingLocal: RTCSessionDescriptionInit | null = null;
-  let remoteSet = false;
-  let queuedCandidates: RTCIceCandidateInit[] = [];
   let iceList: { urls: string }[] = [];
   let tick: number | null = null;
-  /** Set while the cast is fighting its way back after a network hiccup (see recover()). */
-  let recoveryTimer: number | null = null;
-  let recoveryTry = 0;
-  /** When this run of recovery started, so the giving-up point is a stretch of time, not a count. */
-  let recoverySince = 0;
-  /** True once the picture actually reached the room. A cast that never got there at all should be
-   *  reported as a failure quickly, rather than "recovering" over a display that was never listening. */
-  let wentLive = false;
-  /** True once the far end has closed this session (the display stopped it, or the server gave up on it).
-   *  An offer sent to a session the server has already ended reaches nobody — a display is only handed
-   *  sessions that are still Waiting/Connecting/Live — so the next try must open a new one. */
-  let sessionClosed = false;
-  /** What the last START CASTING press asked for, so Reconnect can open a fresh session for the same
-   *  class and the same room without asking the teacher again. */
-  let lastStart: { screenId?: string; lectureId?: string; audio: boolean; force?: boolean } | null = null;
+  let peers: Peer[] = [];
+  /** What the last START CASTING press asked for (room or single display), so Reconnect can open
+   *  fresh sessions for the same class and room without asking the teacher again. */
+  let lastStart: { screenId?: string; classroomId?: string; lectureId?: string; audio: boolean; force?: boolean; unscheduled?: boolean } | null = null;
   let finished = false;
 
   const emit = (patch: Partial<CastState> = {}) => {
@@ -109,103 +161,434 @@ export function createFacultyCast(opts: CastOptions): FacultyCast {
     if (ws && ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(msg));
   };
 
+  /* ------------------------------------------------------------------ server route
+     The direct laptop-to-display path is always tried first: it is instant and costs the server
+     nothing. When a display cannot confirm the picture (the classroom and the laptop are on
+     different subnets, so the router drops the display's inbound packets), the same captured screen
+     is recorded here and forwarded by the server over the WebSocket the display already holds. One
+     recorder per cast; each display gets its own copy of every block, because on the server each
+     session is a separate screen. */
+  const RELAY_MAGIC = 0xc5;
+  let relay: CastRelay | null = null;
+  let relayMimeNow = '';
+  /** The recorder's very first block: it carries the container header, so a display whose player was
+   *  thrown away is given these bytes again rather than the middle of the stream. */
+  let relayInit: Uint8Array | null = null;
+  /** Said once per cast, not once per retry, that this browser cannot do the server route. */
+  let relayBlocked = false;
+
+  /** [0xC5][header length, 2 bytes][header JSON][video bytes] — what castSignaling forwards verbatim. */
+  function sendRelay(sessionId: string, kind: RelaySegment, bytes: Uint8Array): boolean {
+    if (!ws || ws.readyState !== WebSocket.OPEN || !relayMimeNow) return false;
+    const header = new TextEncoder().encode(
+      JSON.stringify(kind === 'init' ? { s: sessionId, k: 'init', m: relayMimeNow } : { s: sessionId, k: 'chunk' })
+    );
+    if (header.length > 0xffff || bytes.byteLength + header.length + 3 > 1_900_000) return false;
+    const frame = new Uint8Array(3 + header.length + bytes.byteLength);
+    frame[0] = RELAY_MAGIC;
+    frame[1] = (header.length >> 8) & 0xff;
+    frame[2] = header.length & 0xff;
+    frame.set(header, 3);
+    frame.set(bytes, 3 + header.length);
+    ws.send(frame);
+    return true;
+  }
+
+  function onRelaySegment(kind: RelaySegment, bytes: Uint8Array) {
+    if (kind === 'init') relayInit = bytes;
+    for (const p of peers) {
+      if (!p.relaying || !p.sessionId) continue;
+      /* A display that lost its player has to be handed the header before anything else, or its
+         player sits on a stream it cannot open. */
+      if (kind === 'chunk' && p.relayInitNeeded) {
+        if (!relayInit || !sendRelay(p.sessionId, 'init', relayInit)) continue;
+        p.relayInitNeeded = false;
+      }
+      sendRelay(p.sessionId, kind, bytes);
+    }
+  }
+
+  /** Point this display at the server route and make sure something is recording. Safe to call on
+   *  every retry: the recorder is shared and starts only once. */
+  function startRelayFor(p: Peer) {
+    if (finished || !stream) return;
+    if (!relay) {
+      if (!relayAvailable()) {
+        if (!relayBlocked) {
+          relayBlocked = true;
+          opts.onNotice?.('This browser cannot record the screen, so the picture can only go straight to the display — it cannot be routed through the server.', 'error');
+        }
+        return;
+      }
+      relay = startCastRelay(stream, onRelaySegment);
+      if (!relay) {
+        relayBlocked = true;
+        opts.onNotice?.('The screen could not be recorded for the server route, so the picture can only go straight to the display.', 'error');
+        return;
+      }
+      relayMimeNow = relay.mime;
+    }
+    p.relaying = true;
+    p.relayInitNeeded = true;
+  }
+
+  /** The direct path carried the picture, so this display no longer needs the server's copy. When
+   *  no display needs it any more the recorder stops too — recording costs the laptop CPU. */
+  function stopRelayFor(p: Peer) {
+    if (!p.relaying) return;
+    p.relaying = false;
+    p.relayInitNeeded = false;
+    if (!peers.some((x) => x.relaying)) stopRelay();
+  }
+
+  function stopRelay() {
+    if (relay) relay.stop();
+    relay = null;
+    relayMimeNow = '';
+    relayInit = null;
+    for (const p of peers) {
+      p.relaying = false;
+      p.relayInitNeeded = false;
+    }
+  }
+
+  const clearPeerRecovery = (p: Peer) => {
+    if (p.recoveryTimer !== null) window.clearTimeout(p.recoveryTimer);
+    p.recoveryTimer = null;
+    p.recoveryTry = 0;
+    p.recoverySince = 0;
+    if (p.confirmTimer !== null) window.clearTimeout(p.confirmTimer);
+    p.confirmTimer = null;
+  };
+
+  /* ------------------------------------------------------------------ adaptive quality
+     A classroom cast is one laptop's uplink shared by up to three displays. At a staff room the
+     laptop also has a phone tethering the internet behind it, and the encoder then does what
+     encoders do: it keeps pushing the bitrate it was asked for, the router's queue fills, packets
+     start coming back as NACKs, and the class watches a slide freeze for two seconds and jump.
+     That is the "lag" complaint, and it is not a broken connection - it is a healthy connection
+     being asked for more than the wire can carry.
+
+     So the sender reads its own stats every four seconds and moves the whole cast down (or back
+     up) a rung of the quality ladder. Slides and code tolerate a lower bitrate and a lower frame
+     rate far better than they tolerate a stall, so the ladder trades smoothness for freshness.
+     Judged on the WORST display, because they all share one uplink and one encoder. */
+  const BITRATE_LADDER = [3_500_000, 2_200_000, 1_200_000, 700_000];
+  const FRAME_LADDER = [30, 24, 18, 12];
+  const TUNE_MS = 4_000;
+  let qualityTimer: number | null = null;
+  let qualityStep = 0;
+  /** Per display: the last stats reading, so each check can measure what happened since then. */
+  const lastTune = new Map<string, { nack: number; sent: number }>();
+
+  const stopTune = () => {
+    if (qualityTimer !== null) window.clearInterval(qualityTimer);
+    qualityTimer = null;
+    lastTune.clear();
+  };
+
+  /** Pushes the current rung onto every live video sender and onto the captured track. */
+  async function applyQuality() {
+    const cap = BITRATE_LADDER[qualityStep];
+    const fps = FRAME_LADDER[qualityStep];
+    const track = stream?.getVideoTracks()[0] || null;
+    // Width only, again: naming a height would re-crop a 4:3 PowerPoint window (see shareVideo).
+    if (track) {
+      try { await track.applyConstraints({ frameRate: { max: fps }, width: { ideal: 1920 } }); } catch { /* this player will not re-tune */ }
+    }
+    for (const p of peers) {
+      if (!p.pc) continue;
+      const snd = p.pc.getSenders().find((s) => s.track?.kind === 'video');
+      if (!snd) continue;
+      try {
+        const params = snd.getParameters();
+        const enc = params.encodings && params.encodings.length ? params.encodings[0] : null;
+        if (!enc) continue;
+        if (enc.maxBitrate === cap) continue;
+        enc.maxBitrate = cap;
+        await snd.setParameters(params);
+      } catch { /* rejected by this browser version: the encoder keeps its own defaults */ }
+    }
+  }
+
+  async function tuneQuality() {
+    if (!stream || finished) return;
+    const live = peers.filter((p) => p.pc && p.phase === 'live');
+    if (!live.length) return;
+    const cap = BITRATE_LADDER[qualityStep];
+    let worstDown = false;
+    let everyOneGood = true;
+    for (const p of live) {
+      let stats: RTCStatsReport | null = null;
+      try { stats = await p.pc!.getStats(); } catch { continue; }
+      let out: any = null;
+      let avail = 0;
+      stats.forEach((s: any) => {
+        if (s.type === 'outbound-rtp' && s.kind === 'video') out = s;
+        else if (s.type === 'transport' && Number(s.availableOutgoingBitrate) > 0) avail = Number(s.availableOutgoingBitrate);
+      });
+      if (!out) continue; // this browser does not report outbound stats: nothing to judge by
+      const nack = Number(out.nackCount) || 0;
+      const sent = Number(out.packetsSent) || 0;
+      const prev = lastTune.get(p.sessionId);
+      lastTune.set(p.sessionId, { nack, sent });
+      if (!prev || prev.sent > sent) continue; // first window of a fresh path: no history to compare
+      const nackDelta = nack - prev.nack;
+      const sentDelta = sent - prev.sent;
+      const refused = sentDelta > 300 ? nackDelta / sentDelta : 0; // packets the display asked to resend
+      const limited = String(out.qualityLimitationReason || 'none');
+      const starved = avail > 0 && avail < cap * 0.6;
+      if (limited === 'bandwidth' || refused > 0.03 || starved) worstDown = true;
+      // Only climb when every display is comfortable, not merely the lucky one.
+      if (limited !== 'none' || refused > 0.006 || (avail > 0 && avail < cap * 1.8)) everyOneGood = false;
+    }
+    if (worstDown && qualityStep < BITRATE_LADDER.length - 1) {
+      qualityStep += 1;
+      await applyQuality();
+      opts.onNotice?.('Slowing the picture slightly to stop it stalling — the network cannot carry it at full quality.', 'info');
+    } else if (!worstDown && everyOneGood && qualityStep > 0) {
+      qualityStep -= 1;
+      await applyQuality();
+      opts.onNotice?.('Network recovered — picture quality restored.', 'success');
+    }
+  }
+
   const clearTimers = () => {
     if (tick !== null) window.clearInterval(tick);
     tick = null;
-    clearRecovery();
+    stopTune();
+    peers.forEach(clearPeerRecovery);
   };
 
-  /** keepStream = throw away the peer connection but go on sharing the same screen (Reconnect without
-   *  making the teacher pick the window again). */
+  /** keepStream = throw away the peer connections but go on sharing the same screen (Reconnect
+   *  without making the teacher pick the window again). */
   const closeMedia = (keepStream = false) => {
+    /* The server route goes with the peer connections it belongs to: the sessions it was feeding are
+       being closed or rebuilt, and a recorder left running keeps encoding for nobody. */
+    stopRelay();
     if (stream && !keepStream) stream.getTracks().forEach((t) => t.stop());
     stream = null;
-    if (pc) {
-      pc.onicecandidate = pc.onconnectionstatechange = pc.ontrack = null;
-      try { pc.close(); } catch { /* already closed */ }
-      pc = null;
+    for (const p of peers) {
+      if (p.pc) {
+        p.pc.onicecandidate = p.pc.onconnectionstatechange = p.pc.ontrack = null;
+        try { p.pc.close(); } catch { /* already closed */ }
+        p.pc = null;
+      }
+      p.remoteSet = false;
+      p.queued = [];
+      p.pendingLocal = null;
     }
-    remoteSet = false;
-    queuedCandidates = [];
-    pendingLocal = null;
   };
 
-  const report = (status: string, reason = '') => {
-    if (!state.sessionId) return;
-    updateCastSession(state.sessionId, { status, reason }).catch(() => undefined);
+  const report = (p: Peer, status: string, reason = '') => {
+    if (!p.sessionId) return;
+    updateCastSession(p.sessionId, { status, reason }).catch(() => undefined);
   };
 
-  /* A Wi-Fi hiccup, a TV that restarts, or a laptop that walked a few metres puts the peer
-     connection in 'disconnected' and then 'failed'. It used to end the lecture on the spot: the
-     portal said "use Reconnect", the room was left looking at normal signage, and the class only
-     knew because the wall changed. Nothing about the lecture ended, so nothing here ends it either:
-     the cast keeps re-offering the same screen over a fresh ICE path, and the only thing that stops
-     a cast on purpose is the presenter pressing STOP (or the browser's own share bar). The attempts
-     are tried for a long stretch only so a genuinely unreachable display says so eventually instead
-     of spinning forever. Ten minutes covers a Wi-Fi restart, a TV reboot or a server restart without
-     ever asking the teacher to do anything. */
+  /* The room's story, in one line. One healthy display among three is still a cast that reached
+     the class — say "live on 2 of 3" and name the one that did not, rather than either a bare
+     "live" (the dead TV looks fine) or a scary "failed" (two of three are showing the lesson). */
+  const aggregate = () => {
+    if (!peers.length) return;
+    const targets: CastTarget[] = peers.map((p) => ({ screenId: p.screenId, name: p.name, phase: p.phase, detail: p.detail }));
+    const live = peers.filter((p) => p.phase === 'live');
+    const moving = peers.filter((p) => p.phase === 'connecting' || p.phase === 'reconnecting');
+    const troubled = peers.filter((p) => p.phase === 'failed' || p.phase === 'stopped');
+    const bad = troubled.map((p) => `${p.name}: ${p.detail || p.phase}`).join(' — ');
+    /* The teacher is entitled to know which way the picture is travelling: the server route works,
+       but it adds about a second, and if the server goes away the room loses the lesson. */
+    const routed = peers.filter((p) => p.relaying);
+    const route = routed.length
+      ? ` Relaying through the server${routed.length < peers.length ? ` for ${routed.map((p) => p.name).join(', ')}` : ''} — the classroom is on a different network, so the picture goes via the server (about a second delay).`
+      : '';
+    if (live.length === peers.length) {
+      emit({
+        targets,
+        phase: 'live',
+        detail: (peers.length > 1 ? `Live on all ${peers.length} displays in the room.` : 'Streaming to the classroom display.') + route,
+      });
+    } else if (live.length) {
+      emit({ targets, phase: 'live', detail: `Live on ${live.length} of ${peers.length}${bad ? ` — ${bad}` : ''}.${route}` });
+    } else if (moving.length) {
+      const re = peers.some((p) => p.phase === 'reconnecting');
+      /* The server told us it has the picture and no display to give it to. "Connecting…" would be a
+         lie and a dead end — say who is missing and where to press. The relay sentence is dropped in
+         this case: nothing is reaching anybody, so explaining the route helps nobody. */
+      const absent = peers.find((p) => p.displayMissing);
+      emit({
+        targets,
+        phase: re ? 'reconnecting' : 'connecting',
+        detail: absent
+          ? absent.detail
+          : (peers.length === 1
+            ? (re ? 'Recovering the cast…' : 'Waiting for the classroom display to answer…')
+            : (re ? `Recovering ${moving.length} of ${peers.length} display(s)…` : `Connecting ${moving.length} of ${peers.length} display(s)…`)) + route,
+      });
+    } else if (troubled.length === peers.length && peers.every((p) => p.phase === 'stopped')) {
+      emit({ targets, phase: 'stopped', detail: bad || 'The cast was closed at the displays.' });
+    } else {
+      emit({ targets, phase: 'failed', detail: bad || 'The classroom displays did not answer.' });
+    }
+  };
+
+  /* A Wi-Fi hiccup, a TV that restarts, or a laptop that walked a few metres puts a peer connection
+     in 'disconnected' and then 'failed'. It used to end the lecture on the spot. Nothing about the
+     lecture ended, so nothing here ends it either: each display keeps re-offering the same screen
+     over a fresh ICE path, and the only thing that stops a cast on purpose is the presenter pressing
+     STOP (or the browser's own share bar). Ten minutes covers a Wi-Fi restart, a TV reboot or a
+     server restart without ever asking the teacher to do anything. */
   const RECOVERY_WINDOW_MS = 10 * 60_000;
   const recoveryDelay = (n: number) => Math.min(1500 * n, 10_000);
 
-  const clearRecovery = () => {
-    if (recoveryTimer !== null) window.clearTimeout(recoveryTimer);
-    recoveryTimer = null;
-    recoveryTry = 0;
-    recoverySince = 0;
-  };
-
   /** Same screen, same session, new ICE path — no share picker, no new session on the server. */
-  async function retryCast() {
-    recoveryTimer = null;
-    if (finished || !pc || !stream) return;
+  async function retryPeer(p: Peer) {
+    p.recoveryTimer = null;
+    if (finished || !p.pc || !stream) return;
     try {
       // Talk to the server again first: a lost signaling socket alone does not end the picture, and
       // the display still needs this channel to answer the new offer.
       if (!ws || ws.readyState !== WebSocket.OPEN) await socket();
     } catch {
-      recover('The server casting channel is still unreachable');
+      recover(p, 'The server casting channel is still unreachable');
       return;
     }
-    if (pc.connectionState === 'connected') {
-      // The media path came back on its own while we were waiting: nothing to renegotiate.
-      clearRecovery();
-      emit({ phase: 'live', detail: 'Back in touch — the classroom display still has the picture.' });
+    /* Only the display knows whether the picture arrived, so "back to normal" needs its Live report
+       as well as a path — otherwise a laptop that is quietly sending into nothing looks healthy. */
+    if (p.pc.connectionState === 'connected' && p.wentLive) {
+      clearPeerRecovery(p);
+      p.phase = 'live';
+      p.detail = '';
+      aggregate();
+      return;
+    }
+    /* A connection that never delivered a picture is not worth restarting ICE on: the display has
+       already told us (or stayed silent about) this exact path. Make a new peer connection, which
+       the display can take as a new offer on a fresh receiver, and try again. */
+    if (!p.wentLive) {
+      await rebuildPeer(p);
       return;
     }
     try {
-      pc.restartIce?.();
-      const offer = await pc.createOffer({ iceRestart: true });
-      pendingLocal = offer;
-      await pc.setLocalDescription(offer);
-      send({ t: 'signal', sessionId: state.sessionId, data: { type: 'offer', sdp: offer.sdp } });
-      emit({
-        phase: 'reconnecting',
-        detail: `Re-offering the screen to the display (try ${recoveryTry})…`,
-      });
+      p.pc.restartIce?.();
+      const offer = await p.pc.createOffer({ iceRestart: true });
+      p.pendingLocal = offer;
+      await p.pc.setLocalDescription(offer);
+      send({ t: 'signal', sessionId: p.sessionId, data: { type: 'offer', sdp: offer.sdp } });
+      p.phase = 'reconnecting';
+      p.detail = `re-offering (try ${p.recoveryTry})`;
+      aggregate();
     } catch {
-      recover('That reconnect attempt did not go through');
+      recover(p, 'That reconnect attempt did not go through');
     }
   }
 
-  /** Schedule another attempt instead of announcing a failure; "failed" comes only when the window runs out. */
-  function recover(reason: string) {
-    if (finished || !state.sessionId || recoveryTimer !== null) return;
-    if (!recoverySince) recoverySince = Date.now();
-    recoveryTry += 1;
-    if (Date.now() - recoverySince > RECOVERY_WINDOW_MS) {
-      const minutes = Math.round(RECOVERY_WINDOW_MS / 60_000);
-      recoveryTimer = null;
-      recoveryTry = 0;
-      recoverySince = 0;
-      emit({
-        phase: 'failed',
-        detail: `${reason}. Nothing on the classroom side has answered for ${minutes} minutes of trying — press Reconnect, or check that the display is on the same network as this laptop.`,
-      });
-      report('Failed', reason);
+  /**
+   * Same session, same screen, a brand-new peer connection: only the WebRTC path is new. Needed when
+   * the old path never carried a picture — the display said Failed, or stayed silent while this
+   * laptop believed it was connected. Restarting ICE on the same object keeps the far end's
+   * half-dead receiver; a new object gives the display a fresh offer to build a new receiver from.
+   */
+  async function rebuildPeer(p: Peer) {
+    if (finished || !stream) return;
+    if (p.pc) {
+      p.pc.onicecandidate = p.pc.onconnectionstatechange = p.pc.ontrack = null;
+      try { p.pc.close(); } catch { /* already closed */ }
+    }
+    p.pc = null;
+    p.remoteSet = false;
+    p.queued = [];
+    p.pendingLocal = null;
+    p.sessionClosed = false;
+    /* The signaling channel has to be up before the new offer goes out, or the answer has nowhere
+       to come back from and this round is wasted. */
+    try {
+      if (!ws || ws.readyState !== WebSocket.OPEN) await socket();
+      else send({ t: 'join', sessionId: p.sessionId });
+    } catch {
+      recover(p, 'The server casting channel is still unreachable');
       return;
     }
-    emit({ phase: 'reconnecting', detail: `${reason} — recovering on its own (try ${recoveryTry})…` });
-    recoveryTimer = window.setTimeout(() => void retryCast(), recoveryDelay(recoveryTry));
+    buildPeer(p);
+    p.phase = 'reconnecting';
+    p.detail = `new path (try ${p.noLiveTries + 1})`;
+    aggregate();
+    try {
+      const offer = await negotiate(p);
+      if (!offer) { recover(p, 'The screen capture stopped'); return; }
+      send({ t: 'signal', sessionId: p.sessionId, data: { type: 'offer', sdp: offer.sdp } });
+      armConfirm(p);
+    } catch {
+      recover(p, 'That reconnect attempt did not go through');
+    }
+  }
+
+  /**
+   * A deadline for "the display must tell me it actually has the picture". The laptop's own peer
+   * connection reaching 'connected' only proves this machine is sending — the class can still be
+   * looking at its idle screen. So every offer is followed by a short clock: when it runs out with
+   * no Live report from the display, that display gets a fresh path, and after a few of those it is
+   * called what it is instead of holding the teacher in front of a fake ON AIR.
+   */
+  const CONFIRM_MS = 12_000;
+  const NO_LIVE_TRIES = 3;
+  function armConfirm(p: Peer) {
+    if (p.confirmTimer !== null) window.clearTimeout(p.confirmTimer);
+    p.confirmTimer = window.setTimeout(() => {
+      p.confirmTimer = null;
+      if (finished || p.wentLive || p.sessionClosed || !stream) return;
+      /* Silence this long is the signal that the direct path is blocked rather than slow: on this
+         campus the classroom TVs and the faculty laptops sit on different subnets, and the router in
+         between drops exactly the packets a direct connection needs. So this is the moment the
+         picture starts travelling through the server, while direct attempts carry on underneath. */
+      startRelayFor(p);
+      noLivePath(p, 'The display never confirmed the picture (TV off, asleep, or on another network?)');
+    }, CONFIRM_MS);
+  }
+
+  /** One more display that did not take this path: try once more over a fresh path, and after a few
+   *  of those say so plainly. The count is reset by the display's own Live report. */
+  function noLivePath(p: Peer, why: string) {
+    p.noLiveTries += 1;
+    if (p.noLiveTries > NO_LIVE_TRIES) {
+      clearPeerRecovery(p);
+      /* A display being fed through the server is not a failure just because its direct path never
+         came up — the lesson is on its way. Keep trying direct, and let the ten-minute window be the
+         thing that finally calls it off, because that window is the only honest evidence left. */
+      if (p.relaying) {
+        p.phase = 'connecting';
+        p.detail = 'picture going via the server — waiting for the display to confirm it';
+        aggregate();
+        recover(p, why);
+        return;
+      }
+      p.phase = 'failed';
+      p.detail = why.charAt(0).toLowerCase() + why.slice(1);
+      aggregate();
+      report(p, 'Failed', why);
+      return;
+    }
+    emit({ receiver: 'Connecting' });
+    recover(p, why);
+  }
+
+  /** Schedule another attempt instead of announcing a failure; "failed" comes only when the window runs out. */
+  function recover(p: Peer, reason: string) {
+    if (finished || !p.sessionId || p.recoveryTimer !== null) return;
+    if (!p.recoverySince) p.recoverySince = Date.now();
+    p.recoveryTry += 1;
+    if (Date.now() - p.recoverySince > RECOVERY_WINDOW_MS) {
+      const minutes = Math.round(RECOVERY_WINDOW_MS / 60_000);
+      clearPeerRecovery(p);
+      p.phase = 'failed';
+      p.detail = `no answer for ${minutes} minutes`;
+      aggregate();
+      report(p, 'Failed', reason);
+      return;
+    }
+    p.phase = 'reconnecting';
+    p.detail = `recovering (try ${p.recoveryTry})`;
+    aggregate();
+    p.recoveryTimer = window.setTimeout(() => void retryPeer(p), recoveryDelay(p.recoveryTry));
   }
 
   /**
@@ -218,33 +601,13 @@ export function createFacultyCast(opts: CastOptions): FacultyCast {
     audio: state.hasAudio || false,
   });
 
-  /**
-   * A brand-new session on the server for the same room and the same lecture, then straight back to
-   * sending. Used by Reconnect when the classroom has already closed the old session: the display is
-   * handed a live session the moment it registers, so a new one lands exactly like a fresh START
-   * CASTING, while a re-offer on an ended session id would sit in a queue nobody reads. The ON AIR
-   * clock is deliberately not restarted — the lesson has been going on the whole time.
-   */
-  async function openFreshSession(media: MediaStream) {
-    const args = lastStart || { screenId: state.screenId, audio: state.hasAudio };
-    const res = await startCastSession({ screenId: args.screenId, lectureId: args.lectureId, force: true });
-    iceList = res.iceServers || [];
-    sessionClosed = false;
-    emit({
-      sessionId: res.session.id,
-      screenId: res.session.screenId,
-      detail: 'New cast opened for the same class — sending your screen.',
-    });
-    await socket();
-    buildPeer();
-    attachStream(media);
-    await negotiate();
-    send({ t: 'signal', sessionId: state.sessionId, data: { type: 'offer', sdp: pendingLocal?.sdp } });
-    emit({ phase: 'connecting', detail: 'Waiting for the classroom display to answer…' });
-    report('Connecting');
-    startTick();
-  }
+  const peerOf = (sessionId: string) => peers.find((p) => p.sessionId === sessionId);
 
+  /**
+   * One signaling socket for the whole room: it joins every session this cast opened, and the
+   * server routes each display's answers back by session id. A dropped socket puts ALL displays
+   * into their own recovery runs at once, which is right — the laptop's Wi-Fi is the common fault.
+   */
   const socket = () =>
     new Promise<void>((resolve, reject) => {
       /* Detach the old socket's handlers before closing: this close is ours (we are reconnecting on
@@ -263,7 +626,7 @@ export function createFacultyCast(opts: CastOptions): FacultyCast {
         window.clearTimeout(fail);
         ws = sock;
         sock.send(JSON.stringify({ t: 'hello', role: 'faculty' }));
-        sock.send(JSON.stringify({ t: 'join', sessionId: state.sessionId }));
+        for (const p of peers) sock.send(JSON.stringify({ t: 'join', sessionId: p.sessionId }));
         resolve();
       };
       sock.onerror = () => {
@@ -272,93 +635,136 @@ export function createFacultyCast(opts: CastOptions): FacultyCast {
       };
       sock.onclose = () => {
         // A server restart or a dropped Wi-Fi shows up here first. It is not the end of the lecture:
-        // the same recovery run that fixes the media path reconnects this socket and re-joins.
-        if (state.phase === 'live' || state.phase === 'connecting' || state.phase === 'reconnecting') {
-          recover('Signaling lost from the server');
+        // the recovery runs that fix the media paths reconnect this socket and re-join.
+        for (const p of peers) {
+          if (p.phase === 'live' || p.phase === 'connecting' || p.phase === 'reconnecting') {
+            recover(p, 'Signaling lost from the server');
+          }
         }
       };
       sock.onmessage = (ev) => {
         let msg: any;
         try { msg = JSON.parse(String(ev.data)); } catch { return; }
-        if (msg.t === 'reject') { emit({ phase: 'failed', detail: String(msg.reason || 'The server refused the cast.') }); return; }
-        if (msg.t === 'signal' && msg.sessionId === state.sessionId) handleRemote(msg.data).catch(() => undefined);
-        if (msg.t === 'session-state' && msg.sessionId === state.sessionId) {
-          const st = String(msg.status || '');
-          emit({ receiver: st });
-          if (st === 'Live') {
-            clearRecovery();
-            wentLive = true;
-            emit({ phase: 'live', detail: 'The classroom display has the picture.' });
-            return;
-          }
-          if (finished) return;
-          if (st === 'Ended') {
-            clearRecovery();
-            sessionClosed = true;
-            const why = String(msg.reason || 'The classroom display closed the cast.');
-            /* Two very different things say "Ended". A person at the display (or an admin) closed this
-               cast: that is a decision, it is respected, and the ON AIR card comes down honestly. The
-               other one is the server's own tidy job giving up on the session after the grace window
-               while a Wi-Fi restart was still in progress - nobody decided anything, the lecture is
-               still happening and the screen is still being shared here, so a new session is opened for
-               the same class on its own instead of leaving the room at its normal signage. */
-            const serverGaveUp = /connection lost|lost connection|timed out/i.test(why);
-            const stillSharing = Boolean(stream?.getVideoTracks().some((t) => t.readyState === 'live'));
-            if (serverGaveUp && wentLive && stillSharing && !finished) {
-              emit({ phase: 'reconnecting', detail: 'The server dropped the cast session — opening a new one for the same class.' });
-              void openFreshSession(stream as MediaStream).catch(() => {
-                emit({
-                  phase: 'stopped',
-                  detail: `${why} — the room is back to its normal signage. Press Reconnect to take it again.`,
-                });
-              });
-              return;
-            }
-            emit({
-              phase: 'stopped',
-              detail: `${why} — the room is back to its normal signage. Press Reconnect to take it again.`,
-            });
-            return;
-          }
-          if (st === 'Failed') {
-            if (!wentLive) {
-              emit({ phase: 'failed', detail: String(msg.reason || 'The display could not accept the stream.') });
-              return;
-            }
-            // The display retries on its own too; join that effort instead of announcing an end.
-            emit({ receiver: 'Connecting' });
-            recover(String(msg.reason || 'The display dropped the stream'));
-          }
+        if (msg.t === 'reject') {
+          // The server refused something outright; with no session id to point at, every peer is
+          // equally affected, so say it once and fail them all.
+          emit({ phase: 'failed', detail: String(msg.reason || 'The server refused the cast.') });
+          return;
+        }
+        const p = peerOf(String(msg.sessionId || ''));
+        if (!p) return;
+        if (msg.t === 'signal') handleRemote(p, msg.data).catch(() => undefined);
+        if (msg.t === 'session-state') {
+          const via = msg.via === 'relay' || msg.via === 'webrtc' ? (msg.via as 'relay' | 'webrtc') : '';
+          sessionState(p, String(msg.status || ''), String(msg.reason || ''), via);
+        }
+        /* The display's player was thrown away while its link to the server was down, and it is
+           listening again: it needs the container header before any further video means anything. */
+        if (msg.t === 'relay-sync') { p.relayInitNeeded = true; p.displayMissing = false; }
+        /* The server has this display's picture in hand and nowhere to put it: the TV's own player is
+           not on the server. Without this the teacher sits in front of "Waiting for the classroom
+           display to answer…" for a whole lesson while the actual problem is a television sitting on
+           its home screen, so name it and say what to press. */
+        if (msg.t === 'display-missing') {
+          p.displayMissing = true;
+          p.detail = `The ${p.name} player is not connected to the server. Open the Nexora TV player on that display and press "Save & Launch Fullscreen TV Player".`;
+          aggregate();
         }
       };
     });
 
-  async function handleRemote(data: any) {
-    if (!pc || !data) return;
+  async function handleRemote(p: Peer, data: any) {
+    if (!p.pc || !data) return;
     if (data.sdp) {
       if (data.type === 'answer') {
-        await pc.setRemoteDescription({ type: 'answer', sdp: String(data.sdp) });
-        remoteSet = true;
-        for (const c of queuedCandidates) { try { await pc.addIceCandidate(c); } catch { /* stale */ } }
-        queuedCandidates = [];
-        emit({ phase: 'connecting', detail: 'Negotiating with the classroom display…' });
+        await p.pc.setRemoteDescription({ type: 'answer', sdp: String(data.sdp) });
+        p.remoteSet = true;
+        for (const c of p.queued) { try { await p.pc.addIceCandidate(c); } catch { /* stale */ } }
+        p.queued = [];
+        aggregate();
       } else if (data.type === 'offer') {
-        await pc.setRemoteDescription({ type: 'offer', sdp: String(data.sdp) });
-        remoteSet = true;
-        const answer = await pc.createAnswer();
-        await pc.setLocalDescription(answer);
-        send({ t: 'signal', sessionId: state.sessionId, data: { type: 'answer', sdp: pc.localDescription?.sdp } });
+        await p.pc.setRemoteDescription({ type: 'offer', sdp: String(data.sdp) });
+        p.remoteSet = true;
+        const answer = await p.pc.createAnswer();
+        await p.pc.setLocalDescription(answer);
+        send({ t: 'signal', sessionId: p.sessionId, data: { type: 'answer', sdp: p.pc.localDescription?.sdp } });
       }
       return;
     }
     if (data.candidate !== undefined) {
-      if (remoteSet) { try { await pc.addIceCandidate(data.candidate); } catch { /* stale */ } }
-      else queuedCandidates.push(data.candidate);
+      if (p.remoteSet) { try { await p.pc.addIceCandidate(data.candidate); } catch { /* stale */ } }
+      else p.queued.push(data.candidate);
+    }
+  }
+
+  /**
+   * What the server says about one display's session. Two very different things say "Ended": a
+   * person at the display (or an admin) closed this cast — a decision, respected; and the server's
+   * own tidy job giving up during a Wi-Fi restart — nobody decided anything, the lecture is still
+   * happening, so that one display quietly gets a fresh session for the same class while the rest
+   * of the room never notices. A dead display must never take the healthy ones down with it.
+   */
+  function sessionState(p: Peer, st: string, why: string, via: 'relay' | 'webrtc' | '' = '') {
+    if (st === 'Live') {
+      /* The display saying it: the picture is on the wall. This is the only thing that makes a cast
+         live, and it also forgives everything the laptop guessed wrongly on the way there. */
+      clearPeerRecovery(p);
+      p.wentLive = true;
+      p.noLiveTries = 0;
+      /* Which way it arrived decides what happens next: over the direct path the server's copy is
+         dead weight and stops; through the server it has to keep flowing, or the wall goes blank. */
+      if (via === 'webrtc') stopRelayFor(p);
+      /* The display says it is playing the server route, so that route has to be alive here — if a
+         recovery already let go of it, take it up again rather than leave the wall on its own tail. */
+      else if (via === 'relay' && !p.relaying) startRelayFor(p);
+      if (via) p.mediaVia = via;
+      p.displayMissing = false;
+      p.phase = 'live';
+      p.detail = '';
+      emit({ receiver: st });
+      aggregate();
+      return;
+    }
+    if (finished) return;
+    if (st === 'Ended') {
+      clearPeerRecovery(p);
+      p.sessionClosed = true;
+      const reason = why || 'The classroom display closed the cast.';
+      const serverGaveUp = /connection lost|lost connection|timed out/i.test(reason);
+      const stillSharing = Boolean(stream?.getVideoTracks().some((t) => t.readyState === 'live'));
+      if (serverGaveUp && p.wentLive && stillSharing) {
+        p.phase = 'reconnecting';
+        p.detail = 'session dropped, reopening';
+        aggregate();
+        void reopenPeer(p, stream as MediaStream).catch(() => {
+          p.phase = 'stopped';
+          p.detail = 'closed';
+          aggregate();
+        });
+        return;
+      }
+      p.phase = 'stopped';
+      p.detail = peers.length > 1 ? 'closed at this display' : reason;
+      if (peers.length === 1) p.detail = `${reason} — the room is back to its normal signage. Press Reconnect to take it again.`;
+      aggregate();
+      return;
+    }
+    if (st === 'Failed') {
+      if (!p.wentLive) {
+        // The display refused this path. Another path is worth a few real tries (the TV's receiver
+        // may have been mid-restart); after that the message is honest, because a classroom that
+        // never took the picture is not a lecture.
+        noLivePath(p, why || 'the display could not accept the stream');
+        return;
+      }
+      // The display retries on its own too; join that effort instead of announcing an end.
+      emit({ receiver: 'Connecting' });
+      recover(p, why || 'The display dropped the stream');
     }
   }
 
   /* What the picker actually handed over: the whole screen, one window, or one browser tab.
-     The three behave differently and the difference is invisible on the TV: a window or a tab that
+     The three behave differently and the difference is invisible on the TVs: a window or a tab that
      gets minimised or hidden stops producing frames, and the class is left looking at a frozen
      picture with nothing anywhere saying why. Say it once at the start, and say it again the moment
      the frames stop ("mute" is what the browser calls it) and again when they come back. */
@@ -390,7 +796,7 @@ export function createFacultyCast(opts: CastOptions): FacultyCast {
         if (finished) return;
         opts.onNotice?.(
           surface === 'monitor'
-            ? 'The display has stopped receiving new frames — check the laptop has not gone to sleep.'
+            ? 'The displays have stopped receiving new frames — check the laptop has not gone to sleep.'
             : 'The shared window is minimised or hidden, so the class is looking at a frozen frame. Put it back on screen — or Stop and share "Your Entire Screen" next time.',
           'error',
         );
@@ -421,58 +827,122 @@ export function createFacultyCast(opts: CastOptions): FacultyCast {
     });
   }
 
-  async function negotiate() {
-    if (!pc || !stream) return;
-    pc.getSenders().forEach((snd) => { try { pc!.removeTrack(snd); } catch { /* ignore */ } });
-    stream.getTracks().forEach((t) => pc!.addTrack(t, stream!));
-    const offer = await pc.createOffer();
-    pendingLocal = offer;
-    await pc.setLocalDescription(offer);
+  /** Prepares the offer and returns it — callers send it, so nobody has to re-read the peer's field
+   *  (which TypeScript has already narrowed to null a few lines above). */
+  async function negotiate(p: Peer) {
+    if (!p.pc || !stream) return null;
+    p.pc.getSenders().forEach((snd) => { try { p.pc!.removeTrack(snd); } catch { /* ignore */ } });
+    stream.getTracks().forEach((t) => p.pc!.addTrack(t, stream!));
+    const offer = await p.pc.createOffer();
+    p.pendingLocal = offer;
+    await p.pc.setLocalDescription(offer);
+    return offer;
   }
 
-  function buildPeer() {
-    pc = new RTCPeerConnection({ iceServers: iceList });
-    pc.onicecandidate = (ev) => {
-      if (ev.candidate) send({ t: 'signal', sessionId: state.sessionId, data: { candidate: ev.candidate.toJSON() } });
+  function buildPeer(p: Peer) {
+    p.pc = new RTCPeerConnection({ iceServers: iceList });
+    p.pc.onicecandidate = (ev) => {
+      if (ev.candidate) send({ t: 'signal', sessionId: p.sessionId, data: { candidate: ev.candidate.toJSON() } });
       else emit({ ice: 'ICE gathering finished.' });
     };
-    pc.onconnectionstatechange = () => {
-      if (!pc) return;
-      const c = pc.connectionState;
-      emit({ ice: `Peer connection: ${c}.` });
+    p.pc.onconnectionstatechange = () => {
+      if (!p.pc) return;
+      const c = p.pc.connectionState;
+      emit({ ice: `Peer connection (${p.name}): ${c}.` });
       if (c === 'connected') {
-        clearRecovery();
-        wentLive = true;
-        emit({ phase: 'live', detail: 'Streaming to the classroom display.' });
-        report('Live');
+        /* 'connected' is this laptop's opinion, not the room's: a path can be perfectly open while
+           the TV never takes the stream (old decoder, autoplay blocked, a receiver that restarted
+           after the offer). Only the display's own Live report makes it live — which is also the
+           difference between a lecture that works and one the teacher believes is running alone. */
+        if (p.wentLive) {
+          clearPeerRecovery(p);
+          p.phase = 'live';
+          p.detail = '';
+          aggregate();
+          return;
+        }
+        p.phase = 'connecting';
+        p.detail = 'sending — the display has not confirmed the picture';
+        aggregate();
       } else if (c === 'connecting') {
-        emit({ phase: 'connecting', detail: 'Setting up the direct LAN path to the display…' });
+        p.phase = 'connecting';
+        p.detail = 'setting up the path';
+        aggregate();
       } else if (c === 'disconnected') {
         // The browser often fixes a 'disconnected' by itself in a second or two; if it has not,
         // recover() starts the re-offer run. Either way the lecture goes on — nothing ends it here.
-        emit({ phase: 'reconnecting', detail: 'Stream hiccup — holding the room while the path re-forms.' });
-        window.setTimeout(() => recover('The direct path to the display dropped'), 3000);
+        p.phase = 'reconnecting';
+        p.detail = 'path hiccup';
+        aggregate();
+        window.setTimeout(() => recover(p, `The direct path to ${p.name} dropped`), 3000);
       } else if (c === 'failed') {
-        if (!wentLive) {
-          // Never worked at all, so say so now instead of pretending for ten minutes: usually the TV
-          // is off, asleep, or on a different network from the laptop.
-          emit({ phase: 'failed', detail: 'No direct path to the display. Reconnect, or check that both machines are on the same network.' });
-          report('Failed', 'peer connection failed');
-          return;
-        }
-        recover('The direct path to the display broke');
+        /* A path that was working and broke gets ten minutes of trying (a Wi-Fi restart, a TV
+           reboot). A path that never carried a picture gets a few fresh ones and then an honest
+           message — neither a hopeless single try nor minutes of pretending the class is fine. */
+        if (!p.wentLive) noLivePath(p, `No direct path to ${p.name} (TV off, asleep, or on another network?)`);
+        else recover(p, `The direct path to ${p.name} broke`);
       } else if (c === 'closed') {
-        sessionClosed = true;
-        emit({ phase: 'stopped', detail: 'Cast closed.' });
+        p.sessionClosed = true;
+        p.phase = 'stopped';
+        p.detail = 'closed';
+        aggregate();
       }
     };
   }
 
   const startTick = () => {
-    if (tick !== null) return;
-    const t0 = Date.now();
-    tick = window.setInterval(() => emit({ seconds: Math.round((Date.now() - t0) / 1000) }), 1000);
+    if (tick !== null) window.clearInterval(tick);
+    let seconds = 0;
+    tick = window.setInterval(() => emit({ seconds: (seconds += 1) }), 1000);
   };
+
+  /**
+   * One display's session was closed by the server's tidy-up while the teacher was still sharing.
+   * Nothing to ask him: get a fresh session for the same screen and the same class (force, because
+   * the row he just lost is still the "current" one) and carry on with the same captured stream.
+   */
+  async function reopenPeer(p: Peer, s: MediaStream) {
+    /* Same lecture, same classroom — and the same claim about it. A cast that was started as "not on
+       today's list" must reopen the same way, or the recovery hits the 403 meant for someone picking
+       a class that is not his and the room loses the picture for good. */
+    const res = await startCastSession({
+      screenId: p.screenId,
+      lectureId: lastStart?.lectureId,
+      force: true,
+      unscheduled: lastStart?.unscheduled,
+    });
+    const next = res.sessions?.[0] || res.session;
+    if (!next?.id) throw new Error('no session');
+    /* Set the id before the socket (re)builds: socket() joins every peer's current session, and the
+       display is already listening on the new one. */
+    if (p.pc) {
+      p.pc.onicecandidate = p.pc.onconnectionstatechange = p.pc.ontrack = null;
+      try { p.pc.close(); } catch { /* already closed */ }
+    }
+    p.sessionId = next.id;
+    p.name = next.screenName || p.name;
+    p.sessionClosed = false;
+    p.remoteSet = false;
+    p.queued = [];
+    p.pendingLocal = null;
+    // A fresh session on a fresh peer connection: this display has not confirmed a picture on it yet.
+    p.wentLive = false;
+    p.noLiveTries = 0;
+    // The old server route fed the old session; this one starts with nothing on the way and no
+    // route decided, so the confirm timer underneath gets its normal chance first.
+    stopRelayFor(p);
+    p.mediaVia = '';
+    p.phase = 'connecting';
+    p.detail = 'reopened';
+    aggregate();
+    if (!ws || ws.readyState !== WebSocket.OPEN) await socket();
+    else send({ t: 'join', sessionId: p.sessionId });
+    buildPeer(p);
+    stream = s;
+    const offer = await negotiate(p);
+    send({ t: 'signal', sessionId: p.sessionId, data: { type: 'offer', sdp: offer?.sdp } });
+    armConfirm(p);
+  }
 
   const api: FacultyCast = {
     get state() {
@@ -482,134 +952,237 @@ export function createFacultyCast(opts: CastOptions): FacultyCast {
     async describeIce() {
       try {
         const list = await getIceServers();
-        return list.length ? list.map((s) => s.urls).join(', ') : 'LAN only — no STUN/TURN configured (correct for the campus network).';
+        return list.length ? list.map((s) => String(s.urls)).join(', ') : 'LAN only — no STUN server configured on this server.';
       } catch {
-        return 'Could not read the server ICE configuration.';
+        return iceList.length ? iceList.map((s) => s.urls).join(', ') : 'LAN only.';
       }
     },
 
-    async start({ screenId, lectureId, audio, force }) {
-      if (state.phase !== 'idle' && state.phase !== 'stopped' && state.phase !== 'failed') return;
-      /* Screen capture is a secure-context-only API: navigator.mediaDevices simply does not exist when the
-         portal is opened over http:// on anything but localhost - and the laptop IP is exactly what the
-         classroom display needs, so people land on that address by habit. The raw TypeError ("cannot read
-         getDisplayMedia of undefined") named no cause, and the session was already open on the server by the
-         time it threw. Check the capability first, on the address actually in use, and say what to do. */
-      if (!navigator.mediaDevices?.getDisplayMedia) {
-        const port = window.location.port ? `:${window.location.port}` : '';
-        throw new Error(window.isSecureContext
-          ? 'This browser will not share the screen. Enable screen sharing in its site settings (or use Chrome), then try again.'
-          : `Your browser only allows screen sharing on a secure address, and this page is on an insecure one. Use the amber box on this page — "Open the secure address" — or open the portal on this very laptop as http://localhost${port} and sign in again (localhost counts as secure). Nothing has to be installed, and the classroom display keeps its own address either way.`);
+    /**
+     * The teacher pressed START CASTING for a classroom (classroomId) or a single display
+     * (screenId). The server answers with one session per display in the room and tells us which
+     * ones it could not start (TV off, another cast running) — those are reported, they are not a
+     * failure of the whole lecture.
+     */
+    async start(args) {
+      if (!window.isSecureContext || !navigator.mediaDevices?.getDisplayMedia) {
+        throw new Error('Screen sharing needs this page over HTTPS (or localhost).');
       }
       finished = false;
-      wentLive = false;
-      sessionClosed = false;
-      lastStart = { screenId, lectureId, audio, force };
-      clearRecovery();
-      /* Chrome only opens the share picker while the click that asked for it is still considered "live", and
-         a server round trip spends that credit. The session used to be opened on the server first, so by the
-         time getDisplayMedia ran the gesture was gone: the click looked accepted (the page had already said
-         "casting started") but no picker ever appeared and no stream existed. Ask for the screen first, in the
-         same breath as the click, then do the server work. selfBrowserSurface is deliberately not set to
-         'exclude' - a faculty member may want to cast the very window he is presenting from. */
-      emit({ ...base, phase: 'starting', detail: 'Pick the window or screen the class should see…', screenId: screenId || '' });
+      // A new cast gets its own chance to complain about a missing server route — the old cast's
+      // complaint belongs to the old browser session, and the teacher may well have fixed something.
+      relayBlocked = false;
+      lastStart = { screenId: args.screenId, classroomId: args.classroomId, lectureId: args.lectureId, audio: args.audio, force: args.force, unscheduled: args.unscheduled };
+      peers = [];
+      emit({ ...base, phase: 'starting', detail: 'Choose what to share…' });
+
+      /* The picker first, the session second: the share grant is tied to the user gesture, and an
+         await before getDisplayMedia makes Chrome refuse the picker. If the server then says no
+         (busy display, casting off) we stop the tracks we just took so the bar disappears. */
       let media: MediaStream;
       try {
-        media = await navigator.mediaDevices.getDisplayMedia({
-          video: shareVideo,
-          audio: audio || false,
-        });
-      } catch (err: any) {
-        emit({ ...base });
-        throw new Error(err?.name === 'NotAllowedError'
-          ? 'The browser would not open the screen-share window. Click START CASTING once more with this browser window in focus - and do it in a normal Chrome window, the built-in preview browser cannot show that picker.'
-          : err?.message || 'The browser refused to share the screen.');
+        media = await navigator.mediaDevices.getDisplayMedia({ video: shareVideo, audio: args.audio });
+      } catch {
+        throw new Error('Sharing was cancelled — nothing was sent to the classroom.');
       }
-      emit({ phase: 'starting', detail: 'Screen selected — opening the cast session…' });
+      /* What the encoder should optimise for. A lecture is text on a slide, not a football match:
+         "detail" tells it to spend its bits on keeping letters sharp and to put up with a lower frame
+         rate, which is exactly the trade a classroom wants (small motion at the back of the room reads
+         as a freeze; a slightly soft letter does not). */
+      try { media.getVideoTracks()[0].contentHint = 'detail'; } catch { /* old player, no hint support */ }
+      qualityStep = 0;
+      lastTune.clear();
+      let res;
       try {
-        const res = await startCastSession({ screenId, lectureId, force });
-        iceList = res.iceServers || [];
-        emit({
-          sessionId: res.session.id,
-          screenId: res.session.screenId,
-          detail: res.notified ? 'Display notified — sending your screen.' : 'Session opened, but the display has not acknowledged yet.',
+        res = await startCastSession({
+          screenId: args.screenId,
+          classroomId: args.classroomId,
+          lectureId: args.lectureId,
+          force: args.force,
+          unscheduled: args.unscheduled,
         });
-        await socket();
-      } catch (err) {
-        /* The screen is already being captured; a session that cannot open must not leave it running. */
+      } catch (e) {
         media.getTracks().forEach((t) => t.stop());
-        emit({ ...base });
-        throw err;
+        throw e;
       }
-      buildPeer();
+      const list = res.sessions?.length ? res.sessions : res.session ? [res.session] : [];
+      if (!list.length) {
+        media.getTracks().forEach((t) => t.stop());
+        throw new Error('The server could not start a cast for that classroom.');
+      }
+      iceList = res.iceServers || [];
+      stream = media;
+      peers = list.map((s) => ({
+        sessionId: s.id,
+        screenId: s.screenId,
+        name: s.screenName || s.screenId,
+        pc: null,
+        pendingLocal: null,
+        remoteSet: false,
+        queued: [],
+        wentLive: false,
+        noLiveTries: 0,
+        confirmTimer: null,
+        sessionClosed: false,
+        relaying: false,
+        relayInitNeeded: false,
+        displayMissing: false,
+        mediaVia: '',
+        phase: 'connecting' as TargetPhase,
+        detail: 'starting',
+        recoveryTimer: null,
+        recoveryTry: 0,
+        recoverySince: 0,
+      }));
+      for (const sk of res.skipped || []) {
+        opts.onNotice?.(`${sk.name}: skipped (${sk.reason}) — everything else in the room is getting the lesson.`, 'error');
+      }
+      emit({
+        sessionId: peers[0].sessionId,
+        screenId: peers[0].screenId,
+        phase: 'connecting',
+        detail: peers.length > 1 ? `Connecting ${peers.length} displays…` : 'Waiting for the classroom display to answer…',
+      });
+      try {
+        await socket();
+      } catch (e) {
+        closeMedia();
+        peers = [];
+        emit({ phase: 'failed', detail: (e as Error).message, targets: [] });
+        throw e;
+      }
       attachStream(media);
-      await negotiate();
-      send({ t: 'signal', sessionId: state.sessionId, data: { type: 'offer', sdp: pendingLocal?.sdp } });
-      emit({ phase: 'connecting', detail: 'Waiting for the classroom display to answer…' });
-      report('Connecting');
+      try {
+        for (const p of peers) {
+          buildPeer(p);
+          const offer = await negotiate(p);
+          send({ t: 'signal', sessionId: p.sessionId, data: { type: 'offer', sdp: offer?.sdp } });
+          armConfirm(p);
+        }
+      } catch (e) {
+        closeMedia();
+        emit({ phase: 'failed', detail: `Could not prepare the stream: ${(e as Error).message}`, targets: state.targets });
+        throw e;
+      }
+      aggregate();
+      for (const p of peers) report(p, 'Connecting');
       startTick();
+      /* Cap the encoder from the first second, then watch the wire: an uncapped screen share happily
+         asks for 8 Mbps and loses it in pieces, which the room sees as a freeze. */
+      void applyQuality();
+      if (qualityTimer !== null) window.clearInterval(qualityTimer);
+      qualityTimer = window.setInterval(() => void tuneQuality(), TUNE_MS);
     },
 
-    async stop(reason = 'stopped by presenter') {
+    /** The presenter's own STOP: ends every session of this room (each display goes back to its
+     *  normal signage) and gives up the share. */
+    async stop(reason = 'stopped by faculty') {
       finished = true;
       clearTimers();
+      for (const p of peers) {
+        send({ t: 'leave', sessionId: p.sessionId, reason });
+        void stopCastSession(p.sessionId, reason).catch(() => undefined);
+      }
       closeMedia();
-      send({ t: 'leave', sessionId: state.sessionId });
-      if (state.sessionId) { try { await stopCastSession(state.sessionId); } catch { /* already ended */ } }
-      if (ws) { try { ws.close(); } catch { /* ignore */ } ws = null; }
-      emit({ ...base });
-      void reason;
+      peers = [];
+      if (ws) {
+        ws.onclose = null;
+        try { ws.close(); } catch { /* ignore */ }
+        ws = null;
+      }
+      emit({ ...base, phase: 'stopped', detail: 'Stopped. The classroom is back to its normal display.' });
     },
 
+    /**
+     * Reconnect after a hard failure: fresh sessions for the same class and the same room, the same
+     * captured screen if the browser is still sharing it, otherwise the picker once more. The
+     * teacher does not have to re-choose anything he chose before.
+     */
     async reconnect() {
-      if (!state.sessionId) return;
-      /* A press of Reconnect is a fresh start: it cancels whatever automatic recovery was still
-         running and gives the automatic recovery a whole window to work with again. */
-      clearRecovery();
-      wentLive = false;
-      emit({ phase: 'connecting', detail: 'Re-negotiating with the display…', ice: '', receiver: '' });
-      /* The screen the teacher picked is still being shared in most cases (the browser's own share bar
-         is the only thing that takes it away), so Reconnect keeps that capture and only rebuilds the
-         path to the room. He picks his window once per lecture, not once per network hiccup. */
-      const reusable = stream?.getVideoTracks().some((t) => t.readyState === 'live') ? stream : null;
-      closeMedia(Boolean(reusable));
-      try {
-        if (sessionClosed) {
-          const media = reusable || (await pickScreen());
-          await openFreshSession(media);
-          return;
-        }
-        await socket();
-        const media = reusable || (await pickScreen());
-        buildPeer();
-        attachStream(media);
-        await negotiate();
-        send({ t: 'signal', sessionId: state.sessionId, data: { type: 'offer', sdp: pendingLocal?.sdp } });
-      } catch (err: any) {
-        // A refused picker is the teacher's own doing, not a broken cast; anything else is reported as is.
-        const refused = err?.name === 'NotAllowedError';
-        emit({
-          phase: refused ? 'stopped' : 'failed',
-          detail: refused
-            ? 'The browser would not share the screen again. Press Reconnect once more and pick the window in the share bar.'
-            : err?.message || 'Reconnect failed.',
-        });
+      if (!lastStart) throw new Error('Nothing to reconnect — start a new cast.');
+      const alive = stream?.getVideoTracks().some((t) => t.readyState === 'live');
+      if (!alive) {
+        stream = await pickScreen();
       }
+      finished = false;
+      const res = await startCastSession({
+        screenId: lastStart.screenId,
+        classroomId: lastStart.classroomId,
+        lectureId: lastStart.lectureId,
+        force: true,
+        unscheduled: lastStart.unscheduled,
+      });
+      const list = res.sessions?.length ? res.sessions : res.session ? [res.session] : [];
+      if (!list.length) throw new Error('The classroom displays are not available yet.');
+      iceList = res.iceServers || iceList;
+      const s = stream as MediaStream;
+      closeMedia(true);
+      peers = list.map((x) => ({
+        sessionId: x.id,
+        screenId: x.screenId,
+        name: x.screenName || x.screenId,
+        pc: null,
+        pendingLocal: null,
+        remoteSet: false,
+        queued: [],
+        wentLive: false,
+        noLiveTries: 0,
+        confirmTimer: null,
+        sessionClosed: false,
+        relaying: false,
+        relayInitNeeded: false,
+        displayMissing: false,
+        mediaVia: '',
+        phase: 'connecting' as TargetPhase,
+        detail: 'reconnecting',
+        recoveryTimer: null,
+        recoveryTry: 0,
+        recoverySince: 0,
+      }));
+      for (const sk of res.skipped || []) {
+        opts.onNotice?.(`${sk.name}: still skipped (${sk.reason}).`, 'error');
+      }
+      emit({
+        sessionId: peers[0].sessionId,
+        screenId: peers[0].screenId,
+        phase: 'connecting',
+        detail: 'Reconnecting the room…',
+      });
+      await socket();
+      for (const p of peers) {
+        buildPeer(p);
+        stream = s;
+        await negotiate(p);
+        send({ t: 'signal', sessionId: p.sessionId, data: { type: 'offer', sdp: p.pendingLocal?.sdp } });
+        armConfirm(p);
+        report(p, 'Connecting');
+      }
+      aggregate();
+      startTick();
     },
 
     attachPreview(el) {
       if (!el) return;
-      if (el.srcObject !== (stream as MediaStream | null)) {
-        el.srcObject = stream;
-        if (stream) el.play().catch(() => undefined);
-      }
+      /* The controls call this on every render and once a second as a safety net, so re-assigning an
+         already-attached stream used to happen about once a second. Chrome tears the frame down and
+         re-binds on every assignment, which the teacher sees as the preview box going black for a
+         beat, over and over, while the room's picture stays perfect. Only touch the element when it
+         actually differs from what we have, or when playback stalled. */
+      if (el.srcObject !== stream) el.srcObject = stream;
+      el.muted = true;
+      if (stream && el.paused) void el.play().catch(() => undefined);
     },
 
     dispose() {
       finished = true;
       clearTimers();
       closeMedia();
-      if (ws) { try { ws.close(); } catch { /* ignore */ } ws = null; }
+      peers = [];
+      if (ws) {
+        ws.onclose = null;
+        try { ws.close(); } catch { /* ignore */ }
+        ws = null;
+      }
     },
   };
   return api;

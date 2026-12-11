@@ -91,7 +91,8 @@ export const CastDevices: React.FC<Props> = ({ pushToast }) => {
   return (
     <CastCard
       title="Classroom device management"
-      subtitle="Uses the screens registered under Screen Management. Casting stays off until you switch it on for a display."
+      subtitle="Uses the screens registered under Screen Management. Casting stays off until you switch it on for a display. To cast by classroom number, file each display under a classroom — in Register/Edit Screen's Classroom
+      field, or on the Classrooms tab."
       action={
         <CastButton onClick={() => load()} busy={busy}>
           <RefreshCw className="w-3.5 h-3.5" /> Refresh
@@ -103,11 +104,12 @@ export const CastDevices: React.FC<Props> = ({ pushToast }) => {
         <EmptyNote>No displays registered yet — add them under Screen Management first.</EmptyNote>
       ) : (
         <div className="overflow-x-auto -mx-1">
-          <table className="w-full text-left border-collapse min-w-[860px]">
+          <table className="w-full text-left border-collapse min-w-[960px]">
             <thead>
               <tr className="text-[12px] uppercase tracking-wide text-[#645573] border-b border-[#E6E0EC]">
                 <th className="py-2 pr-3 font-semibold">Display</th>
                 <th className="py-2 pr-3 font-semibold">Room</th>
+                <th className="py-2 pr-3 font-semibold">Classroom group</th>
                 <th className="py-2 pr-3 font-semibold">Player</th>
                 <th className="py-2 pr-3 font-semibold">Reception</th>
                 <th className="py-2 pr-3 font-semibold">Casting</th>
@@ -126,6 +128,17 @@ export const CastDevices: React.FC<Props> = ({ pushToast }) => {
                     </td>
                     <td className="py-3 pr-3 text-[13px] text-[#645573]">
                       {[d.building, d.floor, d.location].filter(Boolean).join(' · ') || '—'}
+                    </td>
+                    {/* One classroom number can hold several displays (a projector plus two TVs). A display
+                        that belongs to one is what makes "cast to the classroom number" reach it. */}
+                    <td className="py-3 pr-3 text-[13px]">
+                      {d.classroom ? (
+                        <span className="inline-flex px-2 py-0.5 rounded-full bg-[#F0E6F5] text-[#500071] text-[12px] font-semibold">
+                          {d.classroom}
+                        </span>
+                      ) : (
+                        <span className="text-[12px] text-[#8A7A98]">not grouped</span>
+                      )}
                     </td>
                     <td className="py-3 pr-3">
                       <span className={`inline-flex items-center gap-1.5 text-[13px] ${reach ? 'text-emerald-700' : 'text-[#645573]'}`}>

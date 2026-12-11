@@ -110,6 +110,8 @@ export interface ScreenDevice {
   storageUsedPct: number;
   playbackError?: string | null;
   isActive: boolean;
+  /** Classroom number this display is filed under (Smart Cast casts to a room by that number). */
+  classroom?: string | null;
 }
 
 export interface ScreenGroup {

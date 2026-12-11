@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { Maximize2, Minimize2, RotateCcw, Square } from 'lucide-react';
+import { Eye, EyeOff, Maximize2, Minimize2, RotateCcw, Square } from 'lucide-react';
 import { CastState, CastPhase, FacultyCast } from '../../cast/facultyCast';
 import { CastButton, CastCard, CastPill } from './castUi';
 
@@ -31,20 +31,49 @@ const hhmmss = (n: number) => {
   return h ? `${h}:${p(m)}:${p(s)}` : `${p(m)}:${p(s)}`;
 };
 
+/* Self-preview is OFF unless this laptop was switched on once and remembered. Sharing "Entire screen"
+   and mirroring it back into a window on that same screen is a mirror facing a mirror: the picture
+   inside the box contains the box, and Chrome repaints it at a different size every frame, which the
+   teacher sees as an on/off flicker over the very lecture they are running. It also costs encoding
+   and paint time on the laptop that is doing the sharing. The display itself is the real monitor, and
+   the class is looking at it, so the box is a choice rather than a default. */
+const PREVIEW_KEY = 'nexora.cast.selfpreview';
+
+const previewWanted = () => {
+  try { return localStorage.getItem(PREVIEW_KEY) === '1'; } catch { return false; }
+};
+
 export const CastControls: React.FC<Props> = ({ state, engine, busy, onStop, onReconnect, displayLabel }) => {
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const boxRef = useRef<HTMLDivElement | null>(null);
   const [full, setFull] = useState(false);
   const [iceNote, setIceNote] = useState('');
+  const [previewOn, setPreviewOn] = useState(previewWanted);
+
+  /* Turning it off detaches at once; turning it on is picked up by the effect below on this render. */
+  const setPreview = (on: boolean) => {
+    setPreviewOn(on);
+    try { localStorage.setItem(PREVIEW_KEY, on ? '1' : '0'); } catch { /* private mode */ }
+    if (!on) {
+      const el = videoRef.current;
+      if (el) { el.pause(); el.srcObject = null; }
+    }
+  };
 
   useEffect(() => {
-    engine.attachPreview(videoRef.current);
+    const el = videoRef.current;
+    if (previewOn) engine.attachPreview(el);
+    else if (el) { el.pause(); el.srcObject = null; }
   });
 
   useEffect(() => {
-    const t = setInterval(() => engine.attachPreview(videoRef.current), 1000);
+    const t = setInterval(() => {
+      const el = videoRef.current;
+      if (previewOn) engine.attachPreview(el);
+      else if (el && el.srcObject) { el.pause(); el.srcObject = null; }
+    }, 1000);
     return () => clearInterval(t);
-  }, [engine]);
+  }, [engine, previewOn]);
 
   useEffect(() => {
     if (state.phase === 'live' && !iceNote) engine.describeIce().then(setIceNote);
@@ -56,6 +85,9 @@ export const CastControls: React.FC<Props> = ({ state, engine, busy, onStop, onR
   const toggleFull = async () => {
     const el = boxRef.current;
     if (!el) return;
+    /* Full screen is how a teacher checks the picture, so it implies the preview: opening it on an
+       empty box would look broken. */
+    if (!previewOn && !document.fullscreenElement) setPreview(true);
     try {
       if (document.fullscreenElement) { await document.exitFullscreen(); setFull(false); }
       else { await el.requestFullscreen(); setFull(true); }
@@ -87,6 +119,25 @@ export const CastControls: React.FC<Props> = ({ state, engine, busy, onStop, onR
         <div className="space-y-3">
           <div ref={boxRef} className="relative rounded-xl overflow-hidden border border-[#E6E0EC] bg-[#1A1025]">
             <video ref={videoRef} muted playsInline className="w-full block aspect-video object-contain" />
+            {!previewOn && !full && (
+              <div className="absolute inset-0 flex flex-col items-center justify-center gap-3 px-6 text-center bg-[#1A1025]">
+                <p className="text-[14px] font-semibold text-white/85">
+                  Casting to {displayLabel || 'the classroom display'} — your own preview is off
+                </p>
+                <p className="max-w-[46ch] text-[12px] leading-snug text-white/55">
+                  Showing the shared screen inside this window mirrors it back at itself, which flickers
+                  and costs the laptop extra work. The class sees the display, not this box.
+                </p>
+                <button
+                  type="button"
+                  onClick={() => setPreview(true)}
+                  className="mt-1 inline-flex items-center gap-2 rounded-lg border border-white/25 px-3 py-1.5 text-[12px] font-semibold text-white/85 transition-colors hover:bg-white/10 focus:outline-none focus-visible:ring-2 focus-visible:ring-white/70"
+                >
+                  <Eye className="w-3.5 h-3.5" />
+                  Show my preview
+                </button>
+              </div>
+            )}
             {full && (
               <div className="absolute inset-x-0 bottom-0 flex flex-wrap items-center justify-between gap-x-4 gap-y-1 px-4 py-2 bg-black/60 text-white text-[13px]">
                 <span className="font-semibold">Live to {displayLabel || 'the classroom display'}</span>
@@ -114,6 +165,29 @@ export const CastControls: React.FC<Props> = ({ state, engine, busy, onStop, onR
             </p>
           </div>
 
+          {/* A classroom can hold more than one display. The room line above says "Live on 2 of 3", so
+              each display gets its own row here: the teacher can see which TV is dark and why, instead
+              of guessing whether the whole room stopped. */}
+          {state.targets.length > 1 && (
+            <div className="rounded-xl border border-[#E6E0EC] bg-white p-3 space-y-1.5">
+              <p className="text-[12px] uppercase tracking-wide text-[#645573] font-semibold">
+                Screens in this classroom
+              </p>
+              {state.targets.map((t) => (
+                <div key={t.screenId} className="flex items-start justify-between gap-2">
+                  <div className="min-w-0">
+                    <p className="text-[13px] text-[#290044] truncate">{t.name}</p>
+                    {t.detail ? <p className="text-[11px] text-[#8A7A98] leading-snug">{t.detail}</p> : null}
+                  </div>
+                  <CastPill
+                    status={PHASE_TEXT[t.phase]}
+                    dot={t.phase === 'live' || t.phase === 'connecting'}
+                  />
+                </div>
+              ))}
+            </div>
+          )}
+
           <div className="flex flex-col gap-2">
             <CastButton tone="danger" busy={busy} onClick={onStop} className="justify-center">
               <Square className="w-3.5 h-3.5" /> Stop casting
@@ -125,6 +199,11 @@ export const CastControls: React.FC<Props> = ({ state, engine, busy, onStop, onR
               {full ? <Minimize2 className="w-3.5 h-3.5" /> : <Maximize2 className="w-3.5 h-3.5" />}
               {full ? 'Exit full screen (Esc)' : 'Full screen'}
             </CastButton>
+            {previewOn && (
+              <CastButton onClick={() => setPreview(false)} className="justify-center">
+                <EyeOff className="w-3.5 h-3.5" /> Hide self-preview
+              </CastButton>
+            )}
           </div>
 
           <p className="text-[12px] text-[#8A7A98] leading-snug">

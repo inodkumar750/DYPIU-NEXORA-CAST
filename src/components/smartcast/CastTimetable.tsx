@@ -1,10 +1,11 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { Building2, FileUp, Plus, RefreshCw, Trash2, X } from 'lucide-react';
 import {
   CastClassroom,
   CastDevice,
   FacultyProfile,
   TimetableEntry,
+  TimetableFacet,
   addClassroom,
   createTimetableEntry,
   cancelTimetableEntry,
@@ -12,11 +13,13 @@ import {
   getFacultyProfiles,
   getClassrooms,
   getTimetable,
+  getTimetableFacets,
   removeClassroom,
   substituteTimetableEntry,
   updateClassroom,
   updateTimetableEntry,
 } from '../../api/castingApi';
+import { createScreen, deleteScreenApi } from '../../api/signageApi';
 import { Modal } from '../ui/Modal';
 import { CastCard, CastButton, EmptyNote, ErrorNote, Field, inputClass, DAYS, dayName } from './castUi';
 import { CastImport } from './CastImport';
@@ -33,6 +36,8 @@ interface Draft {
   roomLabel: string;
   screenId: string;
   department: string;
+  /** "Semester 1" as the filters write it, or blank for a lecture that belongs to no semester list. */
+  semester: string;
   subject: string;
   classLabel: string;
   dayOfWeek: number;
@@ -50,12 +55,35 @@ const ROOM_SOURCE: Record<string, string> = {
 
 const roomKey = (v: string) => String(v || '').toLowerCase().replace(/[^a-z0-9]/g, '');
 
+/* Slots that name no department or no semester (a sheet that never said, or one imported before tagging
+   existed) are still worth finding, so they get their own pick. The server reads this word as "blank". */
+const NO_TAG = '__none__';
+
+/** Semesters to choose from in the slot dialog; detection can go to 8, most colleges stop at 6. */
+const SEMESTER_CHOICES = Array.from({ length: 8 }, (_, i) => `Semester ${i + 1}`);
+
+/* What a classroom's displays are called on the campus: the projector at the front and the two TVs on
+   the sides. These are the tick-boxes shown under every classroom number. */
+const ROOM_ROLES = [
+  { role: 'Projector', suffix: 'PROJ', deviceType: 'Projector' },
+  { role: 'L-TV', suffix: 'LTV', deviceType: 'Smart TV' },
+  { role: 'R-TV', suffix: 'RTV', deviceType: 'Smart TV' },
+] as const;
+
+/** The registered id a room's role gets, e.g. classroom 575 → "575-LTV" (ids allow A–Z a–z 0–9 - _). */
+const roleScreenId = (roomName: string, def: typeof ROOM_ROLES[number]) =>
+  `${(roomKey(roomName).toUpperCase().slice(0, 40) || 'ROOM')}-${def.suffix}`;
+
+const roleScreenName = (roomName: string, def: typeof ROOM_ROLES[number]) =>
+  `${String(roomName || '').trim()} ${def.role}`;
+
 const blank = (): Draft => ({
   id: '',
   facultyUserId: '',
   roomLabel: '',
   screenId: '',
   department: '',
+  semester: '',
   subject: '',
   classLabel: '',
   dayOfWeek: 1,
@@ -76,12 +104,21 @@ export const CastTimetable: React.FC<Props> = ({ pushToast }) => {
   const [day, setDay] = useState(new Date().getDay());
   const [fFilter, setFFilter] = useState('');
   const [cFilter, setCFilter] = useState('');
+  /* Department and semester. A college is many departments, each with a sheet per semester, so the
+     Weekly board on its own is every sheet in the building mixed together. Kept while the page is
+     open, so opening Classrooms and coming back does not lose the pick. */
+  const [deptFilter, setDeptFilter] = useState('');
+  const [semFilter, setSemFilter] = useState('');
+  /* The choices are the values the saved slots actually carry (with how many slots each holds), so a
+     filter never offers a pick that shows nothing. */
+  const [deptFacets, setDeptFacets] = useState<TimetableFacet[]>([]);
+  const [semFacets, setSemFacets] = useState<TimetableFacet[]>([]);
   const [newRoom, setNewRoom] = useState('');
   const [roomBusy, setRoomBusy] = useState(false);
+  // "classroom id:role" while its display is being created or removed, so a tick cannot be doubled.
+  const [roleBusy, setRoleBusy] = useState('');
   // Classroom names being retyped in the manager: id -> what is in the box right now.
   const [roomEdits, setRoomEdits] = useState<Record<string, string>>({});
-  // Which room's display was already pulled in for the slot being edited, so it happens once.
-  const linkedFor = useRef('');
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
   const [open, setOpen] = useState(false);
@@ -96,23 +133,33 @@ export const CastTimetable: React.FC<Props> = ({ pushToast }) => {
   const load = useCallback(async (quiet = false) => {
     if (!quiet) setBusy(true);
     try {
-      const [t, f, d, rooms] = await Promise.all([
-        getTimetable({ day: view === 'day' ? day : undefined, facultyUserId: fFilter || undefined, classroomId: cFilter || undefined }),
+      const [t, f, d, rooms, facet] = await Promise.all([
+        getTimetable({
+          day: view === 'day' ? day : undefined,
+          facultyUserId: fFilter || undefined,
+          classroomId: cFilter || undefined,
+          department: deptFilter || undefined,
+          semester: semFilter || undefined,
+        }),
         getFacultyProfiles(),
         getCastDevices(),
         getClassrooms(),
+        // Read with the list so a sheet imported a minute ago adds its department here without a reload.
+        getTimetableFacets(),
       ]);
       setEntries(t);
       setFaculty(f);
       setDisplays(d);
       setClassrooms(rooms);
+      setDeptFacets(facet.departments);
+      setSemFacets(facet.semesters);
       setError('');
     } catch (err: any) {
       setError(err?.message || 'Could not load the timetable. Publish a timetable entry to get started.');
     } finally {
       setBusy(false);
     }
-  }, [view, day, fFilter, cFilter]);
+  }, [view, day, fFilter, cFilter, deptFilter, semFilter]);
 
   useEffect(() => {
     load(true);
@@ -127,7 +174,6 @@ export const CastTimetable: React.FC<Props> = ({ pushToast }) => {
 
   const startEdit = (e?: TimetableEntry) => {
     setClash('');
-    linkedFor.current = '';
     setDraft(
       e
         ? {
@@ -136,6 +182,7 @@ export const CastTimetable: React.FC<Props> = ({ pushToast }) => {
             roomLabel: e.roomLabel || '',
             screenId: e.screenId || '',
             department: e.department || '',
+            semester: e.semester || '',
             subject: e.subject || '',
             classLabel: e.classLabel || '',
             dayOfWeek: e.dayOfWeek,
@@ -160,6 +207,7 @@ export const CastTimetable: React.FC<Props> = ({ pushToast }) => {
       roomLabel: draft.roomLabel.trim(),
       screenId: draft.screenId,
       department: draft.department.trim(),
+      semester: draft.semester,
       subject: draft.subject.trim(),
       classLabel: draft.classLabel.trim(),
       dayOfWeek: Number(draft.dayOfWeek),
@@ -245,18 +293,109 @@ export const CastTimetable: React.FC<Props> = ({ pushToast }) => {
     }
   };
 
-  /* Choosing a classroom in a slot. The room comes from the classroom list, and if that room already
-     knows which display is in it, the display is filled in once — never over what the admin set by hand. */
+  /* Choosing a classroom in a slot is the only choice a slot makes. It never links a display: the
+     displays a cast reaches are the ones ticked under that classroom number in the Classrooms dialog,
+     so the slot follows the room even if the hardware in it changes later. */
   const pickRoom = (name: string) => {
     const room = roomNamed(name);
-    setDraft((d) => ({ ...d, roomLabel: name }));
-    if (!room || !room.screenId || draft.screenId || linkedFor.current === roomKey(room.name)) return;
-    linkedFor.current = roomKey(room.name);
-    setDraft((d) => ({ ...d, screenId: room.screenId || d.screenId }));
-    pushToast(`Classroom “${room.name}” uses display ${room.screenName}.`, 'info');
+    const count = room ? room.screens?.length || 0 : 0;
+    setDraft((d) => ({ ...d, roomLabel: name, screenId: '' }));
+    if (!room || !name) return;
+    pushToast(
+      count
+        ? `Classroom “${room.name}” casts to its ${count} ${count === 1 ? 'display' : 'displays'}.`
+        : `Classroom “${room.name}” has no displays ticked yet, so this slot only sends reminders.`,
+      'info'
+    );
   };
 
-  const patchRoom = async (c: CastClassroom, body: { name?: string; screenId?: string }, ok: string) => {
+  /** What a cast in a slot actually reaches: every display ticked under its classroom number, or the one
+      display an older slot linked directly. Zero means the slot can only send reminders. */
+  const reachCount = (e: { roomLabel?: string | null; screenId?: string | null }) => {
+    if (e.screenId) {
+      const holder = classrooms.find((c) => (c.screens || []).some((s) => s.id === e.screenId));
+      return holder ? holder.screens?.length || 1 : 1;
+    }
+    return roomNamed(e.roomLabel || '')?.screens?.length || 0;
+  };
+
+  /* Tick the displays that carry this classroom's number (one projector + two TVs all labelled A612).
+     The list sent is the whole membership, so unticking one takes only that TV out of the group. */
+  const toggleScreen = (c: CastClassroom, screenId: string, on: boolean) => {
+    const current = (c.screens || []).map((s) => s.id);
+    const next = on ? [...current, screenId] : current.filter((id) => id !== screenId);
+    const name = (displays.find((d) => d.id === screenId) || { name: 'that display' }).name;
+    patchRoom(
+      c,
+      { screenIds: next },
+      on ? `${name} now belongs to ${c.name} — a cast to ${c.name} reaches it too.` : `${name} is no longer part of ${c.name}.`,
+    );
+  };
+
+  /* The tick-boxes under each classroom number: the projector and the left/right TV the room actually
+     has. Ticking one registers that display for the room (named "575 Projector", "575 L-TV"…) and files
+     it under this classroom number, so a cast to 575 reaches exactly the ticked ones. Unticking removes
+     it again — but a display that has reported in at least once is real hardware, so it is only taken
+     out of the room and left under Screen Management rather than deleted. */
+  const toggleRole = async (c: CastClassroom, def: typeof ROOM_ROLES[number], on: boolean) => {
+    const id = roleScreenId(c.name, def);
+    const key = `${c.id}:${def.suffix}`;
+    setRoleBusy(key);
+    try {
+      if (!on) {
+        const have = (c.screens || []).find((s) => s.id === id || s.name.toLowerCase() === roleScreenName(c.name, def).toLowerCase());
+        if (!have) return;
+        const live = displays.find((d) => d.id === have.id);
+        const neverReported = !live || (live.connectionStatus === 'Offline' && (!live.lastSeen || live.lastSeen === 'Never'));
+        if (neverReported) {
+          await deleteScreenApi(have.id);
+          pushToast(`${have.name} removed — ${c.name} no longer casts to it.`, 'success');
+        } else {
+          await updateClassroom(c.id, { screenIds: (c.screens || []).map((s) => s.id).filter((s) => s !== have.id) });
+          pushToast(`${have.name} is no longer part of ${c.name}. It stays registered under Screen Management.`, 'info');
+        }
+      } else {
+        const building = (c.screens || []).map((s) => displays.find((d) => d.id === s.id)?.building).find(Boolean)
+          || displays.find((d) => d.building)?.building
+          || 'Unassigned building';
+        await createScreen({
+          id,
+          name: roleScreenName(c.name, def),
+          building,
+          floor: 'Ground Floor',
+          location: `Classroom ${c.name}`,
+          deviceType: def.deviceType,
+          // Everything the TV would report itself is left as "not reported" — nothing is invented here.
+          resolution: 'Not reported',
+          osVersion: 'Not reported',
+          playerAppVersion: '',
+          connectionStatus: 'Offline',
+          lastSeen: 'Never',
+          lastHeartbeat: 'Never',
+          assignedPlaylistId: null,
+          currentMediaId: null,
+          ipAddress: '',
+          storageUsedPct: 0,
+          playbackError: null,
+          isActive: true,
+          classroom: c.name,
+        });
+        pushToast(`${roleScreenName(c.name, def)} added. A cast to ${c.name} now includes it.`, 'success');
+      }
+      await load(true);
+    } catch (err: any) {
+      pushToast(err?.message || 'That change did not go through.', 'error');
+      await load(true);
+    } finally {
+      setRoleBusy('');
+    }
+  };
+
+  /** A display already filed under another room, in words: one TV answers to one classroom number. */
+  const roomHolding = (screenId: string, exceptId: string) =>
+    classrooms.find((o) => o.id !== exceptId && (o.screens || []).some((s) => s.id === screenId));
+
+  const patchRoom = async (c: CastClassroom, body: { name?: string; screenId?: string; screenIds?: string[] }, ok: string) => {
     try {
       await updateClassroom(c.id, body);
       setClassrooms(await getClassrooms());
@@ -278,25 +417,29 @@ export const CastTimetable: React.FC<Props> = ({ pushToast }) => {
     }
   };
 
-  /** Plain words on what linking a display buys, so nobody links one by accident. */
-  function displayHint() {
-    if (!displays.length) return 'No classroom display is registered yet. Save the slot anyway; link a display later.';
-    if (!castable.length) return 'No display has casting enabled yet. You can still save the slot.';
-    return 'Only needed for casting: the TV shows the class card and receives the screen. Without it the faculty still gets e-mail and desktop reminders.';
-  }
-
   return (
     <div className="space-y-5">
       <CastCard
         title="Timetable management"
         subtitle="Weekly repeating slots, added one by one or imported from a timetable sheet. Lectures for each day are created from them automatically."
         action={
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center justify-end gap-2">
             <CastButton onClick={() => load()} busy={busy}>
               <RefreshCw className="w-3.5 h-3.5" /> Refresh
             </CastButton>
             <CastButton onClick={() => setImportOpen(true)}>
               <FileUp className="w-3.5 h-3.5" /> Import sheet
+            </CastButton>
+            {/* One door for classrooms: everything about a room — adding, renaming, its display —
+                happens in here. Up here with the other card actions, where the board below is only
+                a view of what these two buttons fill in. */}
+            <CastButton onClick={() => setManageRooms(true)}>
+              <Building2 className="w-3.5 h-3.5" /> Add Classroom Assets
+              {/* The count stays (it tells how many rooms exist without opening the box), but as a small
+                  badge instead of "(4)" in the name, so the name reads as the student wrote it. */}
+              <span className="ml-0.5 rounded-full bg-[#F3E8F7] border border-[#E6D5EF] text-[#500071] px-1.5 text-[11px] font-semibold leading-[1.5]">
+                {classrooms.length}
+              </span>
             </CastButton>
             <CastButton tone="primary" onClick={() => startEdit()}>
               <Plus className="w-3.5 h-3.5" /> Add slot
@@ -304,7 +447,56 @@ export const CastTimetable: React.FC<Props> = ({ pushToast }) => {
           </div>
         }
       >
-        <div className="flex flex-wrap items-end gap-3 mb-4">
+        {/* Every filter on one line: each field takes an equal share of the width (flex-1 with a
+            small floor so they only wrap on a phone), so no field sits higher or lower than another.
+            The explanations live in one note under the row instead of under individual fields — a hint
+            on one field only made that field taller and pushed its neighbours out of line. */}
+        <div className="flex flex-wrap items-start gap-2">
+          {view === 'day' && (
+            <Field label="Day" className="flex-1 min-w-[120px]">
+              <select className={inputClass} value={day} onChange={(e) => setDay(Number(e.target.value))}>
+                {DAYS.map((d, i) => (
+                  <option key={d} value={i}>{d}</option>
+                ))}
+              </select>
+            </Field>
+          )}
+          <Field label="Department" className="flex-1 min-w-[135px]">
+            <select className={inputClass} value={deptFilter} onChange={(e) => setDeptFilter(e.target.value)}>
+              {facetOptions(deptFacets, 'All departments', 'No department')}
+            </select>
+          </Field>
+          <Field label="Semester" className="flex-1 min-w-[135px]">
+            <select className={inputClass} value={semFilter} onChange={(e) => setSemFilter(e.target.value)}>
+              {facetOptions(semFacets, 'All semesters', 'No semester')}
+            </select>
+          </Field>
+          <Field label="Faculty" className="flex-1 min-w-[140px]">
+            <select className={inputClass} value={fFilter} onChange={(e) => setFFilter(e.target.value)}>
+              <option value="">All faculty</option>
+              {faculty.map((f) => (
+                <option key={f.userId} value={f.userId}>{f.name}</option>
+              ))}
+            </select>
+          </Field>
+          <Field label="Classroom" className="flex-1 min-w-[140px]">
+            <select className={inputClass} value={cFilter} onChange={(e) => setCFilter(e.target.value)}>
+              <option value="">All classrooms</option>
+              {classrooms.map((c) => (
+                <option key={c.id} value={c.id}>{c.name}</option>
+              ))}
+            </select>
+          </Field>
+        </div>
+        <p className="mb-3 text-[12px] leading-snug text-[#8A7A98]">
+          Department and semester come from every sheet imported so far. The classroom filter only narrows
+          the list below — rooms are added and renamed under Classrooms.
+        </p>
+
+        {/* The view switch is an action, not a filter, so it has its own line rather than being
+            squeezed in beside the dropdowns. The classroom manager moved up to the card's own
+            actions — a room is set up once, then every board below shows it. */}
+        <div className="mb-4 flex flex-wrap items-center gap-3">
           <div className="inline-flex rounded-lg border border-[#E6E0EC] overflow-hidden">
             {(['weekly', 'day', 'faculty'] as const).map((v) => (
               <button
@@ -319,35 +511,6 @@ export const CastTimetable: React.FC<Props> = ({ pushToast }) => {
               </button>
             ))}
           </div>
-          {view === 'day' && (
-            <Field label="Day">
-              <select className={`${inputClass} w-[170px]`} value={day} onChange={(e) => setDay(Number(e.target.value))}>
-                {DAYS.map((d, i) => (
-                  <option key={d} value={i}>{d}</option>
-                ))}
-              </select>
-            </Field>
-          )}
-          <Field label="Faculty">
-            <select className={`${inputClass} w-[220px]`} value={fFilter} onChange={(e) => setFFilter(e.target.value)}>
-              <option value="">All faculty</option>
-              {faculty.map((f) => (
-                <option key={f.userId} value={f.userId}>{f.name}</option>
-              ))}
-            </select>
-          </Field>
-          <Field label="Filter by classroom" hint="Only narrows the list below. Rooms are added and renamed under Classrooms.">
-            <select className={`${inputClass} w-[220px]`} value={cFilter} onChange={(e) => setCFilter(e.target.value)}>
-              <option value="">All classrooms</option>
-              {classrooms.map((c) => (
-                <option key={c.id} value={c.id}>{c.name}</option>
-              ))}
-            </select>
-          </Field>
-          {/* One door for classrooms: everything about a room — adding, renaming, its display — happens in here. */}
-          <CastButton tone="primary" onClick={() => setManageRooms(true)}>
-            <Building2 className="w-3.5 h-3.5" /> Classrooms ({classrooms.length})
-          </CastButton>
         </div>
 
         {error && <div className="mb-4"><ErrorNote>{error}</ErrorNote></div>}
@@ -398,6 +561,21 @@ export const CastTimetable: React.FC<Props> = ({ pushToast }) => {
     </div>
   );
 
+  /** The choices for one filter box: what the saved slots actually carry, most-used first, and a
+      "No …" entry when some slots name nothing, so those never become unreachable. */
+  function facetOptions(facets: TimetableFacet[], all: string, noneLabel: string) {
+    const blank = facets.find((f) => !f.value);
+    return (
+      <>
+        <option value="">{all}</option>
+        {facets.filter((f) => f.value).map((f) => (
+          <option key={f.value} value={f.value}>{`${f.value} (${f.slots})`}</option>
+        ))}
+        {blank && <option value={NO_TAG}>{`${noneLabel} (${blank.slots})`}</option>}
+      </>
+    );
+  }
+
   function Row(props: { e: TimetableEntry; showDay?: boolean; onEdit: () => void; onSub: () => void; onCancel: () => void }) {
     const { e, showDay, onEdit, onSub, onCancel } = props;
     return (
@@ -411,12 +589,17 @@ export const CastTimetable: React.FC<Props> = ({ pushToast }) => {
             {e.facultyName} · {e.roomName || 'Classroom not named'}
             {showDay ? ` · ${dayName(e.dayOfWeek)}` : ''}
             {e.department ? ` · ${e.department}` : ''}
+            {e.semester ? ` · ${e.semester}` : ''}
           </p>
           {/* Says out loud what the slot can do, instead of letting people assume the TV will open. */}
-          {!e.screenId && (
+          {reachCount(e) === 0 ? (
             <p className="text-[11px] text-[#8A7A98] mt-0.5">
-              {e.roomLabel ? `Typed classroom — no display linked yet, so no TV card` : 'No classroom named'}
+              {e.roomLabel ? `No displays ticked under ${e.roomLabel} yet` : 'No classroom named'}
               {' · reminders only'}
+            </p>
+          ) : (
+            <p className="text-[11px] text-[#8A7A98] mt-0.5">
+              Casts to {reachCount(e)} {reachCount(e) === 1 ? 'display' : 'displays'} in {e.roomLabel || roomNamed(e.roomLabel || '')?.name || 'its classroom'}
             </p>
           )}
           {e.status !== 'Active' && <p className="text-[12px] font-semibold text-rose-700 mt-0.5">{e.status}</p>}
@@ -431,6 +614,16 @@ export const CastTimetable: React.FC<Props> = ({ pushToast }) => {
   }
 
   function editor() {
+    // The classroom's own group, for the read-only line under the classroom picker.
+    const slotRoom = roomNamed(draft.roomLabel);
+    /* It is the DAY, not the time, that decides whether a saved slot shows up in the faculty portal
+       today — the portal lists today's classes only. Said here, in the box where the day is picked,
+       because a time saved onto another weekday otherwise reads as a save that got lost. */
+    const todayIdx = new Date().getDay();
+    const pickedIdx = ((Number(draft.dayOfWeek) % 7) + 7) % 7;
+    const dayHint = pickedIdx === todayIdx
+      ? `Today is ${DAYS[todayIdx]}, so this slot is on today's list and the faculty portal can pick it right away.`
+      : `Today is ${DAYS[todayIdx]} — this slot is on ${DAYS[pickedIdx]}, so the faculty portal will offer it on ${DAYS[pickedIdx]}, not today. Pick ${DAYS[todayIdx]} to make it today's class.`;
     return (
       <Modal
         isOpen={open}
@@ -479,7 +672,7 @@ export const CastTimetable: React.FC<Props> = ({ pushToast }) => {
               {classrooms.map((c) => (
                 <option key={c.id} value={c.name}>
                   {c.name}
-                  {c.screenName ? ` — ${c.screenName}` : ' — no display linked'}
+                  {c.screenCount ? ` — ${c.screenCount} ${c.screenCount === 1 ? 'display' : 'displays'}` : ' — no displays ticked yet'}
                 </option>
               ))}
               {/* Rooms named by slots but never added to the list, plus the room this very slot has now. */}
@@ -491,22 +684,50 @@ export const CastTimetable: React.FC<Props> = ({ pushToast }) => {
                 ))}
             </select>
           </Field>
-          <Field
-            label="Classroom display (optional)"
-            hint={displayHint()}
-            className="sm:col-span-2"
-          >
-            <select className={inputClass} value={draft.screenId} onChange={(e) => setDraft({ ...draft, screenId: e.target.value })}>
-              <option value="">No display linked — reminders only</option>
-              {(castable.length ? castable : displays).map((d) => (
-                <option key={d.id} value={d.id}>{d.name}{d.castingEnabled ? '' : ' (casting off)'}</option>
-              ))}
-            </select>
-          </Field>
+          {/* Not a second choice: the classroom already decided it. Whatever is ticked under this room's
+              number in the Classrooms dialog is exactly what a cast in this slot reaches. */}
+          <div className="sm:col-span-2 rounded-lg border border-[#E6E0EC] bg-[#FAF8FC] px-3 py-2">
+            <span className="block text-[12px] font-semibold text-[#645573] mb-0.5">Displays this slot casts to</span>
+            {slotRoom && slotRoom.screens?.length ? (
+              <span className="block text-[13px] text-[#290044]">
+                {(slotRoom.screens || []).map((s) => s.name).join(', ')}
+                <span className="text-[#8A7A98]"> · tick or untick them under “Classrooms”.</span>
+              </span>
+            ) : String(draft.roomLabel || '').trim() ? (
+              <span className="block text-[13px] text-[#645573]">
+                No displays ticked under this classroom yet, so the slot only sends reminders. Tick Projector /
+                L-TV / R-TV for it under “Classrooms” and this slot starts casting there.
+              </span>
+            ) : (
+              <span className="block text-[13px] text-[#8A7A98]">Pick the classroom first — its ticked displays are what the cast reaches.</span>
+            )}
+          </div>
           <Field label="Subject"><input className={inputClass} value={draft.subject} onChange={(e) => setDraft({ ...draft, subject: e.target.value })} /></Field>
           <Field label="Class / division"><input className={inputClass} value={draft.classLabel} onChange={(e) => setDraft({ ...draft, classLabel: e.target.value })} /></Field>
-          <Field label="Department"><input className={inputClass} value={draft.department} onChange={(e) => setDraft({ ...draft, department: e.target.value })} /></Field>
-          <Field label="Day">
+          {/* Typing stays allowed on purpose: the department that has never been imported is named here
+              first. The suggestions only remind you of the spelling the timetable already uses. */}
+          <Field label="Department" hint="Pick one already in use, or type a new one.">
+            <input
+              className={inputClass}
+              list="cast-department-list"
+              value={draft.department}
+              onChange={(e) => setDraft({ ...draft, department: e.target.value })}
+              autoComplete="off"
+            />
+            <datalist id="cast-department-list">
+              {deptFacets.filter((d) => d.value).map((d) => <option key={d.value} value={d.value} />)}
+            </datalist>
+          </Field>
+          <Field label="Semester" hint="This is what the Semester filter above lists.">
+            <select className={inputClass} value={draft.semester} onChange={(e) => setDraft({ ...draft, semester: e.target.value })}>
+              <option value="">No semester</option>
+              {SEMESTER_CHOICES.map((s) => <option key={s} value={s}>{s}</option>)}
+              {semFacets
+                .filter((f) => f.value && !SEMESTER_CHOICES.includes(f.value))
+                .map((f) => <option key={f.value} value={f.value}>{f.value}</option>)}
+            </select>
+          </Field>
+          <Field label="Day" hint={dayHint}>
             <select className={inputClass} value={draft.dayOfWeek} onChange={(e) => setDraft({ ...draft, dayOfWeek: Number(e.target.value) })}>
               {DAYS.map((d, i) => <option key={d} value={i}>{d}</option>)}
             </select>
@@ -528,26 +749,40 @@ export const CastTimetable: React.FC<Props> = ({ pushToast }) => {
         isOpen={manageRooms}
         onClose={() => setManageRooms(false)}
         title="Classrooms"
-        subtitle="The one place classrooms are added. Rooms as they are written on the door; a timetable slot picks from this list and a timetable sheet adds its rooms by themselves."
+        subtitle="The one place classrooms are added. Rooms as they are written on the door; a timetable slot picks from this list and a timetable sheet adds its rooms by themselves. Tick the displays a room has — Projector, L-TV, R-TV — to make it a group: one cast to that classroom number then reaches all of them."
         footer={<CastButton onClick={() => setManageRooms(false)}><X className="w-3.5 h-3.5" /> Close</CastButton>}
       >
         <div className="space-y-4">
+          {(deptFilter || semFilter) && (
+            <p className="text-[12px] text-[#645573] bg-[#F7F3FA] border border-[#E6E0EC] rounded-lg px-3 py-2">
+              Classrooms belong to the campus, not to one department, so this list is the same for everyone.
+              The timetable is currently filtered by{' '}
+              <span className="font-semibold text-[#290044]">
+                {[deptFilter || 'all departments', semFilter || 'all semesters'].join(' · ')}
+              </span>{' '}
+              — the slot counts below still cover every department. Close this box to see only those slots.
+            </p>
+          )}
+          {/* Add on one line, input and button the same height, so the button is level with the box
+              instead of sitting under it. The wording that used to be a hint under the box is now one
+              note under the row — a hint on one field only pushed that field out of line with its button. */}
           <div className="flex items-end gap-2">
-            <div className="flex-1">
-              <Field label="Add a classroom" hint="Type the room number or name exactly as it appears on the door.">
-                <input
-                  className={inputClass}
-                  placeholder="e.g. 575, Room 214, Lab B-2"
-                  value={newRoom}
-                  onChange={(e) => setNewRoom(e.target.value)}
-                  onKeyDown={(e) => { if (e.key === 'Enter') { e.preventDefault(); addRoom(newRoom); } }}
-                />
-              </Field>
-            </div>
-            <CastButton tone="primary" busy={roomBusy} onClick={() => addRoom(newRoom)} className="mb-6 shrink-0">
+            <Field label="Add a classroom" className="flex-1">
+              <input
+                className={inputClass}
+                placeholder="e.g. 575, Room 214, Lab B-2"
+                value={newRoom}
+                onChange={(e) => setNewRoom(e.target.value)}
+                onKeyDown={(e) => { if (e.key === 'Enter') { e.preventDefault(); addRoom(newRoom); } }}
+              />
+            </Field>
+            <CastButton tone="primary" busy={roomBusy} onClick={() => addRoom(newRoom)} className="shrink-0">
               <Plus className="w-3.5 h-3.5" /> Add
             </CastButton>
           </div>
+          <p className="mt-1.5 mb-3 text-[12px] leading-snug text-[#8A7A98]">
+            Type the room number or name exactly as it appears on the door.
+          </p>
 
           {!classrooms.length ? (
             <EmptyNote>No classrooms yet. Add the rooms you teach in above, or import a timetable sheet — the rooms named in a sheet are added by themselves.</EmptyNote>
@@ -557,7 +792,10 @@ export const CastTimetable: React.FC<Props> = ({ pushToast }) => {
                 const typed = roomEdits[c.id] ?? c.name;
                 const dirty = typed.trim() !== c.name;
                 return (
-                  <li key={c.id} className="px-4 py-3 grid grid-cols-1 sm:grid-cols-[minmax(0,1fr)_minmax(0,1fr)_auto] gap-3 items-end bg-white">
+                  /* items-start, not items-end: each column holds a caption, a control and a caption, and
+                     the columns are different heights. Aligning the bottoms used to drag the short columns
+                     down; aligning the tops keeps every caption on one line and every control under it. */
+                  <li key={c.id} className="px-4 py-3 grid grid-cols-1 sm:grid-cols-[minmax(0,1fr)_minmax(0,1fr)_auto] gap-3 items-start bg-white">
                     <div>
                       <span className="block text-[12px] font-semibold text-[#645573] mb-1">Classroom</span>
                       <div className="flex items-center gap-2">
@@ -581,40 +819,96 @@ export const CastTimetable: React.FC<Props> = ({ pushToast }) => {
                         {ROOM_SOURCE[c.source] || c.source} · added {c.addedOn} · {c.slots === 1 ? '1 slot' : `${c.slots} slots`} use{c.slots ? '' : 's'} it
                       </p>
                     </div>
+                    {/* What is mounted in this room, ticked by role. Tick Projector + L-TV + R-TV and
+                        the room becomes a 3-screen group under its own number, so faculty picking "A612"
+                        put the lesson on all three at once. Untick all and it is reminders only again. */}
                     <div>
-                      <span className="block text-[12px] font-semibold text-[#645573] mb-1">Display in this room</span>
-                      <select
-                        className={inputClass}
-                        value={c.screenId || ''}
-                        onChange={(e) => patchRoom(
-                          c,
-                          { screenId: e.target.value },
-                          e.target.value ? `${c.name} now uses ${(displays.find((d) => d.id === e.target.value) || { name: 'that display' }).name}.` : `${c.name} has no display linked.`,
-                        )}
-                      >
-                        <option value="">No display — reminders only</option>
-                        {(castable.length ? castable : displays).map((d) => (
-                          <option key={d.id} value={d.id}>{d.name}{d.castingEnabled ? '' : ' (casting off)'}</option>
-                        ))}
-                      </select>
-                      {c.screenName && (
-                        <p className="text-[11px] text-[#8A7A98] mt-1">
-                          {c.screenName} · {c.screenStatus === 'online' ? 'online' : 'not online right now'}
+                      <span className="block text-[12px] font-semibold text-[#645573] mb-1">
+                        Displays in this classroom
+                        {c.screenCount ? (
+                          <span className="ml-1 font-normal text-[#8A7A98]">
+                            ({c.screenCount} {c.screenCount === 1 ? 'screen' : 'screens'})
+                          </span>
+                        ) : null}
+                      </span>
+                      <div className="flex flex-wrap items-center gap-x-4 gap-y-1.5 rounded-lg border border-[#E6E0EC] bg-[#FAF8FC] px-2.5 py-2">
+                        {ROOM_ROLES.map((def) => {
+                          const id = roleScreenId(c.name, def);
+                          const ticked = (c.screens || []).some((s) => s.id === id || s.name.toLowerCase() === roleScreenName(c.name, def).toLowerCase());
+                          return (
+                            <label key={def.suffix} className="flex items-center gap-1.5 text-[13px] text-[#290044] whitespace-nowrap">
+                              <input
+                                type="checkbox"
+                                className="accent-[#500071] shrink-0"
+                                checked={ticked}
+                                disabled={roleBusy === `${c.id}:${def.suffix}`}
+                                onChange={() => toggleRole(c, def, !ticked)}
+                              />
+                              {def.role}
+                            </label>
+                          );
+                        })}
+                      </div>
+                      <span className="block text-[12px] font-semibold text-[#645573] mt-2 mb-1">
+                        Or file a display that is already registered
+                      </span>
+                      {(castable.length ? castable : displays).length === 0 ? (
+                        <p className="text-[12px] text-[#8A7A98] leading-snug">
+                          Nothing registered under Screen Management yet. Tick the roles above to give this
+                          classroom its own projector / TVs, or register the hardware first and file it here.
                         </p>
+                      ) : (
+                        <div className="max-h-[124px] overflow-y-auto rounded-lg border border-[#E6E0EC] divide-y divide-[#F0EBF4] bg-white">
+                          {(castable.length ? castable : displays).map((d) => {
+                            const mine = (c.screens || []).some((s) => s.id === d.id);
+                            const holder = mine ? undefined : roomHolding(d.id, c.id);
+                            return (
+                              <label
+                                key={d.id}
+                                className={`flex items-center gap-2 px-2.5 py-1.5 text-[13px] ${holder ? 'text-[#8A7A98]' : 'text-[#290044] hover:bg-[#FAF8FC]'}`}
+                              >
+                                <input
+                                  type="checkbox"
+                                  className="accent-[#500071] shrink-0"
+                                  checked={mine}
+                                  disabled={Boolean(holder)}
+                                  onChange={() => toggleScreen(c, d.id, !mine)}
+                                />
+                                <span className="truncate">{d.name}{d.castingEnabled ? '' : ' (casting off)'}</span>
+                                {holder && (
+                                  <span className="ml-auto shrink-0 text-[11px] text-[#8A7A98]">in {holder.name}</span>
+                                )}
+                              </label>
+                            );
+                          })}
+                        </div>
                       )}
+                      <p className="text-[11px] text-[#8A7A98] mt-1 leading-snug">
+                        {c.screenCount > 1
+                          ? `A cast to ${c.name} goes to all ${c.screenCount} of these screens at once.`
+                          : 'Tick every TV or projector that carries this classroom number.'}
+                      </p>
                     </div>
-                    <CastButton tone="danger" className="sm:mb-0.5" onClick={() => dropRoom(c)}>
-                      <Trash2 className="w-3.5 h-3.5" /> Remove
-                    </CastButton>
+                    {/* Same caption height as the other columns (kept invisible, it is not a field) so the
+                        button starts at exactly the same height as the classroom box next to it. */}
+                    <div>
+                      <span aria-hidden="true" className="block text-[12px] font-semibold text-transparent mb-1 select-none">
+                        Remove
+                      </span>
+                      <CastButton tone="danger" onClick={() => dropRoom(c)}>
+                        <Trash2 className="w-3.5 h-3.5" /> Remove
+                      </CastButton>
+                    </div>
                   </li>
                 );
               })}
             </ul>
           )}
           <p className="text-[12px] text-[#645573]">
-            A classroom does not need a TV in it: without a linked display the room still holds slots and the
-            faculty still get reminders, only casting is not possible there. Removing a classroom takes it off
-            this list — timetable slots that already name it keep their text.
+            A classroom does not need a TV in it: with no screens ticked the room still holds slots and the
+            faculty still get reminders, only casting is not possible there. One display can belong to only one
+            classroom, so a TV already filed under another number is shown greyed out. Removing a classroom takes
+            it off this list — timetable slots that already name it keep their text.
           </p>
         </div>
       </Modal>

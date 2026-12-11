@@ -1,28 +1,26 @@
 /**
  * Reminders, in the faculty's own words: what will reach this laptop, and what still cannot.
  *
- * Every line reports a real browser or server state (the install prompt, the notification
- * permission, the push subscription the server actually holds). Nothing here claims a reminder
- * will arrive on a laptop that is switched off, and nothing hides the fact that a browser only
- * allows install and push on a secure address.
+ * Every line reports a real state (the notification permission, whether the Nexora desktop app
+ * answers on this laptop, whether this server can actually send mail). Nothing here claims a
+ * reminder will arrive on a laptop that is switched off.
+ *
+ * The browser's own routes to a closed window (installing the portal as an app, and Web Push) are
+ * gone: they only worked on a secure address, which the campus address is not, and installing the
+ * portal put a second Nexora icon on the desktop that did nothing the desktop app does not do
+ * better. The desktop app is the one way to be reminded with every window shut.
  */
 import React, { useCallback, useEffect, useState } from 'react';
-import { BellRing, CheckCircle2, ChevronUp, Download, MonitorSmartphone, ShieldAlert, XCircle } from 'lucide-react';
+import { BellRing, CheckCircle2, ChevronUp, Download } from 'lucide-react';
 import { CastButton, CastCard } from './castUi';
 import {
-  armBrowserPush,
   CastAppInfo,
   CastAppPlatform,
-  disarmBrowserPush,
   downloadDesktopApp,
   getCastAppInstallers,
   getMailStatus,
-  getPushDevices,
   MailStatus,
-  PushDevice,
-  sendPushTest,
 } from '../../api/castingApi';
-import { enablePortalApp, onPortalAppState, portalSupport, promptInstall } from '../../cast/portalApp';
 import { desktopConnected } from '../../cast/desktopBridge';
 
 type Permission = 'default' | 'granted' | 'denied' | 'unsupported';
@@ -50,14 +48,10 @@ const Dot = ({ ok, warn }: { ok: boolean; warn?: boolean }) => (
 );
 
 export const ReminderSetup: React.FC<Props> = ({ permission, onAskPermission, pushToast, onCollapse }) => {
-  const [app, setApp] = useState({ support: portalSupport(), installed: false, installReady: false, standalone: false });
-  const [devices, setDevices] = useState<PushDevice[]>([]);
   const [desktop, setDesktop] = useState<boolean | null>(null);
   const [mail, setMail] = useState<MailStatus | null>(null);
   const [apps, setApps] = useState<Record<CastAppPlatform, CastAppInfo> | null>(null);
   const [saving, setSaving] = useState<CastAppPlatform | ''>('');
-  const [busy, setBusy] = useState(false);
-  const [note, setNote] = useState('');
 
   useEffect(() => {
     // One ping to 127.0.0.1 tells us whether the installed Nexora app is running here.
@@ -86,78 +80,6 @@ export const ReminderSetup: React.FC<Props> = ({ permission, onAskPermission, pu
     [pushToast]
   );
 
-  useEffect(() => {
-    let alive = true;
-    enablePortalApp().then(() => {
-      if (alive) onPortalAppState(setApp);
-    });
-    getPushDevices().then((list) => alive && setDevices(list)).catch(() => undefined);
-    return () => {
-      alive = false;
-    };
-  }, []);
-
-  const armed = devices.length > 0;
-  const port = window.location.port ? `:${window.location.port}` : '';
-  const portalUrl = `${window.location.protocol}//localhost${port}/?portal=1`;
-
-  const install = useCallback(async () => {
-    const accepted = await promptInstall();
-    if (accepted) pushToast?.('Faculty Portal installed. Open it from your desktop or Start menu.', 'success');
-  }, [pushToast]);
-
-  const arm = useCallback(async () => {
-    if (permission !== 'granted') {
-      const granted = await onAskPermission();
-      if (granted !== 'granted') {
-        setNote('Notifications are blocked for this site, so the browser will not accept reminders.');
-        return;
-      }
-    }
-    setBusy(true);
-    setNote('');
-    const result = await armBrowserPush().catch((err) => ({ ok: false, status: 'failed', reason: err?.message || '' }));
-    setBusy(false);
-    if (result.ok) {
-      setNote('');
-      pushToast?.('Reminders will now arrive even when this window is closed.', 'success');
-    } else if (result.status === 'unsupported') {
-      setNote(`This address cannot install apps or receive reminders. Open ${portalUrl} on this laptop instead.`);
-    } else {
-      setNote(result.reason || 'This browser did not accept the subscription.');
-    }
-    getPushDevices().then(setDevices).catch(() => undefined);
-  }, [onAskPermission, permission, portalUrl, pushToast]);
-
-  const [testing, setTesting] = useState(false);
-
-  const testPush = useCallback(async () => {
-    setTesting(true);
-    setNote('');
-    try {
-      const result = await sendPushTest();
-      if (result.delivered > 0) {
-        pushToast?.(`Test reminder sent to ${result.delivered} browser(s) by the browser itself, not by this page.`, 'success');
-      } else {
-        setNote(result.reason || 'The browser did not accept the test reminder.');
-      }
-      getPushDevices().then(setDevices).catch(() => undefined);
-    } catch (err: any) {
-      setNote(err?.message || 'The server could not send the test reminder.');
-    } finally {
-      setTesting(false);
-    }
-  }, [pushToast]);
-
-  const disarm = useCallback(async () => {
-    setBusy(true);
-    await disarmBrowserPush();
-    const list = await getPushDevices().catch(() => devices.filter((d) => d.id !== devices[0]?.id));
-    setDevices(list || []);
-    setBusy(false);
-    pushToast?.('This browser will no longer receive reminders while closed.', 'info');
-  }, [devices, pushToast]);
-
   return (
     <CastCard
       title="Class reminders"
@@ -169,32 +91,6 @@ export const ReminderSetup: React.FC<Props> = ({ permission, onAskPermission, pu
       ) : undefined}
     >
       <div className="space-y-3">
-        <div className="flex items-start gap-2.5">
-          <Dot ok={app.standalone} warn={!app.standalone && app.support === 'ok'} />
-          <div className="min-w-0">
-            <p className="text-[13px] font-semibold text-[#290044]">Installed app</p>
-            <p className="text-[12px] leading-snug text-[#645573]">
-              {app.standalone
-                ? 'Running as an installed app — its own window, its own taskbar button, and reminders carry the Nexora name and icon.'
-                : app.installReady
-                  ? 'Your browser is ready to install the portal as its own app. Do it: an installed Nexora app reminds you as Nexora, in its own window.'
-                  : app.support === 'ok'
-                    ? 'Not installed yet. Opened as a normal web page, Windows files the reminder under the browser that shows it — install it and it says Nexora, not the browser.'
-                    : 'This address cannot install apps.'}
-            </p>
-            {!app.standalone && app.installReady && (
-              <CastButton className="mt-2" tone="primary" onClick={install}>
-                <Download className="w-3.5 h-3.5" /> Install Faculty Portal
-              </CastButton>
-            )}
-            {!app.standalone && !app.installReady && app.support === 'ok' && (
-              <p className="mt-1 text-[12px] text-[#8A7A98]">
-                Or the browser menu (⋮) → Install Nexora Faculty Portal.
-              </p>
-            )}
-          </div>
-        </div>
-
         <div className="flex items-start gap-2.5">
           <Dot ok={permission === 'granted'} warn={permission === 'default'} />
           <div className="min-w-0">
@@ -217,43 +113,14 @@ export const ReminderSetup: React.FC<Props> = ({ permission, onAskPermission, pu
         </div>
 
         <div className="flex items-start gap-2.5">
-          <Dot ok={armed} warn={!armed && app.support === 'ok'} />
-          <div className="min-w-0">
-            <p className="text-[13px] font-semibold text-[#290044]">Reminders with the browser closed</p>
-            <p className="text-[12px] leading-snug text-[#645573]">
-              {armed
-                ? `Armed on ${devices.length} browser${devices.length === 1 ? '' : 's'} for your account. The browser wakes for the reminder and shows it as Nexora; no login, no open page. Your laptop still has to be on and online.`
-                : app.support === 'ok'
-                  ? 'Off. Once armed, the server sends the reminder to this laptop on its own — no login and no tab open at that moment.'
-                  : `Not available on this address. Open ${portalUrl} (a browser allows push only on localhost or https), then arm it here.`}
-            </p>
-            {app.support === 'ok' && !armed && (
-              <CastButton className="mt-2" tone="primary" busy={busy} onClick={arm}>
-                <MonitorSmartphone className="w-3.5 h-3.5" /> Arm reminders
-              </CastButton>
-            )}
-            {armed && (
-              <div className="mt-2 flex flex-wrap items-center gap-2">
-                <CastButton tone="primary" busy={testing} onClick={testPush}>
-                  <BellRing className="w-3.5 h-3.5" /> Send test reminder
-                </CastButton>
-                <CastButton busy={busy} onClick={disarm}>
-                  <XCircle className="w-3.5 h-3.5" /> Turn off on this browser
-                </CastButton>
-              </div>
-            )}
-          </div>
-        </div>
-
-        <div className="flex items-start gap-2.5">
           <Dot ok={desktop === true} warn={desktop === null} />
           <div className="min-w-0">
-            <p className="text-[13px] font-semibold text-[#290044]">Nexora desktop app</p>
+            <p className="text-[13px] font-semibold text-[#290044]">Nexora desktop app — this is what reminds you</p>
             <p className="text-[12px] leading-snug text-[#645573]">
               {desktop === true
-                ? 'Running on this laptop, so a reminder also appears as a Windows/macOS notification — including on the plain campus address, where the browser itself cannot deliver them.'
+                ? 'Running on this laptop. It works out your own classes from the campus server and pops a Windows notification 10 minutes before a lecture and again when it starts, with every Nexora window closed — this page only had to be open once, while you were signed in, to hand the app its session. Install it from its Desktop or Start-menu shortcut, and keep it in the tray.'
                 : desktop === false
-                  ? 'Not running on this laptop. IT can install NexoraSmartCastSetup.exe (Windows) or Nexora Smart Cast (Mac); it adds reminders that work on this campus address.'
+                  ? 'Not running on this laptop. Install it once below: it puts a Nexora Smart Cast icon on your Desktop, starts by itself when Windows starts, and reminds you before every class from then on — no browser window has to stay open. It needs this page open once, signed in, so it can pick up your session.'
                   : 'Checking this laptop…'}
             </p>
 
@@ -273,6 +140,19 @@ export const ReminderSetup: React.FC<Props> = ({ permission, onAskPermission, pu
                   It installs for you alone, needs no admin password, and can be removed from your own apps list.
                 </span>
               </div>
+            )}
+
+            {apps && apps.windows?.available && (
+              <p className="mt-2 text-[11px] leading-snug text-[#8A7A98]">
+                Your browser will warn you about the download — it says the file is “not commonly
+                downloaded”, because this installer is new and comes from a college address rather than
+                from the internet’s big app stores. Nothing is wrong with it. In that warning choose
+                <span className="font-semibold text-[#645573]"> Keep</span> (Chrome keeps it in your
+                Downloads folder), then run it, and if Windows shows a blue “protected your PC” screen
+                choose <span className="font-semibold text-[#645573]">More info</span> then{' '}
+                <span className="font-semibold text-[#645573]">Run anyway</span>. It installs for you
+                alone, so it never asks for an admin password.
+              </p>
             )}
 
             {apps && !apps.windows?.available && !apps.mac?.available && (
@@ -312,13 +192,6 @@ export const ReminderSetup: React.FC<Props> = ({ permission, onAskPermission, pu
             </p>
           </div>
         </div>
-
-        {note && (
-          <p className="flex items-start gap-2 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-[12px] leading-snug text-[#7A4B00]">
-            <ShieldAlert className="w-3.5 h-3.5 mt-0.5 shrink-0" />
-            {note}
-          </p>
-        )}
 
         <p className="flex items-start gap-2 text-[12px] leading-snug text-[#8A7A98]">
           <CheckCircle2 className="w-3.5 h-3.5 mt-0.5 shrink-0 text-emerald-600" />

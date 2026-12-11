@@ -142,6 +142,17 @@ export async function updateScreenApi(screen: ScreenDevice): Promise<void> {
   await request(`/screens/${encodeURIComponent(screen.id)}`, { method: 'PUT', body: screen });
 }
 
+/** Classroom numbers known to Smart Cast, with how many displays already sit in each room. */
+export interface ClassroomOption {
+  id: string;
+  name: string;
+  screenCount: number;
+}
+
+export async function getClassroomOptions(): Promise<ClassroomOption[]> {
+  return (await request('/screens/classrooms')).data || [];
+}
+
 export async function assignScreenPlaylistApi(screenId: string, assignedPlaylistId: string | null): Promise<void> {
   await request(`/screens/${encodeURIComponent(screenId)}/assign-playlist`, {
     method: 'PATCH',
@@ -438,6 +449,106 @@ export async function loginApi(
     return await request('/auth/login', { method: 'POST', body: { email, password } });
   } catch (err: any) {
     return { success: false, error: err?.message || 'Sign-in failed.' };
+  }
+}
+
+/* ───────────── FACULTY SET UP THEIR OWN ACCOUNT (before signing in) ─────────────
+   IT does not always have a teacher's e-mail address, so the accounts a timetable import makes
+   cannot always be handed over. The admin opens setup from User Management, and the teacher claims
+   the account that carries their own name: their own address, their own password. A short code in
+   front of it is the admin's choice; with none saved, any address on the allowed domain gets in.
+   Nothing here can create an account or reach anyone else's. */
+
+/** What the login screen is allowed to know before a teacher types anything. */
+export interface SetupStatus {
+  enabled: boolean;
+  requiresCode: boolean;
+  domain: string;
+}
+
+export async function getSetupStatusApi(): Promise<SetupStatus | null> {
+  try {
+    return (await request('/auth/setup/status')).data || null;
+  } catch {
+    return null;
+  }
+}
+
+export interface SetupAccount {
+  ref: string;
+  name: string;
+  department: string;
+  /** The address the sheet built for this name — usually not a real one, shown as a hint. */
+  suggestedEmail: string;
+}
+
+export async function setupLookupApi(
+  code: string
+): Promise<{ success: boolean; domain?: string; accounts?: SetupAccount[]; error?: string }> {
+  try {
+    return await request('/auth/setup/lookup', { method: 'POST', body: { code } });
+  } catch (err: any) {
+    return { success: false, error: err?.message || 'Could not open account setup.' };
+  }
+}
+
+export async function setupClaimApi(payload: {
+  ref: string;
+  code: string;
+  name: string;
+  email: string;
+  password: string;
+}): Promise<{ success: boolean; token?: string; user?: UserAccount; error?: string }> {
+  try {
+    return await request('/auth/setup/claim', { method: 'POST', body: payload });
+  } catch (err: any) {
+    return { success: false, error: err?.message || 'Could not set up the account.' };
+  }
+}
+
+export interface SetupAdminState {
+  enabled: boolean;
+  domain: string;
+  /** A code is already saved (it is stored hashed, so it cannot be shown again). */
+  configured: boolean;
+  /** Faculty accounts that have never signed in. */
+  waiting: number;
+  /** …of those, the ones a teacher can claim on the login screen right now. */
+  ready: number;
+}
+
+export async function getSetupAdminApi(): Promise<SetupAdminState | null> {
+  try {
+    return (await request('/auth/setup/admin')).data || null;
+  } catch {
+    return null;
+  }
+}
+
+export async function saveSetupAdminApi(payload: {
+  enabled: boolean;
+  /** A new code. Leave it out to keep the code already saved. */
+  code?: string;
+  domain?: string;
+  /** Take the saved code away, so setup needs nothing but an address on the allowed domain. */
+  clearCode?: boolean;
+}): Promise<{
+  success: boolean;
+  data?: { enabled: boolean; domain?: string; requiresCode?: boolean };
+  error?: string;
+}> {
+  try {
+    return await request('/auth/setup/admin', { method: 'PUT', body: payload });
+  } catch (err: any) {
+    return { success: false, error: err?.message || 'Could not save the setup code.' };
+  }
+}
+
+export async function enrollSetupAccountsApi(): Promise<{ success: boolean; count?: number; error?: string }> {
+  try {
+    return await request('/auth/setup/enroll', { method: 'POST', body: {} });
+  } catch (err: any) {
+    return { success: false, error: err?.message || 'Could not prepare those accounts.' };
   }
 }
 

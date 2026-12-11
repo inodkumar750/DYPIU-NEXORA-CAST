@@ -83,19 +83,28 @@ The lecture clock in `castCore.js` fires every channel for a lecture once, insid
    If the display is not connected the cue is stored and the cast log says so.
 2. **E-mail** — needs SMTP_HOST / SMTP_USER / SMTP_PASS / SMTP_FROM on the server. Until then the
    lecture records `reminder-email-skipped` with that reason; nothing pretends a mail went out.
-3. **Open Faculty Portal window** — a toast plus a desktop notification. Only works while a window
-   of the portal is open, which is the limit this setup exists to get past.
-4. **Installed app + real Web Push** (`server/services/castPush.js`, `public/nexora-sw.js`,
-   `public/faculty.webmanifest`, portal "Class reminders" card) — the server holds one VAPID
-   identity in `server/.vapid.json` (creating it on first use, never committed), the browser
-   subscribes once per device into `push_subscriptions`, and Chrome delivers the reminder itself
-   with no tab open. Honest limits: Chrome only allows install/push on `localhost` or `https`
-   (so `http://192.168.137.235:5000` reports *unsupported*; use `http://localhost:5000/?portal=1`
-   on that machine); the laptop must still be powered on and online; a subscription the browser
-   drops (404/410) is deleted and logged, and 5 send failures retire it. Without `web-push`
-   installed the reason is shown in the portal and logged as `reminder-push-skipped`. Once armed,
-   the card offers **Send test reminder** (`POST /casting/me/push-test`) which uses the same
-   delivery path and reports how many browsers Chrome actually reached.
+3. **Nexora desktop app** (`desktop/win`, `src/cast/desktopBridge.ts`) — the carrier for a faculty who
+   is not looking at a browser. The portal hands the app its own bearer session once per sign-in
+   (`POST 127.0.0.1:47811/register`, loopback only, origin-checked, stored DPAPI-encrypted in that
+   user's `%APPDATA%`, never in the exe / settings / logs / tray menu), after which `AlertPoller` asks
+   the same `GET /casting/me/alerts` every 30 s in teaching hours and turns what is new into a
+   notification — deduped on `lectureId-kind-nudge` and remembered across restarts. It stands down
+   while a portal window is beating, so no class notifies twice; a 401 clears the session and asks for
+   one sign-in. Installed per person from the portal's download; the installer always leaves a
+   **Nexora Smart Cast** Desktop and Start-menu shortcut (real icon compiled in, `/win32icon`) and
+   starts with Windows. The Mac menu bar app has the window but not this polling yet.
+4. **Open Faculty Portal window** — a toast plus an in-page desktop notification while it is open.
+   The old fifth route, *install this website as an app + Web Push* (`public/faculty.webmanifest`, the
+   runtime service-worker registration, `portalApp.ts`'s `enablePortalApp` / `promptInstall`, and the
+   "Reminders with the browser closed" card), is **retired**: browser install and push only work on
+   `localhost` or `https`, so on the plain campus address it offered nothing to the machines that
+   needed it, and where it did work it put a second Nexora icon on the desktop that did less than the
+   app above. `public/nexora-sw.js` is now a one-shot goodbye (unsubscribe, close its notifications,
+   unregister), `retirePortalApp()` runs on first page load to clear a leftover install, `index.html`
+   carries no manifest link so the browser stops offering the install, and the installer deletes a
+   leftover "Nexora Faculty Portal" shortcut. Server-side the `push_subscriptions` table,
+   `castPush.js` and `/casting/me/push-test` stay in place unused, so nothing already logged is lost
+   and the route could come back with a real certificate.
 
 ## 5b. Bulk timetable import + classroom auto-open (manual path unchanged)
 
@@ -126,9 +135,26 @@ re-validates it, so nothing from the browser is trusted as an id.
   overlaps inside the same sheet) / `error`. Clashes are saved only with `force` by Super/IT
   Administrator, and each override is written to `cast_logs`. Duplicate of an identical Active slot
   already in the DB is reported as `duplicate` and skipped.
+- **Re-uploading the same sheet never creates a second copy.** A row that matches a slot already in
+  the timetable (same faculty, same day, same start time) is matched, not added: exact repeats
+  (also same classroom, end time, subject) are `duplicate`; rows that differ — room, end time or
+  subject — are `update` ("would update a saved slot"), never a new slot. One sheet row may rewrite
+  one slot only (a second row for the same slot is reported, not applied), and an `update` row is
+  clash-checked again against everything except the slot it is about to rewrite.
+- Commit takes `mode`: `append` (default — add only what is new, `update` rows are skipped with the
+  reason "choose Replace with this sheet") or `replace` (the sheet wins its own classes: each match
+  rewrites the slot it matched in place with the same `UPDATE` + `syncSlotLectures` an admin edit
+  performs, so no class is ever inserted twice). The dialog asks which one to use only when the
+  check actually found rows already in the timetable, and every sheet starts on `append`.
+- Replace also offers `removeStale`, **off by default and only offered when the department AND the
+  semester are both known** (so the sheet is compared against its own pile only): the still-Active
+  slots of that department+semester the sheet no longer mentions are `cancelSlot`-ed — marked
+  Cancelled, never deleted, history and sent reminders kept — with the list shown before committing.
+  The directory of slots to match against is Active-only, so a replace cannot re-activate anything.
 - Committed rows become `timetable_entries` (weekly, Active) through the same insert path as the
   manual form, then `ensureDayLectures(today)` so today's lectures and their reminders exist at
-  once. Result: created / clashes-overridden / duplicates-skipped / errors, plus created accounts.
+  once. Result: mode / created / updated-in-place / refreshed-tags / cancelled /
+  clashes-overridden / duplicates-left-as-is / errors, plus created accounts, all also in `cast_logs`.
 
 **Classroom auto-open** (`castAutoOpenTv`, a settings flag, admin toggle on the Classroom Devices
 tab): the "class is starting now" cue already reaches the display from the lecture clock with the
@@ -161,18 +187,501 @@ reminder that shows when no browser window is open**.
 3. Listens on `http://127.0.0.1:47811/alert` (loopback only) for reminders handed over by the
    signed-in portal page, and shows them as a native notification: title + lecture text, click
    opens the portal. Origin must equal the configured campus origin, body capped at 600 chars.
-4. *Start with Windows / Login Item* on by default, togglable from the menu.
-5. No credentials, no tokens, nothing stored from the cast — the app never sees a password.
+4. **Reminds on its own** (Windows): the app asks `GET /casting/me/alerts` itself, with the session the
+   portal hands it (`POST /register` → `Session.cs`, DPAPI-encrypted per Windows account), every 30 s
+   between 06:00 and 21:00 and every 10 minutes outside them, trying last-answered → its own portal
+   address → `settings.json` → the address that handed over the session. New alerts only, keyed
+   `date|lectureId|kind|nudge` in `alerts-seen.txt` so a restart neither repeats the morning nor skips
+   the next; silent while a portal window is beating (that page notifies itself); a 401 clears the
+   session and asks for one sign-in. Tray menu shows *Class reminders: ready / waiting for a sign-in*.
+   Retired in its place: the old "reopen the portal when its beats stop" keep-alive and its
+   `"keepPortalOpen"` switch, since nothing needs the window open any more. `/beat` and
+   `portal-seen.txt` remain (double-notification guard, `/selftest`, `/beat-probe` which answers
+   without recording). Not implemented on macOS.
+5. *Start with Windows / Login Item* on by default, togglable from the menu, and a Desktop plus
+   Start-menu shortcut with the Nexora icon compiled in (`make-icon.ps1` → `/win32icon`).
+6. No password, ever, and nothing stored from the cast. The one credential it holds is the teacher's
+   own session token, handed by their own browser over loopback, readable only by their own Windows
+   account, cleared when the server says it expired — and it can only return that teacher's classes.
 
-**The web half** (`src/cast/desktopBridge.ts`, ~30 lines): after an alert fires in
-`facultyAlerts.ts` the portal also POSTs `{title, body}` to the loopback address, `mode:'no-cors'`,
-inside `try/catch`. If the desktop app is not installed the request fails silently and nothing
-about today's behaviour changes. A ping on load lets the portal say "Desktop app connected".
+**The web half** (`src/cast/desktopBridge.ts`): `registerWithDesktop()` POSTs `{token, serverUrl}` to
+the loopback `/register` (JSON, so it is origin-checked like the reminders) once a minute whenever the
+page holds a token it has not handed over yet; `notifyDesktop()` still POSTs `{title, body}` after an
+alert fires in `facultyAlerts.ts`, `mode:'no-cors'`, so a reminder also arrives while both are open;
+`startDesktopPresence()` does the matching 20 s `/beat` (both started from `main.tsx` only when
+`/health` answers, so a laptop without the app posts nothing). If the desktop app is not installed
+every request fails silently and nothing about the page's behaviour changes. A ping on load lets the
+portal say "Desktop app connected".
 
 **Honest limits, stated in the UI and in `desktop/README.md`:** the app cannot start the cast by
 itself (`getDisplayMedia` needs a person to pick the window); the macOS `.app` must be built on a
 Mac and, to open without Gatekeeper's "unidentified developer" warning, signed with an Apple
 Developer ID — otherwise faculty right-click → Open the first time.
+
+## 5c. Classroom assets with screen groups (classroom-number casting)
+
+Problem: one classroom often has several displays (e.g. A612 = projector + 2 TVs). Today a classroom
+(`cast_classrooms`) links exactly ONE screen and a cast session targets exactly ONE screen, so faculty
+must pick a single TV and the other screens in the room stay dark. Faculty should choose the
+**classroom number only** and every screen filed under it must receive the cast together.
+
+### 1. Concept — no new asset type
+The classroom list already exists (Smart Cast → Timetable → Classrooms: name, room key, typed or
+imported). We upgrade it from "one linked display" to "any number of displays": the screens a
+classroom contains are its group. Grouping is automatic by classroom — 3 screens added = a 3-screen
+group, 1 screen = plain single-screen cast. Same code path either way.
+
+### 2. Database — migration `016_classroom_screen_group` (additive)
+- New table `cast_classroom_screens (classroom_id VARCHAR(64), screen_id VARCHAR(64), PRIMARY KEY (classroom_id, screen_id))`,
+  FK-style checks in code like the existing group routes do.
+- Backfill: every existing `cast_classrooms.screen_id` is copied in, so current single-screen setups keep working untouched.
+- `cast_classrooms.screen_id` stays (kept in sync = first linked screen) because timetable joins
+  (`EFFECTIVE_SCREEN`, `cc.screen_id`) already use it; no join queries are rewritten.
+
+### 3. Server
+- `GET/POST/PATCH /casting/classrooms`: accept `screenIds: string[]` instead of one `screenId`.
+  A screen may sit in at most ONE classroom (clear message naming the other classroom). Only
+  registered, active displays accepted.
+- `POST /casting/faculty/sessions`: accepts `classroomId` (or the old `screenId`, unchanged). Resolves
+  the classroom to all its linked active displays, then applies today's per-screen checks
+  (casting on, WebRTC reported, not held by another faculty, screen online via signaling).
+  - ≥1 ready → creates ONE `cast_sessions` ROW PER SCREEN (same faculty + lecture, same batch id in
+    `cast_logs`), responds `{ sessions: [...], skipped: [{name, reason}] }`.
+  - 0 ready → 400 naming every screen and why (mirrors existing refusal wording).
+- Stop / status / cue routes work per screen unchanged (a batch stops by session ids; the client holds them all).
+- Lecture-start auto-open cue (`tv_cue_now`) and "waiting for faculty" card go to EVERY screen in the classroom, not just the first.
+
+### 4. Faculty laptop (src/cast/facultyCast.ts)
+- `start({ classroomId | screenId, ... })`: ONE screen-share prompt, ONE MediaStream, then one
+  RTCPeerConnection per target screen (WebRTC sendonly ×N). Phases aggregate: "live on 2 of 3 —
+  A612 TV-3 offline". A screen dropping mid-lecture does not disturb the others; End stops all.
+
+### 5. Faculty portal UI (FacultyPortalPage)
+- The display picker becomes a classroom picker when the lecture's classroom has linked screens:
+  option reads `A612 — 3 screens (2 ready)` with the screen names listed under it. Classrooms with
+  one screen and unlinked displays keep today's look. START CASTING disabled for the same reasons
+  as now, with the existing blocked-message style.
+
+### 6. Admin UI
+- Classrooms tab: each row gains "Screens in this classroom" (checkbox list of registered displays
+  grouped by building, same picker style as screen groups) and shows "3 screens · A612 TV-1, TV-2, TV-3".
+- Classroom device management (CastDevices): adds a Classroom column so an admin sees at a glance
+  which room each display serves.
+
+### 7. Edge cases
+- Classroom with no screens linked → lecture shows "no display registered in this classroom" (current behaviour).
+- Screen unlinked from a classroom while casting → that screen's session ends; siblings continue.
+- Deleting a classroom never deletes or frees nothing unexpected; its screens stay registered.
+- Timetable slots keep working (they point at the classroom, which now fans out); typed-text rooms unchanged.
+- Mixed online/offline at start: cast begins on ready screens, skipped ones are listed; joining late (TV reopens mid-lecture) picks up the still-live session like today.
+
+### 8. Acceptance checklist (this feature)
+- [ ] Admin files A612 TV-1/TV-2/TV-3 under classroom A612; device table shows all three under it.
+- [ ] A display cannot be filed under two classrooms; message names the clash.
+- [ ] Faculty picks "A612" once; all ready screens go live within seconds; portal says "live on 3 of 3".
+- [ ] With TV-3 offline: cast starts on 2, message names TV-3 as offline; no blocked start.
+- [ ] End casting stops every screen in the classroom with one click.
+- [ ] Single-screen classroom and unlinked display still cast exactly as before (regression).
+- [ ] Auto-open cue at class start appears on all screens of the classroom.
+
+Note: the "Cast to device" dialog in the reference screenshot does not exist anywhere in this
+codebase (searched src, dist and the sibling install) — this feature is built on the existing
+"Start casting" flow, not on that mock-up.
+
+## 5d. Classroom number picked while registering a screen (group forms by itself)
+
+Problem: after 5c existed, an admin could only file displays under a classroom from the Smart Cast
+Classrooms tab. The admin's flow is the other way round: registering the screen IS the moment they
+know which room it belongs to. So the classroom must be chosen in the Register / Edit Screen dialog,
+from a dropdown of every classroom number that already exists, and picking the number must put the
+display into that room's group by itself — whether the room holds 1 display or 3.
+
+### 1. Where the link lives
+No new column on `screens`: the classroom↔screen link stays the authority it already is, in
+`cast_classroom_screens` (+ `cast_classrooms`). The name is *joined into* the screen list by the
+serializer, so `ScreenDevice.classroom` is read-only on the client and no migration is needed.
+
+### 2. Server
+- `classroomOptions()` in `services/castClassrooms.js` → `{ id, name, screenCount }` per room, by name.
+- `GET /screens/classrooms` behind the screens menu (the classroom CRUD lives behind `canManage`, so
+  the Screens UI needs its own read route).
+- `assignScreenClassroom(screenId, name, actor)`: 404 if the screen is unknown; removes the display
+  from every room it was in (so re-filing MOVES it, roommates untouched), find-or-creates the room
+  (`source:'manual'`), inserts, refreshes the legacy `screen_id` mirror, writes one `cast_logs`
+  entry. Early-returns when the classroom is unchanged, so ordinary screen saves log nothing.
+  Empty/blank name = take the display out of any room ("not grouped").
+- `POST /screens` and `PUT /screens/:id` accept `classroom` in the body and call it after the row is
+  written; `PUT` no longer rejects a body that carries only `classroom`.
+
+### 3. Screen Management UI
+- Register Screen and Edit Screen gain a **Classroom** field (directly under Screen Name, in a tinted
+  box so it is the first thing in the dialog): a dropdown of
+  every classroom number with its live count (`A612 · 3 screens`), a first option
+  "— Not grouped (corridor / reception display) —", a last option "+ Type a new classroom number…"
+  that reveals a mono text box, and (edit only) the screen's own number if it is somehow not in the
+  list. Normalising matches `A-612` / `A.612` to `A612`, so a number typed here joins the timetable's
+  room instead of duplicating it.
+- Hint under the field tells the truth about the cast: "Only display in A612, so a cast to A612
+  reaches this screen alone" vs "A612 holds 3 displays — this one joins them, and a cast to A612
+  reaches all of them".
+- The Classrooms dialog (Smart Cast → Classrooms) gives every room three tick-boxes —
+  **Projector / L-TV / R-TV** — instead of a list of other rooms' screen names. Ticking a role registers
+  that display for the room (id `A612-PROJ` / `A612-LTV` / `A612-RTV`, name "A612 Projector" etc.,
+  device type Projector / Smart TV, filed under that classroom number) so a cast to `A612` reaches exactly
+  the ticked ones; the hardware can come later, the record is already in place and appears in Screen
+  Management. Unticking a display that has never reported in deletes it again; one that has been Online
+  is real hardware, so it is only taken out of the room and stays under Screen Management. A second list,
+  "Or file a display that is already registered", still ticks any existing display into the room (a display
+  already in another room is greyed with "in <that room>").
+- In the Add/Edit slot dialog the classroom dropdown is the **only** choice: the old second field
+  "Classroom display (optional)" is gone. Under the dropdown a read-only line "Displays this slot casts
+  to" names the room's ticked displays (or says none are ticked yet, so the slot only sends reminders),
+  and the dropdown options carry their count ("306 — 3 displays"). A slot stores the classroom number and
+  no display id, so ticking or unticking Projector / L-TV / R-TV later changes what an **existing** slot
+  reaches without editing the slot. An older slot that still points at one display keeps working until its
+  classroom is re-picked, which converts it to room-driven.
+- Saving with a new number typed and left blank is refused with a one-line message, not a silent no-op.
+- The device table gains a **Classroom** column (mono chip, or "not grouped"), and the existing search
+  box also matches classroom numbers — typing A612 lists that room's displays.
+
+### 4. Acceptance checklist (this feature)
+- [ ] Register Screen's Classroom dropdown lists every classroom number with its screen count.
+- [ ] Choosing an existing number files the display there automatically — no other screen, no other
+      tab involved; the table row shows the chip straight after save.
+- [ ] A room with 1 display and a room with 3 both group correctly; the hint says "reaches this
+      screen alone" for the first and "reaches all of them" for the second.
+- [ ] "+ Type a new classroom number…" creates the room on save and the number appears in the
+      dropdown afterwards (and in the Classrooms tab).
+- [ ] Re-filing a display from A612 to B701 moves it (A612 keeps its other displays); choosing
+      "Not grouped" removes it from its room.
+- [ ] Editing a screen for an unrelated reason (name, building) leaves its classroom untouched and
+      writes no classroom log entry.
+
+## 5e. A names-only timetable sheet fills the Faculty list by itself
+
+The college timetable lists faculty by **name** and has no e-mail column. Until now an upload could
+only match an existing account, so a names-only sheet imported nothing and the Faculty list stayed
+empty (the "Add faculty" form is the one-off / emergency path, not the way the list gets built).
+
+### 1. Rule
+A row whose faculty cannot be found is matched, in this order, and only then created:
+1. e-mail column (when the sheet has one) → exact account e-mail;
+2. Faculty ID column → `faculty_profiles.faculty_id`;
+3. name → one and only one account name after squashing (spaces/dots/case ignored);
+4. **address built from the name** at the domain the admin typed in the import dialog → an existing
+   account with that address and a name that agrees is used (so an import never duplicates a login);
+5. otherwise the row is a `newfaculty` row and commit creates the account.
+Nothing is invented by the server: the address is built from the sheet's own name text plus the
+**domain the admin supplies** (`dypiu.ac.in`, or a full address — only its domain part is used), and
+the dialog says in words that the address was built from the name and must be confirmed with that
+faculty member. No domain typed, or a domain that is not a valid host name → the row is reported
+with exactly that instruction, never a silent guess.
+
+### 2. Address from a name
+Titles are dropped (`Dr`, `Prof`, `Professor`, `Mr`, `Mrs`, `Ms`, `Smt`, `Shri`, `Er`), the rest is
+lower-cased, any run of non-letters/digits becomes a single `.` and leading/trailing dots are
+trimmed: `Dr. R.  Patell` → `r.patell@dypiu.ac.in`, `Vinodkumar Jain` →
+`vinodkumar.jain@dypiu.ac.in`. Two *different* names on the same sheet that would collapse to one
+address make both rows an error asking for the e-mail column; an address that already belongs to a
+differently-named account is an error too. The address is not stored anywhere except as the new
+account's login e-mail (which the admin can edit later under Users).
+
+### 3. Data flow (unchanged after that point)
+`createFacultyAccount()` → `users` row (role `Faculty`, menus `["faculty"]`, status `Active`,
+`password_hash` of a one-time `Nx-…` password, `last_login 'Pending first login'`) + a
+`faculty_profiles` row (`can_cast = 1`) → the slot is inserted with that `faculty_user_id` →
+`ensureDayLectures(today)` materialises the lectures and stamps their reminders, so each faculty
+member's classes reach their own desktop-app notification and e-mail, and the classroom display cue
+for the rooms that have a display. Created accounts appear in the Faculty tab, in the Add-slot
+Faculty dropdown and in the faculty filter as soon as the dialog reloads.
+
+### 4. Import dialog
+Under the "create accounts…" tick, one extra field: **Faculty e-mail domain** (optional, remembered
+only for this upload, never written to settings). Result report already lists every new account with
+its address and its one-time password; rows whose address was built from the name are marked
+"built from name" in the preview so the admin sees which logins the sheet invented.
+
+### 5. Edge cases
+- Sheet has no usable header row (a Day × period *grid*, merged cells, a title block): the error
+  names the missing columns and points at the blank template — the grid layout is not guessed.
+- Names-only sheet, tick unticked → every unknown name is an `error` row saying to tick it or add
+  the e-mail column (behaviour as before).
+- Two accounts with the same name → still an error asking for the e-mail column (never pick one).
+- A sheet name that already has an account → that account is used, no new login, no password reset.
+- The temp password is generated per account, shown once in the result and stored only hashed.
+
+### 6. Acceptance checklist (this feature)
+- [ ] A sheet with Day/Subject/Class/Faculty name/Classroom/Start/End and **no** e-mail column
+      previews every row as "New faculty" once a domain is typed, and imports.
+- [ ] A sheet name that matches an existing account (or its built address) reuses that account — no
+      duplicate login, no password shown.
+- [ ] Without a domain, such rows are reported as "cannot use" with the instruction to type the
+      domain or add the e-mail column; nothing else in the sheet changes.
+- [ ] Two different names that would collapse to one address are both reported, not imported.
+- [ ] The result lists each new account (name, address, one-time password) and the Faculty tab /
+      Add-slot Faculty dropdown show them after the dialog closes.
+- [ ] Each new faculty member's classes appear in their own Faculty Portal / desktop-app
+      notifications with the subject, time and classroom number from the sheet.
+
+### 7. A Classroom column that names a registered classroom (added with 5c/5d)
+
+The Classroom column is matched in this order, exactly like the manual Add-slot dialog:
+
+1. a room in the Smart Cast → Classrooms list (`cast_classrooms`, matched on `room_key`, i.e.
+   lowercase with spaces/`-`/`_`/`.` stripped, so `406`, `Block-A 406` and `blocka406` agree);
+2. a display name or a display location;
+3. a loose token match against the displays (only when it is unambiguous).
+
+- Case 1 is answered by the **classroom itself**: the saved slot keeps the room number with
+  `screen_id` NULL and `room_label` = the classroom, so the lecture reaches every display ticked for
+  that room (projector, L-TV, R-TV) and follows the room if its displays change later. The importer
+  never picks one display out of a classroom, and it never rewrites a registered classroom.
+- Preview shows the count "**in classrooms with displays**" plus a per-row note naming the room and
+  how many displays are ticked ("…so the lecture reaches all of them"; with 0 ticked: "…the TV joins
+  later and the faculty reminders go out from now"). The result repeats the count.
+- Only a room that is *not* in the classroom list is saved as typed (and registered as a new
+  classroom when it is clean), counted as `typedRooms`.
+- Every rejection in this file (bad e-mail domain, missing columns, empty sheet) is raised with the
+  shared `badRequest()` from `server/utils/http.js` so it carries `expose` — the dialog shows the
+  real sentence, not "Request failed."
+
+- [ ] A sheet whose Classroom column says `406` (a classroom with 3 ticked displays) previews
+      `in classrooms with displays = 3` and no "displays look similar, none was attached" note.
+- [ ] After commit, `timetable_entries` for those rows have `screen_id` NULL and the room number in
+      `room_label`; Start Casting from the faculty laptop lights all 3 displays.
+- [ ] Typing `not a domain` in "Faculty e-mail domain" shows the sentence naming the bad domain.
+
+### 8. Excel workbooks (`.xlsx`, `.xls`, `.xlsm`, `.ods`)
+
+- Read with SheetJS; `.csv`/`.tsv`/`.txt` use the built delimited parser. Cap 25 MB per upload,
+  4000 rows per tab.
+- **Tab chosen, not assumed:** the first tab whose rows contain a header row is used (a cover page,
+  a legend or a staff list in tab 1 is skipped). If no tab looks like a timetable, tab 1 is reported
+  so the message can name the missing columns. The preview line shows the tab actually used
+  (`TIME TABLE · 4 rows`) — check it before committing.
+- The header row may sit anywhere in the first 12 rows, so a title/department block above the table
+  is fine; column names are matched loosely (`Faculty Name`, `Faculty`, `Subject / Paper`,
+  `Class / Division`, `Room No.`, `Start`, `End Time` …).
+- Real Excel time cells (a fraction of a day), a hand-typed `9.30`, `9 AM`, `09:00:00`, `1630` and a
+  full date+time serial all parse to `HH:MM`. Days accept `Monday`, `Mon`, `M`, `1`, `7`→Sunday.
+- The Classroom cell is matched on its room token, so `406`, `Room No. 406` and `CS Block - 406` are
+  the same classroom; two different rooms in one cell are never guessed.
+- A *grid* sheet — days down the rows, periods across the columns, merged cells — is converted to one
+  row per lecture before it is read (§9). Nothing else is guessed.
+- [ ] A workbook whose timetable is in a later tab previews with that tab named and no missing-column error.
+
+### 9. Grid timetables (days down the side, periods across the top)
+
+The college's own sheets are drawn this way (`CET-SEM-1-IT-TIMETABLE.xlsx`: a `CET` grid tab plus a
+`Class Allotment` tab), so the importer converts them instead of rejecting them.
+
+- **Which tab.** A tab is accepted as a timetable only when it has *every* column a slot needs
+  (Day, Subject, Faculty, Start, End). A tab with some of them — `Class Allotment` has Subject,
+  Faculty and Room but no Day — is kept only as a fallback so the error message can name what is
+  missing; a detected grid tab wins over it. Same rule for CSV: try columns, then grid.
+- **Finding the shape.** Somewhere in the first rows there must be a period-header row: 2+ short
+  cells like `I`, `II`, `Period 3`, `P4`, and one of the cells holds a lunch/break word (ignored as a
+  period). The row under it (or the same row) usually holds the period times; if not, the times come
+  from wherever they appear under those headings.
+- **Only a real grid counts as a header.** A candidate is accepted when day names begin within four
+  rows below it *and* the cells under those columns hold lecture text — so a block of numbers higher
+  up the sheet (attendance columns `1 2 3 4 5 6` of marks, a code table) is not mistaken for the
+  period header, which is what hid the real grid below it. A day row starts only at a written day
+  name, never at a bare number.
+- **Which row gives the times.** The row of `I, II, III …` headings is preferred over a row that
+  merely holds times, because merged headings push the times one column sideways: when the times do
+  not line up under their own heading but the row holds exactly one time per period, the times are
+  paired with the periods in the order they are written. Otherwise the columns are trusted, and if
+  neither works the sheet is rejected with the reason instead of importing wrong times.
+- **Day rows.** A row whose first cell is a day (`Monday`, `Mon`, `M`, `1`–`7`) starts a block;
+  everything until the next day row (or a legend row, capped at 12 rows) belongs to that day. Merged
+  day cells and a day name repeated on several rows both work.
+- **Reading a box.** Each period cell is one lecture. Its lines are classified: a line with a time
+  range is the time, a line with a room token is the classroom, a line with an honourific or initials
+  (`Prof.`, `Dr.`, `Faculty:`, `A.B. Kulkarni`) is the faculty, the remaining longest line is the
+  subject. A cell with no lecture in it (LIBRARY, LUNCH, HOLIDAY, empty) is skipped.
+- **Times.** Period times come from the sheet (`9:00 - 9:50`, `0900-0950`, Excel fractions); a time
+  written inside the box wins. Afternoon periods whose header only says `VI` are lifted to after the
+  lunch break using the order of the columns, so period VI is 14:00 and not 06:00.
+- **Rooms.** A classroom is used only when it is written in the box itself. A block name in front of
+  the number belongs to it (`SBC 905` stays `SBC 905`, not `905`). The subject→room legend and the
+  `Class Allotment` tab are deliberately *not* used: with no Day column they cannot say which slot a
+  room belongs to, and a wrong room sends the cast to the wrong TV. No room in the box → the row
+  shows "no classroom" and the admin can fix it in the preview.
+- **The preview says how it read the sheet:** `Grid timetable: days down the side, periods across the
+  top. 14 lecture cells read from the "CET" tab — check each row below before saving.`
+  (`layout: 'grid'` in the API response, `'columns'` for a normal table.)
+- [ ] `CET-SEM-1-IT-TIMETABLE.xlsx` previews 200 with `layout=grid`, rows named per day, and a room
+      only where the box wrote one.
+- [ ] A long-format sheet still reads as before (`layout=columns`, "Read from row N: …").
+
+## 5f. Department × semester uploads, and filters by both
+
+The college keeps one timetable sheet per **department per semester** (e.g. BBA Sem 1 … Sem 6, then
+CET Sem 1 … Sem 6, each with its own faculty). One upload must land tagged with its own department and
+semester, so many sheets can be uploaded over the term without mixing up, and every Smart Cast section
+can be narrowed to one department and/or one semester.
+
+### 1. Where the values come from (in this order, per sheet)
+
+| value | source |
+| --- | --- |
+| Department | the upload dialog's **Department** choice (applies to every row of that file) → else the sheet's own `Department` column per row → else blank |
+| Semester | the upload dialog's **Semester** choice → else detected per row from `Class/Section` text, then `Notes`, then `Subject`, then the sheet tab name, then title rows above the header → else blank |
+
+Dialog defaults are **"From the sheet"** and **"Detect from the sheet"**, so a sheet that already
+carries its department/semester needs nothing typed. An explicit pick in the dialog wins over the
+sheet (that is how a sheet without those columns is tagged correctly). Both choices are echoed back in
+the preview and in the result ("Tagged as: BBA · Semester 1") so the admin sees what was applied.
+
+### 2. Normalising a semester
+`SEM-1`, `Sem 1`, `Semester I`, `I`, `1st`, `1-IT` all normalise to **`Semester 1`** (Arabic digits,
+`Semester` prefix, canonical form stored in the DB, values up to 8). Text that is not a semester
+stays as the sheet wrote it (≤ 40 chars) rather than being dropped. When some rows of a sheet carry a
+semester and others do not, the blanks take the sheet's majority value.
+
+### 3. Duplicate check
+A row is "already in the timetable" only when day, time, subject, faculty, room **and semester** all
+match, so uploading the Sem-2 sheet of the same subject/room does not get silently skipped.
+
+### 4. Server
+- migration `017_timetable_semester`: `timetable_entries.semester VARCHAR(40) NOT NULL DEFAULT ''`.
+- `GET /timetable` accepts `?department=` and `?semester=` (exact match, blank = all).
+- new `GET /timetable/facets` → `{ departments: [{value, slots}], semesters: [{value, slots}] }`, for
+  the filter dropdowns and the counts beside them.
+- `POST /timetable/import/preview|commit` accept `department` and `semester` form fields; both are
+  re-checked on commit (commit re-analyses with the same options, so preview and commit cannot differ).
+- Manual Add/Edit slot and the sheet rows carry the same `semester` field; a manual slot with no
+  semester is still visible under every semester filter only when the filter is blank.
+
+### 5. Frontend
+- **Import dialog**: two selectors — Department (existing departments + "+ Type a new department…",
+  same pattern as the classroom field) and Semester (Detect / Semester 1 … Semester 8). Changing
+  either clears the stale preview, exactly like the account-creation tick. Preview table gains a
+  **Class/Sem** column so the tags on each row are visible before commit.
+- **Timetable tab**: Department and Semester dropdowns beside the existing classroom and faculty
+  filters, applied to Weekly / By Day / By Faculty and the Classrooms panel.
+- **Faculty tab**: Department filter (a teacher can appear in several semesters, so semester is not a
+  faculty filter).
+- Both remember the last pick while the page is open; blank = everything.
+
+### 6. Acceptance checklist (this feature)
+- [ ] The BBA Sem-1 sheet (which writes `BBA` and `BBA SEM-1 - Div-A`) previews with department `BBA`
+      and semester `Semester 1` detected, with nothing typed.
+- [ ] Choosing Department `CET` / Semester 3 in the dialog re-tags every row of the next preview.
+- [ ] Uploading the same subject/room/faculty in Semester 2 is **not** reported as a duplicate of
+      Semester 1; the same row twice in Semester 1 still is.
+- [ ] Uploading the same sheet a second time asks what to do ("N of M rows are already in the
+      timetable"); with **Add only what is new** the timetable is byte-for-byte unchanged, with
+      **Replace with this sheet** each matched slot is updated where it stands and no class appears
+      twice in the Timetable tab — however many times the same file is uploaded.
+- [ ] An edited sheet (changed room / end time / subject) uploaded in Replace mode updates that slot
+      in place instead of adding a second copy, and today's lectures for it follow the new details.
+- [ ] "Also cancel the slots this sheet does not mention" is unticked by default, greyed out unless
+      both Department and Semester are known, lists exactly what it will cancel, and leaves the
+      cancelled slots visible as Cancelled (history kept).
+- [ ] The Timetable tab filters by department, by semester, and by both together; clearing them shows
+      everything again; the Classrooms panel counts follow the filter.
+- [ ] The Faculty tab filters by department.
+- [ ] A manually added slot with a semester appears under that semester's filter; the existing
+      Weekly / By Day / By Faculty views and the classroom filter are otherwise unchanged.
+
+## 5g. Faculty set up their own account (IT never needs their e-mail address)
+
+**The problem.** A timetable sheet usually has names only. The import can build a Faculty account from
+a name, but then the login name is an e-mail nobody owns (`r.patell@<domain>`), and the temporary
+password is shown once in the import panel with no mail server to send it through. So the accounts
+exist and nobody can open them.
+
+**The answer.** Keep the accounts the import made — do not let strangers create new ones — and let the
+owner *claim* their own account on the Faculty Portal login screen, before signing in. The admin may
+put a setup code in front of it (spoken once, or pasted into the staff group); with no code saved the
+claim needs nothing but an address on the allowed domain. Either way no e-mail address is needed from
+IT: the faculty member types their own address and their own password.
+
+**Two roles, one screen.**
+
+*Admin (User Management → card "Faculty account setup"):*
+1. **Setup code (optional)** — typed or generated (8 characters, letters and digits, no look-alikes),
+   and **Allowed e-mail domain** (what comes after `@`). Both live in `university_settings.settings_json`
+   under `accountSetup` as `{ enabled, codeHash, domain, updatedAt }`. The code is stored as a SHA-256
+   hash, never in plain text, and only ever shown in the box the admin typed it into. An empty box on
+   save **keeps** the stored hash (so changing only the domain does not need the code again); removing
+   it takes the explicit `clearCode` flag from the card's "Remove the code" action, and setup then
+   needs no code — the domain is the only gate, which is what the college asked for its ten teachers.
+2. **Off by default.** Nothing is reachable on the login screen until the admin switches it on, so a
+   campus console sitting on an open LAN answers 403 "Account setup is not open right now." The login
+   page asks `GET /auth/setup/status` (`{ enabled, requiresCode, domain }`, public, rate limited, no
+   names or counts in it) and does not draw the "No password yet?" link at all while `enabled` is
+   false — before this the link was always there and led to a form the server refused.
+3. **Make ready accounts** — a button that takes every Faculty account that has never signed in
+   (`last_login = 'Pending first login'`, not Suspended, currently Active) and puts it in
+   `status = 'Invited'` with a password hash nothing can match. `Invited` is the state the server
+   already understands (first successful login activates it), so the temporary password stops working
+   and the code is the only way in. If a faculty member never claims it, the admin can still set a
+   password by hand in the Edit User dialog — no dead end.
+   *That hash has to look like a normal one* (`scrypt:` + random hex, of bytes that are never stored):
+   the server checks every account's hash at start-up and hands out a fresh temporary password to any
+   that look broken, so a plain marker word would be quietly repaired away at the next restart and put
+   a working password back on every account just made claimable. Found in testing, not on paper.
+
+**Faculty (login page, `?portal=1` or the Faculty Portal window).** A line under Sign In:
+*Not signed up yet? Set up your account.* Three steps in the same white panel, same
+`#EBF1FC / rounded-xl` fields, same rose error box — no new look:
+1. **Setup code** (only when the admin saved one) → `POST /auth/setup/lookup` → the unclaimed
+   accounts, as cards showing *name, department and the address the sheet built* (the hint, so a
+   person with two Dr. Patells can tell them apart). The card is picked, not typed. **With no code
+   saved there is no box and no Continue**: the same list is asked for as this screen opens, so the
+   teacher sees their own name instead of a question they cannot answer.
+2. **Their own e-mail + password twice**, plus the name corrected if the sheet had it wrong.
+3. **Done** → `POST /auth/setup/claim` → the server answers with a session token, so the portal opens
+   straight away; no second sign-in.
+
+**Server rules (public routes live in `server/routes/auth.js`).**
+- `POST /auth/setup/lookup` and `POST /auth/setup/claim` are public, and each is behind its own
+  `createLimiter` (10 and 8 per IP per 15 minutes) separate from the login limiters, so trying codes
+  cannot lock a real account out of logging in — and a wrong code cannot be spammed.
+- Code compared hash-to-hash with `crypto.timingSafeEqual`; a wrong code gives one message
+  ("That setup code is not known.") that does not say whether an account exists. `codeAccepted()` is
+  the single place this is decided: with no hash stored it accepts an empty code, and every other
+  guard (enabled, domain, `Faculty` + `Invited` + not Suspended, password length, duplicate address)
+  stays exactly as strict — dropping the code does not weaken what a claim can reach.
+- A claim can only ever change an account that is **role `Faculty`, status `Invited`, not Suspended**
+  and not already claimed. It cannot create an account, cannot change role or menus, cannot touch an
+  Active or Suspended account, and cannot move the `users` row of anybody who already logs in.
+- The e-mail must be well-formed, below 150 characters, end in the allowed domain, and not belong to
+  any other account (checked before the update; the update is one statement keyed on the id).
+- Password goes through the same `hashPassword` / `MIN_PASSWORD_LENGTH` (8) as everywhere else.
+- Both steps write an audit line (`Faculty account set up by its owner`), and the claim signs a normal
+  session token with the *new* e-mail, so the browser ends up logged in as that account.
+- Nothing about a cast, a screen or console data is readable on these routes.
+
+**Colours / typography:** unchanged — `#131E3A` brand panel, amber `#F59E0B` accent, `#EBF1FC` fields,
+`#0F172A` submit, 13–14px body. The admin card uses the existing `CastCard`/table look of that page.
+
+**Edge cases.** Code reused by ten faculty: allowed (it is a batch code, the account itself is the
+limit). Two people claim the same account: the second gets "That account has already been set up."
+A claim with an address already in the console: refused, saying so. Admin changes the code later: the
+old code stops working for accounts still unclaimed. Someone closes the laptop mid-claim: nothing was
+changed until the last step, so they start again. The login page's own error path ("Cannot connect to
+NEXORA backend server") is untouched.
+
+**Acceptance.**
+- [ ] With setup off, `/auth/setup/lookup` answers 403 and the login page shows no setup link.
+- [ ] `Make ready accounts` moves the never-signed-in Faculty accounts to Invited and their old
+      temporary password no longer logs in.
+- [ ] A valid code lists only Faculty + Invited accounts by name/department/built address — never an
+      administrator, never an already-claimed account.
+- [ ] A claim with the right code sets the real e-mail and the faculty's own password, opens the
+      portal immediately, and User Management shows that account Active with the new address.
+- [ ] The same claim rejected for: wrong code, an address outside the allowed domain, an address
+      already in use, a short password, and an account already claimed.
+- [ ] Ten claims with one code all work; an eleventh attempt on a claimed account is refused.
+- [ ] With the code removed, `/auth/setup/status` says `requiresCode: false`, the login link says
+      "…with your college e-mail address", and the name list opens with no box to type in.
+- [ ] With no code, a claim is still rejected for an address outside the allowed domain, an address
+      already in use, a short password, and an account that is not Faculty + Invited.
+- [ ] Nothing about a cast, a screen or console data is readable on these routes.
 
 ## 6. Acceptance checklist
 1. Build + `tsc --noEmit` clean; existing signage features unchanged.
@@ -193,3 +702,183 @@ Developer ID — otherwise faculty right-click → Open the first time.
 12. `NexoraSmartCast.exe /selftest` starts the loopback listener, delivers one test reminder to
     itself and prints OK (proves the reminder path with no browser open).
 13. With the app closed, the portal behaves exactly as before (no errors, no waiting, no new UI).
+14. With the app running and the portal open, `/selftest` prints `portal : a portal window answered N
+    seconds ago`; closing the portal window during teaching hours brings it back within about 5
+    minutes with one explanatory notification, and *Keep reminders on* off stops that.
+    *(Compiled; not yet exercised with a signed-in portal on a real laptop.)*
+
+---
+
+# Server-routed cast media (fallback path when the direct laptop→TV path is blocked)
+
+## 1. Why this exists
+On the campus network the classroom TVs and the faculty laptops sit on **different subnets**
+(measured: TV `10.120.0.232`, laptop/server `10.40.42.254`, one router hop between them). The
+signalling socket works both ways, so the cast starts, the TV answers, the laptop says "ON AIR" —
+but the WebRTC *media* never connects: STUN gives each side only private addresses, Chrome hides its
+own addresses behind mDNS names the other subnet cannot resolve, and the router drops unsolicited
+inbound UDP to the laptop. The TV's own receiver writes `receiver opened a new path` into the
+session log each time its peer connection reports `failed`.
+
+The fix is a relay: both the laptop and the TV already hold an **outbound** WebSocket to the server,
+and outbound traffic is never blocked. So when the direct picture fails, the laptop encodes it and
+sends it to the server on that socket, and the server forwards it to the TV. Same effect as a TURN
+server, no new software, no firewall change, and it keeps working when the server later moves to the
+VPS. Cost: about 1–2 seconds of delay and more load on the server, which is why the direct path is
+always tried first.
+
+## 2. Behaviour
+* Direct WebRTC stays the preferred path. The relay starts only when a display has not said "the
+  picture is on the wall" within the normal confirmation window, or reports failure.
+* As soon as a real WebRTC video frame arrives on a display that was relaying, the relay for that
+  display stops. The TV shows whichever path delivered a frame first.
+* The faculty card says which route is in use: *"Relaying through the server — the classroom is on a
+  different network, so the picture goes via the server (about a second delay)."*
+* No chunk is ever queued on the server. Video that is two seconds old is worse than a blank screen,
+  so a chunk for a display that is not there is dropped, and the display is nudged to ask for a fresh
+  start (`relay-sync`) when it reappears — the laptop then restarts its recorder, which begins with a
+  new keyframe.
+* Stop casting / a closed socket / a finished session tears the recorder down. Nothing keeps
+  recording the laptop's screen after the lecture ends.
+* If the TV's browser cannot play streamed video (`MediaSource` missing — an old webOS), it says so
+  honestly instead of showing a spinner forever.
+
+## 3. Wire format
+Binary frames on the existing `/ws/cast` socket, no new endpoint, no new port:
+
+```
+byte 0        0xC5  (cast media)
+bytes 1..2    uint16 big-endian — length of the JSON header
+bytes 3..     header  {"s": sessionId, "k": "init" | "chunk", "m": mimeType }   (init only)
+rest          the recorder's media bytes
+```
+
+Server rules for a media frame: the sender must be the faculty who owns that session (the same
+membership check as `relaySignal`), the session must still be alive, and there must be a receiver
+socket attached to it. Anything else is dropped without a reply. Frame size cap raised from 256 KB to
+2 MB so a chunk is not refused.
+
+## 4. Acceptance checklist
+1. `tsc --noEmit` and `vite build` clean.
+2. On the same Wi-Fi (laptop and TV on one subnet) the cast still goes by WebRTC and nothing changes.
+3. Across the subnets (the 355 room as it is now) the picture reaches the TV within about 15 s of
+   START CASTING, with the faculty card naming the server route.
+4. Audio travels with the picture when the faculty allowed audio.
+5. Stop casting ends the recorder within a second; the server's CPU for that session drops to nothing.
+6. The TV restarting mid-cast (or its socket dropping) resumes the picture without the faculty
+   touching anything.
+7. A faculty socket sending a media frame for a session it does not own moves no bytes.
+
+---
+
+# Pair a display by the code on its screen
+
+## 1. What this is for
+A TV that has just been switched on (or freshly installed) shows a six-character code and nothing else.
+Until now the only place that code could be typed was the CMS **Screens → Pair a TV** dialog, which a
+faculty member has no access to — so a brand-new display sat on its code screen while the teacher was
+told to "type the screen id manually". Now the same code can be entered in the **Faculty Portal** cast
+card, which adopts the display on the spot: it registers the screen, switches casting on for it, files
+it under the teacher's own classroom and selects it, so START CASTING works immediately afterwards.
+IT keeps the CMS route; both routes use the same code, the same table and one shared adoption function.
+
+Users: a faculty member standing in the room with the TV showing its code; an IT administrator using
+the CMS as before.
+
+## 2. The two screens and how they relate
+**TV (existing `TvPairingPage`)** — keeps exactly what it has: logo, "Pair this display", the code at
+88 px, the countdown. What changes is the copy under it: instead of "open the NEXORA CMS → Screens →
+Pair a TV → Adopt TV" (which a teacher cannot open), it gives the three-step guide, the same order a
+person actually follows:
+
+1. **Install** — nothing to install on the TV; the Nexora player is already running.
+2. **Check the network** — the laptop must be on the same Wi-Fi network as this display.
+3. **Enter this code** — on the laptop, open the Faculty Portal → Class casting → "Pair a display",
+   and type the six characters above.
+
+The TV cannot know its own room number or Wi-Fi name before it is paired, so it shows none — what it
+does show, in the same order the portal lists them, is the code, the countdown and the three steps.
+Which of several TVs is which is settled by the code itself: the card on the laptop answers with the
+name it gave the display, and that name is the pairing message the teacher sees.
+
+**Faculty Portal cast card** — the Classroom block keeps its picker at the top, unchanged. Under the
+picker, one compact row of about 2 / 3 + 1 / 3 on desktop (stacked below 600 px, never side by side at
+narrow widths):
+
+- left: the existing `<select>` "Choose a classroom…" with its two option groups;
+- right: a small outlined box **"Pair a display"** holding a 6-character input (upper case forced,
+  anything that is not a letter or a digit dropped, `maxlength="7"` so the space the TV shows between the
+  two halves can be typed and is simply ignored, wide letter-spacing so it reads like the TV's code) and a
+  **PAIR** button;
+- under the row, the three-step guide in one short numbered line list, in `12px` muted text, shown only
+  while nothing is paired.
+
+The paired display then appears as the existing display card (name, live/offline pill, readiness line)
+and is selected in the picker, so nothing else in the card had to change: START CASTING already accepts
+a `screenId`.
+
+## 3. Colours and type
+No new colours. `#290044` heading/label text, `#500071` → `#8A2A78` button, `#F0E6F5` card fill,
+`#EEE3B0` focus/gold accent, `#E6E0EC` input border, `#8A7A98` muted copy; TV screen stays `#0F051D`
+with `#EEE3B0` code. Typography unchanged (existing heading + body fonts); the code input is
+`16px/600` monospace with `letter-spacing: 0.3em` so a typed character reads cleanly at arm's length.
+One `rounded-lg` radius for the input, one `rounded-xl` for the pairing box, matching the card it sits in.
+
+## 4. Behaviour and data
+- Code entered → normalised to A–Z0–9 upper case, spaces dropped → `POST /api/v1/casting/me/pair`
+  (faculty-only, `requireFaculty`). Rate limited like the other pairing endpoints.
+- Server looks the code up in `pairing_requests`:
+  - **no row / expired** → 404 "No display is showing that code right now. Look at the TV: the code
+    changes every 10 minutes — type the six characters it shows now."
+  - **row already claimed** (IT adopted it a minute ago, or the teacher pairs the same TV again) →
+    no new screen; the existing screen is returned and re-selected.
+  - **row waiting** → adopt it: allocate a free `DYPIU-TV-####` id, `INSERT INTO screens` with
+    `casting_enabled = 1`, then claim the code with that id, which is what makes the TV's own 3-second
+    poll jump into the player.
+- Adoption is one shared service function, used by both this route and the admin
+  `POST /screens/pair-verify` (that INSERT used to leave `casting_enabled` at its default `0`, which is
+  why an adopted TV kept answering "Casting is switched off").
+- Filing: if the teacher teaches in a room today (the lecture happening now, else the next one) and that
+  lecture names a room, the new display is filed under that classroom with the existing
+  `assignScreenClassroom()`; with no room to go by it stays unfiled and appears under "Displays not
+  filed under a classroom".
+- The TV row's own IP is recorded when the code was created; if the display is unreachable from a
+  different network than the laptop's, the card still pairs it and reports the real state (offline /
+  not connected) rather than pretending.
+- `claimPairingCode()` must be the only thing that consumes the code. `pairingStatus()` deletes the row
+  on its first "paired" read, so the faculty route claims once, server-side, and never reads status.
+
+## 5. States the box must show
+`empty` (placeholder "Code from the TV"), typing (button enabled at exactly 6 characters), hover/active
+on PAIR, visible focus ring, `busy` ("Pairing…" with the button disabled), success (green line: the
+display's name + which classroom it joined), wrong code (404 wording above, red, input keeps the code so
+it can be retyped after checking the TV), expired code on the TV (same wording, plus "the code changes
+every 10 minutes"), a display that is offline (paired successfully, but the card says offline and names
+what to check), a display that reports no WebRTC (paired, with the sentence naming it), and a second
+attempt on a code that IT adopted between the two clicks (returns the existing screen, says so).
+
+## 6. Edge cases
+- Two teachers enter the same code at the same moment: only one `UPDATE` claims it, the second gets the
+  already-paired answer, not a duplicate screen.
+- The TV's countdown hits zero between looking at it and pressing PAIR → the 404 wording, no half state.
+- The code is typed with the space the TV shows between the two halves → normalised, not rejected.
+- A lowercase code / extra characters → normalised to the first 6 valid characters.
+- Pairing an Android TV that is already registered under another name: the claim already happened, so
+  the existing screen comes back; no second row is created for the same TV.
+- A faculty account with no lectures today → pairs fine, the display is simply unfiled.
+- An account with no `faculty` menu and not a cast administrator → 403, same as the rest of `/me/*`.
+- The TV app is on an old build without pairing → nothing to enter for it; the CMS route still works.
+
+## 7. Acceptance checklist
+1. `tsc --noEmit` and `vite build` clean; the server files parse (`node --check`).
+2. A freshly installed APK shows a code; typing that code in the Faculty Portal pairs it without
+   touching the CMS, and the TV leaves its code screen within about 3 s.
+3. The display's card shows it as ready (not "Casting is switched off") straight after pairing, and
+   START CASTING puts the picture on that TV.
+4. A classroom the teacher teaches in today gets the new display filed under it, and the classroom
+   picker shows the room instead of the loose display.
+5. A wrong or six-character-mismatched code is refused with wording that says what to look at.
+6. Re-pairing an already-adopted TV returns the same display, and no duplicate `screens` row appears.
+7. The CMS **Screens → Pair a TV** route still works and now also leaves casting switched on.
+8. The three-step guide on the TV matches the guide on the portal, and neither mentions the CMS to a
+   faculty user.

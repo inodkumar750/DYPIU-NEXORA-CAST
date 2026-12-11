@@ -117,6 +117,102 @@ export async function ensureDayLectures(dateStr) {
 }
 
 /**
+ * Bring one slot's own lecture rows up to date after the slot was changed (edited by hand, or
+ * rewritten by a timetable sheet uploaded again). Used by PATCH /timetable/:id and by the import's
+ * replace mode, so the two paths cannot drift apart: a slot the portal shows at one time and the
+ * classroom display shows at another is exactly the kind of bug nobody notices until a class is
+ * missed. base is the slot as it now stands (times as 'HH:MM'); prevScreenId is the display it had
+ * before, so attaching a display to a slot that only had a typed classroom can hand its cues back.
+ */
+export async function syncSlotLectures(entryId, base, { prevScreenId } = {}) {
+  if (prevScreenId === undefined) {
+    const [row] = await pool.query('SELECT screen_id AS screenId FROM timetable_entries WHERE id=?', [entryId]);
+    prevScreenId = row?.[0]?.screenId || null;
+  }
+  /* A class whose old window already passed was closed as Missed (never cast) or Completed (cast at
+     least once), and every update below only touches Scheduled/Ongoing rows — so moving the slot to a
+     later time today left the portal showing the dead time forever and the teacher could not cast in
+     the new window at all. Give the row back as today's class when the new window has not finished yet.
+     "Has any cast session" is the wrong test and was the bug: a class already cast in the old window is
+     exactly the one that must be castable in the new one, and its past sessions stay in cast history.
+     Only an *unfinished* session — that classroom is on air at this very moment — may not have the
+     window pulled out from under it. */
+  await pool.query(
+    `UPDATE lectures SET start_at=CONCAT(DATE(lecture_date), ' ', ?), end_at=CONCAT(DATE(lecture_date), ' ', ?),
+       status='Scheduled', cancel_reason='', reminded_at=NULL, tv_cue_soon_at=NULL, tv_cue_now_at=NULL,
+       notify_email_at=NULL, notify_push_at=NULL
+      WHERE timetable_entry_id=? AND lecture_date=? AND status IN ('Missed','Completed')
+        AND DAYOFWEEK(lecture_date)-1=?
+        AND CONCAT(DATE(lecture_date), ' ', ?) > ?
+        AND NOT EXISTS (SELECT 1 FROM cast_sessions s WHERE s.lecture_id = lectures.id
+                         AND s.status IN ('Waiting','Connecting','Live'))`,
+    [base.startTime, base.endTime, entryId, zonedToday(), base.dayOfWeek, base.endTime, zonedNowSql()]
+  );
+  /* "Ongoing" written by the clock is not "someone is teaching": the row is opened the moment its start
+     time arrives, whether or not anybody ever cast it. The updates below deliberately skip Ongoing rows
+     (a classroom in the middle of a live cast must not have its window pulled away), so moving a slot to
+     a later time left the portal showing the old window for the rest of the day. A row whose cast
+     sessions have all ended is not on air - close it back to Scheduled first and the updates below
+     bring it up to date; the next tick opens it again if the new window has already started, or closes
+     it as Missed if the new window is over. Only an unfinished session holds the row where it is. */
+  await pool.query(
+    `UPDATE lectures SET status='Scheduled', cancel_reason='', reminded_at=NULL, tv_cue_soon_at=NULL,
+       tv_cue_now_at=NULL, notify_email_at=NULL, notify_push_at=NULL
+      WHERE timetable_entry_id=? AND lecture_date >= ? AND status='Ongoing'
+        AND NOT EXISTS (SELECT 1 FROM cast_sessions s WHERE s.lecture_id = lectures.id
+                         AND s.status IN ('Waiting','Connecting','Live'))`,
+    [entryId, zonedToday()]
+  );
+  // Today's and later lectures keep up with the slot. Attaching a display to a slot that only had a
+  // typed classroom hands its screen cues back, so the classroom display still gets the card for the
+  // rest of the day (the reminder channels each look at their own stamp).
+  const attached = !prevScreenId && base.screenId;
+  await pool.query(
+    `UPDATE lectures SET screen_id=?, room_label=?, subject=?, class_label=?, department=?,
+       tv_cue_soon_at = CASE WHEN ? = 1 THEN NULL ELSE tv_cue_soon_at END,
+       tv_cue_now_at = CASE WHEN ? = 1 THEN NULL ELSE tv_cue_now_at END,
+       reminded_at = CASE WHEN ? = 1 THEN NULL ELSE reminded_at END
+      WHERE timetable_entry_id=? AND lecture_date >= ? AND status IN ('Scheduled','Ongoing')`,
+    [base.screenId || null, base.roomLabel || null, base.subject, base.classLabel, base.department,
+      attached ? 1 : 0, attached ? 1 : 0, attached ? 1 : 0, entryId, zonedToday()]
+  );
+  // The new times too, otherwise a time you change is not the time the portal and the classroom
+  // display show (the lecture row was generated from the slot when the day started). A lecture still
+  // Ongoing after the step above is one being cast at this moment - that window is left alone on
+  // purpose, because a class on air must not have its window moved under it.
+  await pool.query(
+    `UPDATE lectures SET start_at=CONCAT(DATE(lecture_date), ' ', ?), end_at=CONCAT(DATE(lecture_date), ' ', ?),
+       cancel_reason='', reminded_at=NULL, tv_cue_soon_at=NULL, tv_cue_now_at=NULL
+      WHERE timetable_entry_id=? AND lecture_date >= ? AND status='Scheduled'
+        AND (start_at <> CONCAT(DATE(lecture_date), ' ', ?) OR end_at <> CONCAT(DATE(lecture_date), ' ', ?))`,
+    [base.startTime, base.endTime, entryId, zonedToday(), base.startTime, base.endTime]
+  );
+  // Moved to another weekday: the rows materialised on the old weekday are no longer this slot's
+  // class, so drop the not-yet-held ones. The right date's row comes back by itself — today's row on
+  // the ensureDayLectures call the caller makes afterwards, a later date's row when that day is
+  // generated.
+  await pool.query(
+    "DELETE FROM lectures WHERE timetable_entry_id=? AND status='Scheduled' AND lecture_date >= ? AND DAYOFWEEK(lecture_date)-1 <> ?",
+    [entryId, zonedToday(), base.dayOfWeek]
+  );
+}
+
+/**
+ * Cancel one slot and the classes of hers that have not been held yet. The slot is kept (status
+ * 'Cancelled'), so today's lectures and the cast history still read correctly afterwards.
+ */
+export async function cancelSlot(entryId, { reason = 'Cancelled by admin', actor = {} } = {}) {
+  const [r] = await pool.query("UPDATE timetable_entries SET status='Cancelled' WHERE id=?", [entryId]);
+  if (!r.affectedRows && !r.changedRows) return false;
+  await pool.query(
+    "UPDATE lectures SET status='Cancelled', cancel_reason=? WHERE timetable_entry_id=? AND lecture_date >= ? AND status IN ('Scheduled','Ongoing')",
+    [String(reason).slice(0, 255), entryId, zonedToday()]
+  );
+  await castLog({ actor: actor.id, action: 'timetable-cancel', detail: `${String(reason).slice(0, 160)} (entry ${entryId})` });
+  return true;
+}
+
+/**
  * A slot is either tied to a registered display or carries a typed classroom ("Room 575") with no
  * display yet. Two slots share a classroom when they use the same display, or — when at least one of
  * them is typed — when the typed text says the same room. Compared trimmed and lower-cased, because

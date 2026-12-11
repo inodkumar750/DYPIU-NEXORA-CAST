@@ -4,10 +4,14 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
     <meta name="theme-color" content="#290044" />
-    <meta name="mobile-web-app-capable" content="yes" />
-    <meta name="apple-mobile-web-app-capable" content="yes" />
-    <link rel="manifest" href="/manifest.webmanifest" />
-    <link rel="icon" type="image/svg+xml" href="/tv-icon.svg" />
+    <!-- No manifest link on purpose. A manifest lets the browser offer "Install this site as an app",
+         which is how a second Nexora icon kept appearing on faculty desktops. Reminders come from the
+         installed Nexora Smart Cast desktop app; see src/cast/portalApp.ts. -->
+    <!-- The tab icon is the Nexora mark itself (arcs + graduation cap), drawn from the artwork the
+         college supplied: desktop\win\make-icon.ps1 -Web public regenerates it, and the desktop app's
+         .exe icon comes from the same script, so the two can never disagree. -->
+    <link rel="icon" type="image/png" sizes="32x32" href="/favicon-32.png" />
+    <link rel="apple-touch-icon" href="/nexora-appicon-192.png" />
     <title>NEXORA — DYPIU Digital Signage</title>
     <meta
       name="description"
@@ -27,8 +31,8 @@
       rel="stylesheet"
     />
     <style>html,body{width:100%;height:100%;margin:0;padding:0}*,:before,:after{box-sizing:border-box}</style>
-    <script type="module" crossorigin src="/assets/index-BTH9OAxC.js"></script>
-    <link rel="stylesheet" crossorigin href="/assets/index-DEd99Iva.css">
+    <script type="module" crossorigin src="/assets/index-DJ1lS9dT.js"></script>
+    <link rel="stylesheet" crossorigin href="/assets/index-DgskIi17.css">
   </head>
   <body class="bg-[#FAF8FC] text-[#1A1025] antialiased selection:bg-[#EEE3B0] selection:text-[#290044]">
     <div id="root"></div>

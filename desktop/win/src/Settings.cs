@@ -18,6 +18,14 @@ namespace NexoraSmartCast
         public const string AppName = "Nexora Smart Cast";
         public const int NotifyPort = 47811;
 
+        /// <summary>
+        /// The one place the version is written. build.ps1 reads it off this line and stamps it into
+        /// both .exe files as real file information (right-click -> Properties -> Details), and the
+        /// local health endpoint answers with it, so "which build is on this laptop?" has one answer
+        /// instead of three. Bump it here when you publish a new installer.
+        /// </summary>
+        public const string AppVersion = "1.0.0";
+
         /// Installed program files (where the .exe lives). Per-user, so no UAC.
         public static string InstallDir
         {
@@ -47,6 +55,11 @@ namespace NexoraSmartCast
 
         public static string ServerUrl = "";
         public static string CampusName = "";
+
+        // Retired: "keepPortalOpen" used to mean "keep reopening the portal window, because only a
+        // live page could work out what was due". The app asks the server itself now (AlertPoller), so
+        // there is nothing to keep alive and no switch to honour. An older settings file may still
+        // carry the key; it is simply not read any more.
 
         /// http://host:port of the campus server, or "" when no address is configured yet.
         public static string Origin
@@ -95,6 +108,21 @@ namespace NexoraSmartCast
             sb.Append("  \"campusName\": \"").Append(JsonEscape(CampusName)).Append("\"\n");
             sb.Append("}\n");
             File.WriteAllText(SettingsPath, sb.ToString(), new UTF8Encoding(false));
+        }
+
+        /// Reads true / false, or the given answer when the file does not say.
+        static bool JsonBool(string json, string key, bool whenMissing)
+        {
+            if (string.IsNullOrEmpty(json)) return whenMissing;
+            string needle = "\"" + key + "\"";
+            int at = json.IndexOf(needle, StringComparison.OrdinalIgnoreCase);
+            if (at < 0) return whenMissing;
+            int colon = json.IndexOf(':', at + needle.Length);
+            if (colon < 0) return whenMissing;
+            string rest = json.Substring(colon + 1).TrimStart();
+            if (rest.StartsWith("false", StringComparison.OrdinalIgnoreCase)) return false;
+            if (rest.StartsWith("true", StringComparison.OrdinalIgnoreCase)) return true;
+            return whenMissing;
         }
 
         static string JsonEscape(string s)

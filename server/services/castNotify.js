@@ -12,25 +12,48 @@ import { cueLectureOnReceiver, clearLectureCue } from './castSignaling.js';
 import { sendPush } from './castPush.js';
 import { getSettings } from './serializers.js';
 
-/** The classroom display itself shows the cue — it needs nobody's laptop to be open. */
+/**
+ * Every display that answers to this lecture's room. A classroom can hold one projector and two TVs
+ * under the same number, and the timetable usually names only one of them, so the cue has to reach
+ * the whole group — a class starting notice that lights up one TV of three looks broken. Returns at
+ * least the lecture's own screen, even when it is not filed under any classroom.
+ */
+async function lectureScreens(lecture) {
+  const own = lecture.screen_id || lecture.screenId;
+  if (!own) return [];
+  const [rows] = await pool.query(
+    `SELECT DISTINCT cs2.screen_id AS screenId
+       FROM cast_classroom_screens cs1
+       JOIN cast_classroom_screens cs2 ON cs2.classroom_id = cs1.classroom_id
+      WHERE cs1.screen_id = ?`,
+    [own]
+  ).catch(() => [[]]);
+  return rows.length ? rows.map((r) => r.screenId) : [own];
+}
+
+/** The classroom displays themselves show the cue — they need nobody's laptop to be open. */
 async function sendTvCue(lecture, cue) {
   // Auto-open is the admin's choice, read fresh at the moment the cue goes out: only a "starting
   // now" cue may take the screen over, a "starting soon" heads-up always stays in the corner.
   const settings = (await getSettings().catch(() => null)) || {};
   const cueOut = { ...cue, autoOpen: cue.at === 'now' && Boolean(settings.castAutoOpenTv) };
-  const reached = cueLectureOnReceiver(lecture.screenId, cueOut);
+  const screens = await lectureScreens(lecture);
+  let reached = 0;
+  for (const screenId of screens) {
+    if (cueLectureOnReceiver(screenId, cueOut)) reached += 1;
+  }
   await castLog({
     screenId: lecture.screenId,
     facultyUserId: lecture.facultyUserId,
     action: `reminder-tv-${cue.at}`,
     detail: reached
-      ? `${cue.subject} ${cue.classLabel} — ${cueOut.autoOpen ? 'full-screen takeover' : 'cue'} shown on the classroom display`
+      ? `${cue.subject} ${cue.classLabel} — ${cueOut.autoOpen ? 'full-screen takeover' : 'cue'} shown on ${reached} of ${screens.length} classroom display${screens.length === 1 ? '' : 's'}`
       : `${cue.subject} ${cue.classLabel} — cue stored, display not connected`,
   });
 }
 
 async function clearTvCue(lecture) {
-  clearLectureCue(lecture.screen_id || lecture.screenId);
+  for (const screenId of await lectureScreens(lecture)) clearLectureCue(screenId);
 }
 
 /**

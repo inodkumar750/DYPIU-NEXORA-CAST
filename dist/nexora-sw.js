@@ -1,55 +1,43 @@
 /*
- * Nexora Faculty Portal service worker.
+ * Retired: the Nexora Faculty Portal is no longer installed as a browser app.
  *
- * It exists for two things only: to receive Web Push messages when no tab is open, and to open the
- * Faculty Portal when one of their notifications is clicked. Requests are passed straight to the
- * network — nothing here is cached, so the classroom players and the admin CMS always get fresh
- * content and this worker can never make a screen show yesterday's schedule.
+ * This file used to keep a Nexora window alive with the browser closed (Web Push) and open the
+ * portal when a reminder was clicked. Class reminders now come from the installed Nexora Smart Cast
+ * desktop app, so a portal install is only a second icon that does less. Lectures are still
+ * announced to the classroom display and by e-mail from the server, so nothing is lost.
+ *
+ * The file stays at the same address so a machine that installed the portal earlier updates this
+ * worker, and the first thing the updated worker does is take itself away: it gives up its push
+ * subscription (the server stops queueing reminders to this browser), closes the reminders it was
+ * still holding and unregisters. After that there is no Nexora service worker on that machine at
+ * all. A machine that never installed anything never fetches this file.
  */
 
-// An updated worker takes over as soon as it is installed; no claim(), so already-open tabs
-// (a classroom player, for instance) keep running exactly as they were until they reload.
 self.addEventListener('install', () => self.skipWaiting());
 
-self.addEventListener('push', (event) => {
-  let data = {};
-  try {
-    data = event.data ? event.data.json() : {};
-  } catch {
-    data = { title: 'Nexora Smart Cast', body: event.data ? event.data.text() : '' };
-  }
-  const title = data.title || 'Nexora Smart Cast';
-  const options = {
-    body: data.body || '',
-    tag: data.tag || 'nexora-smart-cast',
-    // A square Nexora picture: the college emblem is 397x426, and Windows clips a non-square icon
-    // into a square slot, which made the reminder look like somebody else's notification.
-    icon: '/nexora-appicon-192.png',
-    badge: '/nexora-appicon-192.png',
-    data: { url: data.url || '/?portal=1' },
-    requireInteraction: Boolean(data.sticky),
-  };
-  event.waitUntil(self.registration.showNotification(title, options));
-});
-
-self.addEventListener('notificationclick', (event) => {
-  event.notification.close();
-  const target = (event.notification.data && event.notification.data.url) || '/?portal=1';
+self.addEventListener('activate', (event) => {
   event.waitUntil(
-    self.clients.matchAll({ type: 'window', includeUncontrolled: true }).then((list) => {
-      // Reuse a portal tab that is already open rather than stacking a second window.
-      for (const client of list) {
-        if ('focus' in client && client.url.includes('/?portal=1')) return client.focus();
+    (async () => {
+      try {
+        const sub = await self.registration.pushManager.getSubscription();
+        if (sub) await sub.unsubscribe();
+      } catch (e) {
+        /* nothing subscribed, or the browser refused — unregistering below still stands */
       }
-      for (const client of list) {
-        if ('focus' in client) return client.focus().then((c) => (c ? c.navigate(target) : null));
+      try {
+        const notes = await self.registration.getNotifications();
+        notes.forEach((n) => n.close());
+      } catch (e) {
+        /* no notifications to take down */
       }
-      return self.clients.openWindow(target);
-    })
+      try {
+        await self.registration.unregister();
+      } catch (e) {
+        /* nothing to unregister */
+      }
+      self.skipWaiting();
+    })()
   );
 });
 
-// Deliberate passthrough: this worker must not be able to serve stale signage or an old bundle.
-self.addEventListener('fetch', () => {
-  /* no intercept — the browser fetches from the server as if this worker were not there */
-});
+/* No push handler, no notificationclick handler, no fetch intercept: this worker only says goodbye. */

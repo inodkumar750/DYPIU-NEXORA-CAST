@@ -3,9 +3,10 @@
  *
  * The server decides who is due what (only the assigned faculty ever sees a lecture),
  * this hook only polls /me/alerts and turns each new alert into an in-app message plus a
- * desktop notification. The notification goes through the portal's service worker when it is
- * registered (see ../cast/portalApp), because that is the only kind that can also arrive with
- * the window closed.
+ * desktop notification. That notification can only be shown while a window of this page is open
+ * (see ../cast/portalApp), which is why the same alert is also posted to the installed desktop app
+ * (see ../cast/desktopBridge): the app is what reminds a faculty whose browser is shut, by asking
+ * this same endpoint on its own.
  */
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { CastAlert, getFacultyAlerts } from '../api/castingApi';

@@ -23,6 +23,107 @@ namespace NexoraSmartCast
     }
 
     /// <summary>
+    /// A request, from a second copy of the app on this laptop, to show the portal. Double-clicking the
+    /// Desktop shortcut while the app is already running cannot start a second copy (the reminder port
+    /// is taken), and used to end as a silent exit - which looked like the icon being dead. The copy
+    /// that is already running is asked to open the portal instead, and takes the request on its next
+    /// drain. One flag, not a queue: five double-clicks mean "open it", not "open it five times".
+    /// </summary>
+    internal static class OpenRequests
+    {
+        static int pending;
+
+        public static void Mark() { Interlocked.Exchange(ref pending, 1); }
+
+        /// True once per request; whoever takes it acts on it.
+        public static bool Take() { return Interlocked.Exchange(ref pending, 0) == 1; }
+    }
+
+    /// <summary>
+    /// How recently a portal window said "I am still here". The page posts /beat about every twenty
+    /// seconds, so a recent stamp means a window is open in front of somebody.
+    ///
+    /// The app uses it to avoid notifying twice. An open page works out what is due and posts the
+    /// reminder here itself, while AlertPoller asks the server on its own; when a page is answering,
+    /// the poller stands down. The newest stamp is also kept on disk, so after a restart — or when
+    /// Windows started the app quietly at logon — the app still knows this laptop uses the portal and
+    /// says so in its menu instead of claiming nobody has signed in.
+    /// </summary>
+    internal static class PortalBeat
+    {
+        static readonly object Gate = new object();
+        static DateTime last = DateTime.MinValue;   // a beat this app run has seen
+        static DateTime saved = DateTime.MinValue;  // newest stamp from disk
+        static DateTime written = DateTime.MinValue; // when the file was last rewritten
+        static bool loaded;
+
+        static string Path { get { return System.IO.Path.Combine(Settings.SettingsDir, "portal-seen.txt"); } }
+
+        /// Seconds since the newest beat this run or the one on disk. Huge when there never was one.
+        public static double AgeSeconds
+        {
+            get
+            {
+                Load();
+                lock (Gate)
+                {
+                    DateTime newest = last > saved ? last : saved;
+                    if (newest == DateTime.MinValue) return double.MaxValue;
+                    return (DateTime.Now - newest).TotalSeconds;
+                }
+            }
+        }
+
+        /// True when this laptop has had the portal open at some point (so keeping it open is wanted).
+        public static bool SeenEver
+        {
+            get
+            {
+                Load();
+                lock (Gate) { return last != DateTime.MinValue || saved != DateTime.MinValue; }
+            }
+        }
+
+        /// The newest beat this app run, or MinValue. Used to tell whether a reopened window answered.
+        public static DateTime ThisRun
+        {
+            get { lock (Gate) { return last; } }
+        }
+
+        public static void Mark()
+        {
+            DateTime now = DateTime.Now;
+            lock (Gate)
+            {
+                last = now;
+                saved = now;
+                // One line per minute is enough for a stamp that only has to survive a restart.
+                if (written != DateTime.MinValue && (now - written).TotalSeconds < 60) return;
+                written = now;
+            }
+            try { System.IO.File.WriteAllText(Path, now.ToString("o"), Encoding.UTF8); } catch { }
+        }
+
+        static void Load()
+        {
+            lock (Gate)
+            {
+                if (loaded) return;
+                loaded = true;
+            }
+            try
+            {
+                DateTime read;
+                if (DateTime.TryParse(System.IO.File.ReadAllText(Path, Encoding.UTF8).Trim(), out read))
+                {
+                    lock (Gate) { saved = read; }
+                }
+            }
+            catch { }
+        }
+    }
+
+    /// <summary>
     /// The one thing a browser tab on a plain http:// LAN address cannot do: be somewhere to be
     /// notified when nobody has a window open. This listens on the loopback address only
     /// (127.0.0.1:47811), so nothing on the campus network can reach it — just this laptop's own
@@ -32,7 +133,10 @@ namespace NexoraSmartCast
     /// </summary>
     internal sealed class ReminderListener : IDisposable
     {
-        const int MaxBody = 4096;
+        /// A reminder is a couple of hundred bytes; a login token is a long signed string, so the body
+        /// is allowed that much room. Beyond it a request is truncated rather than buffered for long —
+        /// this listener only ever talks to this laptop's own browser.
+        const int MaxBody = 16384;
         readonly TcpListener listener;
         volatile bool running;
 
@@ -111,7 +215,21 @@ namespace NexoraSmartCast
 
                 if (path.StartsWith("/health"))
                 {
-                    Write(client, 200, "nexora-smart-cast 1.0", "text/plain; charset=utf-8");
+                    Write(client, 200, "nexora-smart-cast " + Settings.AppVersion, "text/plain; charset=utf-8");
+                    return;
+                }
+
+                /* "Show the portal." Posted by a second copy of this app that found the port already
+                   taken, so double-clicking the shortcut does something instead of nothing. The origin
+                   rule is the same as /alert's, so a page on the internet cannot make this laptop open
+                   windows; the app itself sends no Origin, which is allowed. */
+                if (path.StartsWith("/open") && method == "POST")
+                {
+                    string origin;
+                    headers.TryGetValue("Origin", out origin);
+                    if (!OriginAllowed(origin)) { Write(client, 403, "origin not allowed", "text/plain; charset=utf-8"); return; }
+                    OpenRequests.Mark();
+                    Write(client, 200, "opening", "text/plain; charset=utf-8");
                     return;
                 }
 
@@ -127,6 +245,36 @@ namespace NexoraSmartCast
                     if (title.Length == 0) title = Settings.AppName;
                     NotificationQueue.Enqueue(title, text);
                     Write(client, 200, "queued", "text/plain; charset=utf-8");
+                    return;
+                }
+
+                /* The portal handing this app its own session, so reminders no longer need the window
+                   open (see Session.cs for where it is kept and why). Posted to the loopback address
+                   only, by a page this laptop has already agreed to talk to, and the same origin check
+                   as /alert applies — a random page on the internet cannot feed this app a session.
+                   An empty token means "I signed out", which clears it again. */
+                if (path.StartsWith("/register") && method == "POST")
+                {
+                    string origin;
+                    headers.TryGetValue("Origin", out origin);
+                    if (!OriginAllowed(origin)) { Write(client, 403, "origin not allowed", "text/plain; charset=utf-8"); return; }
+
+                    Session.Handoff(Field(body, "token"), Field(body, "serverUrl"));
+                    Write(client, 200, Session.HasToken ? "registered" : "cleared", "text/plain; charset=utf-8");
+                    return;
+                }
+
+                if (path.StartsWith("/beat") && method == "POST")
+                {
+                    string origin;
+                    headers.TryGetValue("Origin", out origin);
+                    if (!OriginAllowed(origin)) { Write(client, 403, "origin not allowed", "text/plain; charset=utf-8"); return; }
+                    // /beat-probe answers without recording, so the self-test can prove the route
+                    // works on a laptop that has never had the portal open (recording there would
+                    // start reopenings nobody asked for).
+                    bool probe = path.IndexOf("probe", StringComparison.OrdinalIgnoreCase) >= 0;
+                    if (!probe) PortalBeat.Mark();
+                    Write(client, 200, probe ? "probed" : "ok", "text/plain; charset=utf-8");
                     return;
                 }
 

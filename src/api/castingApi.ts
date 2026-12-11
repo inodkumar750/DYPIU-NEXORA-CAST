@@ -24,6 +24,8 @@ export interface CastDevice {
   castingEnabled: boolean;
   report: CastReport | null;
   wsConnected: boolean;
+  /** The classroom this display is filed under ("A612"), empty when it stands on its own. */
+  classroom?: string;
 }
 
 export interface CastSession {
@@ -54,6 +56,9 @@ export interface CastLecture {
   screenName?: string | null;
   roomLabel?: string | null;
   roomName?: string | null;
+  /** The Smart Cast classroom this room text matches, when the room is on the classroom list — even
+      when nothing is filed under it yet, which is what lets the portal pick the room by itself. */
+  classroomId?: string | null;
   subject: string;
   classLabel: string;
   department: string;
@@ -97,6 +102,10 @@ export interface TimetableEntry {
   building: string;
   floor: string;
   department: string;
+  /* Which year of study this slot belongs to ("Semester 1"), the other half of how the college files
+     its timetables: one sheet per department per semester. Empty on slots from a sheet that never
+     said either, which the filters show as "No semester". */
+  semester: string;
   subject: string;
   classLabel: string;
   dayOfWeek: number;
@@ -169,11 +178,42 @@ export interface FacultyPortal {
     canCast: number | boolean;
   } | null;
   todayLectures: CastLecture[];
+  /** This teacher's own timetable for Monday to Sunday of the current week, in date order. Today's
+      entry is the same list as todayLectures; the other days exist so an empty day can say where the
+      classes actually are instead of looking like the schedule vanished. Reference only - a class can
+      be cast on its own day, not on another day. */
+  week: { date: string; lectures: WeekLecture[] }[];
   current: CastLecture | null;
   next: CastLecture | null;
   displays: DisplayState[];
+  /** Rooms on the teacher's timetable, with every display filed under them. The portal offers the
+      classroom number as ONE choice ("A612 — 3 screens"); starting it casts all of them at once. */
+  classrooms: ClassroomOption[];
   activeSession: CastSession | null;
   canCast: boolean;
+}
+
+/** One class on the week strip: enough to read, not enough to cast from (see FacultyPortal.week). */
+export interface WeekLecture {
+  date: string;
+  startTime: string;
+  endTime: string;
+  subject: string;
+  classLabel: string;
+  status: string;
+  roomName: string | null;
+}
+
+/** A classroom offered to the faculty: the room number plus the state of each screen in it. */
+export interface ClassroomOption {
+  classroomId: string;
+  name: string;
+  screens: DisplayState[];
+  /** How many of those screens could take the cast right now. */
+  readyCount: number;
+  /** True for a room on the teacher's timetable that no display is filed under yet: it is listed so
+      the picker is not empty, but it cannot take a cast until the admin registers a screen for it. */
+  noDisplay?: boolean;
 }
 
 export type IceServer = { urls: string };
@@ -277,6 +317,8 @@ export interface TimetableBody {
   screenId?: string;
   roomLabel?: string;
   department?: string;
+  /** Written as "Semester N" by the server whatever is typed here ("sem 2", "II" all land the same). */
+  semester?: string;
   subject?: string;
   classLabel?: string;
   dayOfWeek: number;
@@ -286,8 +328,27 @@ export interface TimetableBody {
   force?: boolean;
 }
 
-export const getTimetable = (query?: { day?: number; facultyUserId?: string; screenId?: string; classroomId?: string }) =>
-  call<{ entries: TimetableEntry[] }>('/timetable', { query }).then((r) => r.entries || []);
+/** One department × semester value the saved timetable actually contains, with its slot count. */
+export interface TimetableFacet {
+  value: string;
+  slots: number;
+}
+
+/* Filters for the Timetable tab, taken from what is on file rather than a fixed list — so a college
+   that runs "BCA" and "BBA" up to semester 8 sees exactly those, nothing to type. A "" value means
+   slots whose sheet never named a department or semester. */
+export const getTimetableFacets = () =>
+  call<{ departments: TimetableFacet[]; semesters: TimetableFacet[] }>('/timetable/facets')
+    .then((r) => ({ departments: r.departments || [], semesters: r.semesters || [] }));
+
+export const getTimetable = (query?: {
+  day?: number;
+  facultyUserId?: string;
+  screenId?: string;
+  classroomId?: string;
+  department?: string;
+  semester?: string;
+}) => call<{ entries: TimetableEntry[] }>('/timetable', { query }).then((r) => r.entries || []);
 export const createTimetableEntry = (body: TimetableBody) =>
   call<{ id: string }>('/timetable', { method: 'POST', body });
 export const updateTimetableEntry = (id: string, body: Partial<TimetableBody>) =>
@@ -307,6 +368,14 @@ export const rescheduleLecture = (id: string, body: { date: string; startTime: s
  * A classroom as the campus writes it on the door. This is its own list — a room exists here whether
  * or not a TV has been registered in it; `screenId` is only the optional link to one.
  */
+/** One display filed under a classroom ("A612 TV-1", "A612 Projector"). */
+export interface CastClassroomScreen {
+  id: string;
+  name: string;
+  connectionStatus: string;
+  castingEnabled: boolean;
+}
+
 export interface CastClassroom {
   id: string;
   name: string;
@@ -318,13 +387,16 @@ export interface CastClassroom {
   addedOn: string;
   /** Active timetable slots that name this room. */
   slots: number;
+  /** Every display filed under this room number — the group a cast fans out to. */
+  screens: CastClassroomScreen[];
+  screenCount: number;
 }
 
 export const getClassrooms = () => call<{ classrooms: CastClassroom[] }>('/classrooms').then((r) => r.classrooms || []);
 /** Type a classroom and add it. Adding a room that is already listed is not an error. */
 export const addClassroom = (name: string) =>
   call<{ id: string; name: string; existed: boolean }>('/classrooms', { method: 'POST', body: { name } });
-export const updateClassroom = (id: string, body: { name?: string; screenId?: string }) =>
+export const updateClassroom = (id: string, body: { name?: string; screenId?: string; screenIds?: string[] }) =>
   call<{ name: string }>(`/classrooms/${encodeURIComponent(id)}`, { method: 'PATCH', body });
 export const removeClassroom = (id: string) =>
   call<{ removed: true }>(`/classrooms/${encodeURIComponent(id)}`, { method: 'DELETE' });
@@ -339,22 +411,57 @@ export interface ImportRow {
   subject: string;
   classLabel: string;
   department: string;
+  /** Which year of study this row was filed under ("Semester 1") — from the sheet or from the dialog. */
+  semester?: string;
   notes: string;
   sheetFaculty: string;
   sheetEmail: string;
   sheetRoom: string;
   faculty: string;
   facultyEmail: string;
+  /** True when the sheet named no e-mail and `facultyEmail` was built from the name at the domain you typed. */
+  emailBuilt?: boolean;
   screenId: string | null;
   screenLabel: string;
   /** The classroom as typed on the sheet when no registered display matched it. */
   roomLabel?: string;
   start: string;
   end: string;
-  status: 'ok' | 'newfaculty' | 'clash' | 'duplicate' | 'error';
+  /** `update` = this row matches a slot already in the timetable and would change it; `duplicate` = it
+   *  matches one and would change nothing; `skipped` = left as it is because "add only what is new" was
+   *  chosen for a row that would have changed an existing slot. */
+  status: 'ok' | 'newfaculty' | 'clash' | 'duplicate' | 'update' | 'skipped' | 'error';
   reason: string;
+  /** The Faculty ID exactly as this row writes it — kept apart from `sheetFaculty` because correcting a
+   *  name and correcting a Faculty ID are two different changes to the account. */
+  sheetFacultyId?: string;
+  /** What this row would correct on the account it matched: `'name'`, `'id'`, `'name+id'`, or absent
+   *  when the account already says exactly what the sheet says. Only a Faculty account can be corrected. */
+  facultyChange?: 'name' | 'id' | 'name+id';
+  /** The old and new spelling behind `facultyChange`, so the preview can show "Vinod → Abhinav". */
+  accountWillChange?: { name: string; facultyId: string; fromName: string; fromFacultyId: string };
+  /** The account's name and Faculty ID as the portal holds them now. */
+  accountName?: string;
+  accountFacultyId?: string;
   facultyUserId: string | null;
+  /** The slot in the timetable this row matched, when it matched one. */
+  existingId?: string;
 }
+
+/** A slot this department+semester still holds that the uploaded sheet no longer mentions. */
+export interface StaleSlot {
+  id: string;
+  faculty: string;
+  subject: string;
+  classroom: string;
+  dayName: string;
+  day: number;
+  start: string;
+  end: string;
+}
+
+/** How the sheet is applied: new classes only, or the sheet winning its whole timetable. */
+export type ImportMode = 'append' | 'replace';
 
 export interface ImportSummary {
   total: number;
@@ -365,18 +472,50 @@ export interface ImportSummary {
   error: number;
   /** Rows whose classroom is typed text (kept, but nothing to cast to until a display is registered). */
   typedRooms?: number;
+  /** Rows whose classroom is already in the Smart Cast classroom list, so they reach its displays. */
+  classroomSlots?: number;
   /** Rows that named no classroom at all (kept, remind only). */
   roomless?: number;
   /** Distinct classrooms this sheet names; they join the classroom list when the sheet is saved. */
   classrooms?: number;
+  /** What the whole sheet is filed under, from the dialog or worked out of the sheet itself. */
+  department?: string;
+  semester?: string;
+  /** Rows that would change a slot already in the timetable (they become updates in replace mode). */
+  update?: number;
+  /** All rows matching a slot already in the timetable — updates and exact repeats together. */
+  already?: number;
+  /** True when both department and semester are known, i.e. this sheet speaks for a whole timetable. */
+  scoped?: boolean;
+  /** Slots in that department+semester the sheet no longer mentions. */
+  staleCount?: number;
+  /** Accounts this sheet corrects (a name or Faculty ID spelt differently), counted once each. */
+  corrected?: number;
+}
+
+/** A faculty account the timetable sheet corrects: its name, its Faculty ID, or both. Nothing else on
+ *  the account is touched, and only an account whose role is Faculty can be corrected this way. */
+export interface CorrectedAccount {
+  id: string;
+  /** The name and Faculty ID after the correction. */
+  name: string;
+  facultyId: string;
+  email: string;
+  /** The old values, empty when that one did not change. */
+  fromName?: string;
+  fromFacultyId?: string;
 }
 
 export interface ImportPreview {
   sheetName: string;
+  /** "grid" = a timetable drawn as days down / periods across, converted by the server before reading. */
+  layout?: 'grid' | 'columns';
   headerRow: number;
   /** Which column of their sheet the server matched to each field, e.g. { facultyEmail: "Email" }. */
   columns: Record<string, string>;
   rows: ImportRow[];
+  /** Only when the sheet is filed under both a department and a semester — see ImportSummary.scoped. */
+  stale?: StaleSlot[];
   summary: ImportSummary;
 }
 
@@ -385,16 +524,32 @@ export interface CreatedAccount {
   name: string;
   email: string;
   password: string;
+  /** True when the sheet had no e-mail column and this address was built from the name. */
+  builtFromName?: boolean;
 }
 
 export interface ImportResult {
+  /** Which choice was actually applied. */
+  mode?: ImportMode;
   created: number;
+  /** Slots the sheet rewrote where they stood (replace mode only). */
+  updated?: number;
+  /** Exact repeats whose department/semester labels were brought up to date (replace mode only). */
+  refreshed?: number;
+  /** Slots cancelled because this sheet no longer lists them (only when that was ticked). */
+  cancelled?: number;
   overridden: number;
   accounts: CreatedAccount[];
+  /** Accounts this sheet corrected — renamed, re-tagged with a new Faculty ID, or both. */
+  renamed?: CorrectedAccount[];
+  /** Corrections that could not be written (the lectures were still imported). Shown as a notice. */
+  accountErrors?: string[];
   duplicates: number;
   skipped: number;
   /** How many saved slots carry a typed classroom instead of a registered display. */
   typedRooms?: number;
+  /** How many saved slots sit in a classroom already on the classroom list (they reach its displays). */
+  classroomSlots?: number;
   /** How many classrooms this sheet put into the Smart Cast classroom list. */
   classroomsAdded?: number;
   rows: ImportRow[];
@@ -408,17 +563,59 @@ function sheetForm(file: File, extra: Record<string, string | undefined> = {}) {
   return form;
 }
 
-/** Check the whole sheet and report every row, without writing anything. */
-export const previewTimetableImport = (file: File, opts: { createFaculty?: boolean } = {}) =>
-  callForm<ImportPreview>('/timetable/import/preview',
-    sheetForm(file, opts.createFaculty ? { createFaculty: 'true' } : {}));
+/**
+ * Check the whole sheet and report every row, without writing anything.
+ * `facultyDomain` is the college e-mail domain used to build an address from a name when the sheet
+ * names no e-mail (for example `dypiu.ac.in`).
+ */
+/* What the admin picked in the upload dialog. Both are optional: left on "From the sheet" nothing is
+   sent and the server works the tag out of the rows, the sheet tab and its title rows. */
+export interface SheetTags {
+  department?: string;
+  semester?: string;
+}
 
-/** Save the usable rows. `force` is honoured by the server only for Super/IT Administrators. */
-export const commitTimetableImport = (file: File, opts: { createFaculty?: boolean; force?: boolean } = {}) =>
+const tagFields = (opts: SheetTags) => ({
+  department: opts.department?.trim() || undefined,
+  semester: opts.semester?.trim() || undefined,
+});
+
+export const previewTimetableImport = (
+  file: File,
+  opts: { createFaculty?: boolean; facultyDomain?: string } & SheetTags = {}
+) =>
+  callForm<ImportPreview>('/timetable/import/preview',
+    sheetForm(file, {
+      createFaculty: opts.createFaculty ? 'true' : undefined,
+      facultyDomain: opts.facultyDomain?.trim() || undefined,
+      ...tagFields(opts),
+    }));
+
+/**
+ * Save the usable rows. `force` is honoured by the server only for Super/IT Administrators.
+ * `mode` is the answer to "this is already in the timetable": 'append' adds only what is new and leaves
+ * the matching slots alone, 'replace' lets the sheet win its own classes — each match rewrites the slot
+ * it matched instead of being inserted again. `removeStale` (replace only) also cancels the slots this
+ * department+semester still holds that the sheet no longer mentions.
+ */
+export const commitTimetableImport = (
+  file: File,
+  opts: {
+    createFaculty?: boolean;
+    force?: boolean;
+    facultyDomain?: string;
+    mode?: ImportMode;
+    removeStale?: boolean;
+  } & SheetTags = {}
+) =>
   callForm<ImportResult>('/timetable/import/commit',
     sheetForm(file, {
       createFaculty: opts.createFaculty ? 'true' : undefined,
       force: opts.force ? 'true' : undefined,
+      facultyDomain: opts.facultyDomain?.trim() || undefined,
+      mode: opts.mode === 'replace' ? 'replace' : undefined,
+      removeStale: opts.removeStale && opts.mode === 'replace' ? 'true' : undefined,
+      ...tagFields(opts),
     }));
 
 /**
@@ -468,6 +665,30 @@ export const getFacultyAlerts = () => call<{ alerts: CastAlert[] }>('/me/alerts'
 export const getMyDisplay = (screenId: string) =>
   call<{ display: DisplayState }>(`/me/display/${encodeURIComponent(screenId)}`).then((r) => r.display);
 export const getMyLectures = () => call<{ lectures: CastLecture[] }>('/me/lectures').then((r) => r.lectures || []);
+
+/**
+ * Pair the display showing this six-character code, from the cast card.
+ *
+ * The server registers the screen, switches casting on for it and files it under the classroom this
+ * teacher is teaching in today, so the answer is the display exactly as `/me/display/:id` reports it —
+ * usually still "offline", because the TV needs a few seconds to notice it has been adopted. Callers
+ * watch it with `getMyDisplay` until it says ready.
+ *
+ * A wrong or expired code rejects with the server's own sentence (`ApiError`), which is the wording the
+ * card shows: it names what to look at on the TV rather than "invalid input".
+ */
+export interface PairedDisplay {
+  screenId: string;
+  display: DisplayState | null;
+  classroom: string;
+  /* False when the code had already been adopted (IT paired this TV a minute ago): the existing
+     display comes back instead of a second registration for the same TV. */
+  created: boolean;
+  message: string;
+}
+
+export const pairDisplayByCode = (code: string) =>
+  call<PairedDisplay>('/me/pair', { method: 'POST', body: { code } });
 export const getMyCastHistory = () => call<{ sessions: CastSession[] }>('/me/history').then((r) => r.sessions || []);
 
 /* ─────────────────── Faculty portal: real Web Push ─────────────────── */
@@ -584,15 +805,45 @@ export async function disarmBrowserPush(): Promise<boolean> {
   }
 }
 
+export interface StartedSession {
+  id: string;
+  screenId: string;
+  facultyUserId: string;
+  lectureId: string | null;
+  status: string;
+  /** Which display in the classroom this session belongs to ("A612 TV-2"). */
+  screenName?: string;
+  notified?: boolean;
+}
+
+/** A display in the chosen classroom that could not take the cast, and why. */
+export interface SkippedScreen {
+  screenId: string;
+  name: string;
+  reason: string;
+}
+
 export interface StartCastResult {
-  session: { id: string; screenId: string; facultyUserId: string; lectureId: string | null; status: string };
+  /** First session — kept for old callers; a classroom cast has one session per screen. */
+  session: StartedSession;
+  /** Every session opened by this press (one per display in the classroom). */
+  sessions?: StartedSession[];
+  /** Screens in the classroom that were not ready or were busy. */
+  skipped?: SkippedScreen[];
   iceServers: IceServer[];
   notified: boolean;
 }
-export const startCastSession = (body: { screenId?: string; lectureId?: string; force?: boolean }) =>
+/**
+ * `unscheduled` says "this class is genuinely not on today's timetable" (a substitute lecture, a
+ * cancelled period taken later, a lab that moved). Without it a non-admin can only start a cast tied
+ * to one of today's lectures, which is what keeps the timetable meaningful; with it the server opens
+ * the session anyway and writes that reason into the cast history.
+ */
+export const startCastSession = (body: { screenId?: string; classroomId?: string; lectureId?: string; force?: boolean; unscheduled?: boolean }) =>
   call<StartCastResult>('/sessions', { method: 'POST', body });
-export const stopCastSession = (id: string) =>
-  call<{ success: true }>(`/sessions/${encodeURIComponent(id)}/stop`, { method: 'POST' });
+/** `reason` is why the presenter stopped (kept for the session log; the server words its own entry). */
+export const stopCastSession = (id: string, reason?: string) =>
+  call<{ success: true }>(`/sessions/${encodeURIComponent(id)}/stop`, { method: 'POST', body: { reason } });
 export const updateCastSession = (id: string, body: { status: string; reason?: string }) =>
   call<{ success: true }>(`/sessions/${encodeURIComponent(id)}`, { method: 'PATCH', body });
 

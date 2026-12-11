@@ -92,7 +92,15 @@ router.get('/devices', canManage, asyncHandler(async (req, res) => {
             casting_enabled, casting_report
        FROM screens WHERE is_active = 1 ORDER BY name`
   );
-  res.json({ success: true, devices: screens.map(deviceRow) });
+  // Which classroom (if any) each display is filed under, for the Classroom column in Smart Cast.
+  const [links] = await pool.query(
+    `SELECT cs.screen_id AS screenId, c.name FROM cast_classroom_screens cs
+      JOIN cast_classrooms c ON c.id = cs.classroom_id
+     ORDER BY c.name`
+  );
+  const roomBy = new Map();
+  for (const l of links) if (!roomBy.has(l.screenId)) roomBy.set(l.screenId, l.name);
+  res.json({ success: true, devices: screens.map((s) => ({ ...deviceRow(s), classroom: roomBy.get(s.id) || '' })) });
 }));
 
 router.patch('/devices/:screenId', canManage, asyncHandler(async (req, res) => {
