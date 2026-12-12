@@ -268,6 +268,7 @@ namespace NexoraSmartCast
                 KeyPreview = true;
                 ClientSize = Measure();
                 ResumeLayout(false);
+                ApplyShape();
 
                 ticker.Interval = 250;
                 ticker.Tick += delegate { Tick(); };
@@ -286,6 +287,44 @@ namespace NexoraSmartCast
 
             int Pad { get { return (int)(16 * scale); } }
             int Bar { get { return Math.Max(4, (int)(5 * scale)); } }
+            /// How round the corners are. Rounded enough to read as a card rather than a message box,
+            /// not so round that the first line of text starts crowding the edge.
+            int Radius { get { return Math.Max(6, (int)(16 * scale)); } }
+
+            /// A rectangle with all four corners replaced by quarter circles. Used twice: as the window
+            /// region (so the corners are really not there - the desktop shows through and a click on a
+            /// clipped corner goes to the window underneath) and as the drawn edge.
+            static GraphicsPath RoundPath(Rectangle r, int radius)
+            {
+                int d = radius * 2;
+                if (d > r.Width) d = r.Width;
+                if (d > r.Height) d = r.Height;
+                var path = new GraphicsPath();
+                path.AddArc(r.X, r.Y, d, d, 180, 90);
+                path.AddArc(r.Right - d, r.Y, d, d, 270, 90);
+                path.AddArc(r.Right - d, r.Bottom - d, d, d, 0, 90);
+                path.AddArc(r.X, r.Bottom - d, d, d, 90, 90);
+                path.CloseFigure();
+                return path;
+            }
+
+            /// Cuts the window itself to the card shape. Without this the corners are only painted
+            /// white, which on any wallpaper that is not white is a square card with a square shadow.
+            void ApplyShape()
+            {
+                try
+                {
+                    using (var path = RoundPath(new Rectangle(0, 0, ClientSize.Width, ClientSize.Height), Radius))
+                        Region = new Region(path);
+                }
+                catch { }   // a card that cannot be rounded is still a card
+            }
+
+            protected override void OnSizeChanged(EventArgs e)
+            {
+                base.OnSizeChanged(e);
+                ApplyShape();
+            }
 
             /// How tall one line of this font is, in screen pixels at this display's scaling. Asked of
             /// the dpi rather than of a Graphics, because the card is measured before it has a handle.
@@ -386,14 +425,37 @@ namespace NexoraSmartCast
             protected override void OnPaint(PaintEventArgs e)
             {
                 Graphics g = e.Graphics;
-                g.SmoothingMode = SmoothingMode.None;
                 int w = ClientSize.Width, h = ClientSize.Height;
+                int r = Radius;
 
-                using (var back = new SolidBrush(Color.White)) g.FillRectangle(back, 0, 0, w, h);
-                // The Nexora purple edge: the card is recognisable as ours before it is readable.
-                using (var accent = new SolidBrush(Color.FromArgb(80, 0, 113)))
-                    g.FillRectangle(accent, 0, 0, w, Bar);
-                using (var pen = new Pen(Edge)) g.DrawRectangle(pen, 0, 0, w - 1, h - 1);
+                // The whole card is one rounded shape. Text draws with its own smoothing, so the
+                // antialiasing here is only switched on while the shape itself is painted.
+                g.SmoothingMode = SmoothingMode.AntiAlias;
+                g.PixelOffsetMode = PixelOffsetMode.Half;
+                using (var shape = RoundPath(new Rectangle(0, 0, w, h), r))
+                {
+                    using (var back = new SolidBrush(Color.White)) g.FillPath(back, shape);
+
+                    // The Nexora purple band along the top: the card is recognisable as ours before it
+                    // is readable. Clipped to the shape, so its top corners curve with the card.
+                    var saved = g.Save();
+                    g.SetClip(shape);
+                    using (var accent = new SolidBrush(Color.FromArgb(80, 0, 113)))
+                        g.FillRectangle(accent, 0, 0, w, Bar);
+                    g.Restore(saved);
+
+                    // The pale edge, drawn just inside the cut line. The window region clips pixel hard,
+                    // so a stroke sitting exactly on that line loses its smooth outer pixels and the
+                    // corner comes out jagged; a pixel or two inside, and the curve stays clean.
+                    int inset = Math.Max(1, (int)Math.Round(scale));
+                    using (var edge = RoundPath(
+                            new Rectangle(inset, inset, w - inset * 2 - 1, h - inset * 2 - 1),
+                            Math.Max(3, r - inset)))
+                    using (var pen = new Pen(Edge, Math.Max(1f, scale)))
+                        g.DrawPath(pen, edge);
+                }
+                g.SmoothingMode = SmoothingMode.None;
+                g.PixelOffsetMode = PixelOffsetMode.Default;
 
                 int iconSide = (int)(34 * scale);
                 int x = Pad, y = Bar + Pad;

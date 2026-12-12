@@ -46,7 +46,7 @@ namespace NexoraSmartCast
         /// local health endpoint answers with it, so "which build is on this laptop?" has one answer
         /// instead of three. Bump it here when you publish a new installer.
         /// </summary>
-        public const string AppVersion = "1.0.3";
+        public const string AppVersion = "1.0.4";
 
         /// Installed program files (where the .exe lives). Per-user, so no UAC.
         public static string InstallDir
