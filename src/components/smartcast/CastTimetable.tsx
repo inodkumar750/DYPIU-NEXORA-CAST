@@ -85,9 +85,14 @@ const displayLabel = (d: CastDevice) =>
 
 /** Small print under a display's name: what it is, whether it is reachable, and which classroom already
     owns it. Built from what is known so a row never reads as an empty line. */
+/* The screen id is always printed. A display paired from the Faculty Portal outside a timetable room is
+   registered with no name and the same "Unassigned building / Ground Floor" position as every other one,
+   so a list of them looks like four identical rows; the id is the one thing that tells them apart, and it
+   is also what the TV itself shows, so it is the number to match when renaming it in Screen Management. */
 const displayFacts = (d: CastDevice, holderName: string) =>
   [
     d.deviceType || null,
+    `Screen id ${d.id}`,
     holderName ? `already in ${holderName}` : 'not filed under a classroom yet',
     d.castingEnabled ? null : 'casting off',
     d.connectionStatus || null,
@@ -911,8 +916,16 @@ export const CastTimetable: React.FC<Props> = ({ pushToast }) => {
                           );
                         })}
                       </div>
-                      <span className="block text-[12px] font-semibold text-[#645573] mt-3 mb-1.5">
-                        Or file a display that is already registered
+                      <span className="block text-[12px] font-semibold text-[#645573] mt-3 mb-1">
+                        Or pick a display that is already paired
+                      </span>
+                      {/* What ticking does, said plainly: the two boxes above and here are two ways of doing
+                          the same thing, and which one to use is not obvious from the names. */}
+                      <span className="block text-[11px] text-[#8A7A98] leading-snug mb-1.5">
+                        Tick a screen here to attach it to {c.name} — it then leaves the "Not filed" group and
+                        every cast to {c.name} reaches it, the same as the ticks above. Use this list for a TV
+                        or projector that has already shown a pairing code; use the boxes above to give a room
+                        its own screens before the hardware exists.
                       </span>
                       {(castable.length ? castable : displays).length === 0 ? (
                         <p className="text-[12px] text-[#8A7A98] leading-snug">
