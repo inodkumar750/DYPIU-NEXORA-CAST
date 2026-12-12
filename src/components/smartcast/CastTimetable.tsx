@@ -77,22 +77,21 @@ const roleScreenId = (roomName: string, def: typeof ROOM_ROLES[number]) =>
 const roleScreenName = (roomName: string, def: typeof ROOM_ROLES[number]) =>
   `${String(roomName || '').trim()} ${def.role}`;
 
-/** How a registered display is named in words. A device can be registered without a name (the screen id
-    is what the TV shows), so fall back to its position and then to the id — a tick-box row must never
-    come out blank, it looks like a broken control rather than an unnamed screen. */
-const displayLabel = (d: CastDevice) =>
-  d.name?.trim() || [d.building, d.floor, d.location].filter(Boolean).join(' ') || d.id;
+/** How a registered display is named in words. A device paired from the Faculty Portal is registered with
+    no name, and every one of those is filed under the same "Unassigned building / Ground Floor / Paired
+    from the Faculty Portal" position — so as a heading that blob made four rows look like four copies of
+    the same screen, and the count itself (4 rows for 3 TVs) read as a phantom being added. The screen id is
+    what the TV shows on its own pairing card, so it is both the unique thing and the thing you can match. */
+const displayLabel = (d: CastDevice) => d.name?.trim() || d.id;
 
-/** Small print under a display's name: what it is, whether it is reachable, and which classroom already
-    owns it. Built from what is known so a row never reads as an empty line. */
-/* The screen id is always printed. A display paired from the Faculty Portal outside a timetable room is
-   registered with no name and the same "Unassigned building / Ground Floor" position as every other one,
-   so a list of them looks like four identical rows; the id is the one thing that tells them apart, and it
-   is also what the TV itself shows, so it is the number to match when renaming it in Screen Management. */
+/** Small print under a display's name: what it is, where it was registered, whether it has ever reported
+    in, and which classroom already owns it. Built from what is known so a row never reads as an empty line.
+    The screen id is left out when the row's own name already is that id, and put in when the display has a
+    proper name, so every row carries the number printed on the TV exactly once. */
 const displayFacts = (d: CastDevice, holderName: string) =>
   [
     d.deviceType || null,
-    `Screen id ${d.id}`,
+    d.name?.trim() ? `Screen id ${d.id}` : [d.building, d.floor, d.location].filter(Boolean).join(' · ') || null,
     holderName ? `filed under ${holderName} — ticking moves it here` : 'not filed under a classroom yet',
     d.castingEnabled ? null : 'casting off',
     d.connectionStatus || null,
@@ -1023,7 +1022,12 @@ export const CastTimetable: React.FC<Props> = ({ pushToast }) => {
                                           {d.castingEnabled ? '' : ' (casting off)'}
                                         </span>
                                         <span className="block text-[11px] text-[#8A7A98] leading-snug mt-0.5 break-words">
-                                          {moving ? 'Moving it here…' : displayFacts(d, holder ? holder.name : '')}
+                                          {/* "Offline" alone does not say whether this is the TV itself
+                                              switched off or an entry nothing ever used. Only the screen list
+                                              knows if it ever reported in, so say which of the two it is. */}
+                                          {moving
+                                            ? 'Moving it here…'
+                                            : `${displayFacts(d, holder ? holder.name : '')}${hasReportedIn(d.id) ? '' : ' · never reported in'}`}
                                         </span>
                                       </span>
                                     </label>
