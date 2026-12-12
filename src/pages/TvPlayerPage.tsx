@@ -26,6 +26,7 @@ import { API_BASE, formatMediaUrl, getAuthToken, getDeviceKey } from '../api/sig
 import { getCastingConfigAsDevice } from '../api/castingApi';
 import { useTvReceiver } from '../cast/tvReceiver';
 import { CastReceiverOverlay } from '../components/smartcast/CastReceiverOverlay';
+import { markDisplayIdle } from '../components/tv/displayIdle';
 import { resolveActiveCampaignForScreen } from '../utils/campaignSchedule';
 
 // Software blur backdrop: shrink the picture to a postage stamp, then stretch it
@@ -1112,6 +1113,20 @@ export const TvPlayerPage: React.FC<TvPlayerPageProps> = ({
       // ignore transient network error
     }
   };
+
+  /* Tell the pairing chip whether the glass is free, so the code can be large while nothing is on the
+     screen and get out of the way the moment signage or a lecture arrives. Only a display whose own
+     screen row was found counts: before that the player is still working out which screen it is, and a
+     card flashing over the loading screen is worse than no card. A screen that has been switched off in
+     Screen Management is left alone too — the server refuses to issue it a code, and the standby notice
+     is the correct thing for a person to read. */
+  useEffect(() => {
+    const freeOfOwnContent = Boolean(activeScreen)
+      && activeScreen.isActive !== false
+      && (!currentSlide || !currentSlide.media);
+    const pictureOnAir = castReceiver.state.status === 'receiving';
+    markDisplayIdle(freeOfOwnContent && !pictureOnAir);
+  }, [activeScreen, castReceiver.state.status, currentSlide]);
 
   if (activeScreen && activeScreen.isActive === false) {
     return (

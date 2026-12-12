@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { KeyRound, RefreshCw, X } from 'lucide-react';
 import { getDeviceKey, startScreenPairingApi } from '../../api/signageApi';
+import { useDisplayIdle } from './displayIdle';
 
 /**
  * The pairing code on a display that is already registered.
@@ -24,6 +25,105 @@ const formatLeft = (seconds: number) => {
   return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`;
 };
 
+/** The same three steps a freshly installed TV is shown, in the same words, so whichever screen a
+    teacher reads gives the same answer. */
+const GUIDE = [
+  { title: 'Nothing to install', text: 'This player is already running on the TV. Nothing to download here.' },
+  { title: 'Same Wi-Fi network', text: 'The laptop you cast from has to be on the same network as this display.' },
+  { title: 'Enter this code', text: 'On the laptop open the Faculty Portal → Class casting → Pair a display, and type the six characters above.' },
+];
+
+/**
+ * The code on a free screen: the whole glass, the way a display that has never paired shows its own.
+ *
+ * A registered display used to get only a small pill in the top-left corner, which reads as part of
+ * the interface rather than as something to act on — and a remote announcement painted over it, so
+ * the number looked like it was living inside the notice bar. While nothing is playing there is
+ * nothing to keep clear, so the code takes the screen at the size it was designed for.
+ *
+ * Laid out with inline styles, matching the pairing screen page for page, so the two cannot drift
+ * apart in a future edit; the reference wins on looks. zIndex 70 keeps the layering the chip already
+ * had: the cast picture (85) and a standby or identifying screen still cover this.
+ */
+const FullScreenCode: React.FC<{ screenId: string; code: string; secondsLeft: number; note: string }> = ({
+  screenId,
+  code,
+  secondsLeft,
+  note,
+}) => (
+  <div
+    style={{
+      position: 'fixed',
+      inset: 0,
+      zIndex: 70,
+      background: '#0F051D',
+      color: '#fff',
+      display: 'flex',
+      flexDirection: 'column',
+      alignItems: 'center',
+      justifyContent: 'center',
+      textAlign: 'center',
+      fontFamily: "'Segoe UI', Arial, sans-serif",
+      gap: 18,
+      padding: 32,
+    }}
+  >
+    <div style={{ background: '#fff', borderRadius: 20, padding: 14 }}>
+      <img src="/dypiu-logo.png" alt="DYPIU" style={{ width: 150, display: 'block' }} />
+    </div>
+    <div style={{ fontSize: 40, fontWeight: 800, color: '#EEE3B0', letterSpacing: 3 }}>NEXORA TV</div>
+    <div style={{ fontSize: 20, opacity: 0.7 }}>Pair this display</div>
+    <div
+      style={{
+        fontSize: 88,
+        fontWeight: 800,
+        letterSpacing: 14,
+        fontFamily: 'monospace',
+        background: 'rgba(255,255,255,0.08)',
+        border: '2px solid rgba(238,227,176,0.4)',
+        borderRadius: 18,
+        padding: '14px 40px',
+        minWidth: 480,
+      }}
+    >
+      {code || '······'}
+    </div>
+    <div style={{ display: 'flex', gap: 26, maxWidth: 1120, justifyContent: 'center', flexWrap: 'wrap' }}>
+      {GUIDE.map((g, i) => (
+        <div key={g.title} style={{ width: 306, textAlign: 'left', display: 'flex', gap: 12, alignItems: 'flex-start' }}>
+          <span
+            style={{
+              flex: '0 0 auto',
+              width: 34,
+              height: 34,
+              borderRadius: '50%',
+              border: '2px solid rgba(238,227,176,0.55)',
+              color: '#EEE3B0',
+              fontSize: 18,
+              fontWeight: 700,
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'center',
+            }}
+          >
+            {i + 1}
+          </span>
+          <span>
+            <b style={{ fontSize: 19, color: '#EEE3B0' }}>{g.title}</b>
+            <span style={{ display: 'block', fontSize: 17, opacity: 0.78, lineHeight: 1.45 }}>{g.text}</span>
+          </span>
+        </div>
+      ))}
+    </div>
+    <div style={{ fontSize: 16, opacity: 0.5 }}>
+      {note || (code ? `Code valid for ${formatLeft(secondsLeft)}` : 'Requesting a code…')}
+    </div>
+    <div style={{ fontSize: 14, opacity: 0.35 }}>
+      Display {screenId} — this screen is chosen for you, so the code does not create a second one.
+    </div>
+  </div>
+);
+
 export const DisplayCodeChip: React.FC<{ screenId: string }> = ({ screenId }) => {
   const [code, setCode] = useState('');
   const [secondsLeft, setSecondsLeft] = useState(0);
@@ -31,6 +131,9 @@ export const DisplayCodeChip: React.FC<{ screenId: string }> = ({ screenId }) =>
   const [status, setStatus] = useState<'loading' | 'ready' | 'error'>('loading');
   const [note, setNote] = useState('');
   const [open, setOpen] = useState(false);
+
+  /* The player says when the glass is free; only then does the code take the whole screen. */
+  const idle = useDisplayIdle();
 
   const asked = Boolean(screenId) && Boolean(getDeviceKey());
 
@@ -96,6 +199,20 @@ export const DisplayCodeChip: React.FC<{ screenId: string }> = ({ screenId }) =>
   }, [asked, renew]);
 
   if (!asked) return null;
+
+  /* Nothing is playing, so the code may have the whole screen. A code that failed to arrive is shown as
+     blank with the reason underneath rather than as the number it is still holding from before, which a
+     teacher would otherwise type into the portal and be refused. */
+  if (idle) {
+    return (
+      <FullScreenCode
+        screenId={screenId}
+        code={status === 'error' ? '' : code}
+        secondsLeft={secondsLeft}
+        note={status === 'error' ? note || 'The pairing code could not be fetched. Pick this classroom from the display list in the Faculty Portal instead — no code needed.' : ''}
+      />
+    );
+  }
 
   if (status === 'error') {
     return (
