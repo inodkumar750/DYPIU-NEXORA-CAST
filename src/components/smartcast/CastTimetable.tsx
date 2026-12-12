@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
-import { Building2, FileUp, Plus, RefreshCw, Trash2, X } from 'lucide-react';
+import { Building2, ChevronDown, ChevronUp, FileUp, Plus, RefreshCw, Trash2, X } from 'lucide-react';
 import {
   CastClassroom,
   CastDevice,
@@ -170,6 +170,10 @@ export const CastTimetable: React.FC<Props> = ({ pushToast }) => {
   const [roleBusy, setRoleBusy] = useState('');
   // "classroom id:screen id" while a display is being moved out of another classroom and into this one.
   const [moveBusy, setMoveBusy] = useState('');
+  /* Which classroom's list of the REST of the campus's displays is open, by classroom id. A room with
+     three TVs showed four rows because every display ever paired on the campus was listed in the open,
+     so the picker now leads with this room's own and keeps the others behind one line. */
+  const [openOthers, setOpenOthers] = useState('');
   // Classroom names being retyped in the manager: id -> what is in the box right now.
   const [roomEdits, setRoomEdits] = useState<Record<string, string>>({});
   const [error, setError] = useState('');
@@ -298,7 +302,30 @@ export const CastTimetable: React.FC<Props> = ({ pushToast }) => {
     }
   };
 
-  const castable = displays.filter((d) => d.castingEnabled);
+  /** The rows the picker under a classroom shows: what is already filed under this room number first,
+      then every other registered display. Two things this fixes that the old list got wrong —
+      it was filtered to displays with casting switched on, so a room's own ticked displays (a role box
+      registers hardware that has not reported in yet, so casting is still off) vanished from its own
+      list and only the other rooms' TVs were left to look at; and a display whose record was deleted
+      under Screen Management while its tick stayed here could not be unticked at all, because it had
+      no row. Both are shown, from what the classroom itself remembers, when the register has no record. */
+  const pickerDisplays = (c: CastClassroom): CastDevice[] => {
+    const own: CastDevice[] = (c.screens || []).map((s): CastDevice => displays.find((d) => d.id === s.id) || {
+      id: s.id,
+      name: s.name,
+      building: '',
+      floor: '',
+      location: '',
+      deviceType: '',
+      connectionStatus: s.connectionStatus,
+      lastSeen: '',
+      castingEnabled: s.castingEnabled,
+      report: null,
+      wsConnected: false,
+    });
+    const shown = new Set(own.map((d) => d.id));
+    return [...own, ...displays.filter((d) => !shown.has(d.id))];
+  };
   const list = entries || [];
 
   /** Only the rooms the server has, matched the same way the server matches them. */
@@ -887,6 +914,20 @@ export const CastTimetable: React.FC<Props> = ({ pushToast }) => {
               {classrooms.map((c) => {
                 const typed = roomEdits[c.id] ?? c.name;
                 const dirty = typed.trim() !== c.name;
+                /* This room's own displays and the rest of the campus's, kept apart. Listing every display
+                   ever paired in the open was the complaint: a classroom with three TVs saw four rows and
+                   could not tell which three to tick. By default only what is filed under this number shows;
+                   the others stay behind one line until someone wants to move one in. */
+                const groups = displaysByClassroom(pickerDisplays(c), c.name, (d) => {
+                  if ((c.screens || []).some((s) => s.id === d.id)) return c.name;
+                  const holder = roomHolding(d.id, c.id);
+                  return holder ? holder.name : '';
+                });
+                const own = groups.filter((g) => g.rank === 0);
+                const others = groups.filter((g) => g.rank > 0);
+                const otherCount = others.reduce((n, g) => n + g.items.length, 0);
+                const opened = openOthers === c.id;
+                const shown = opened ? [...own, ...others] : own;
                 return (
                   /* Two columns, not three: the classroom name and its Remove button on the top line, the
                      displays underneath across the whole width. With three equal columns the display list
@@ -962,31 +1003,29 @@ export const CastTimetable: React.FC<Props> = ({ pushToast }) => {
                       {/* What ticking does, said plainly: the two boxes above and here are two ways of doing
                           the same thing, and which one to use is not obvious from the names. */}
                       <span className="block text-[11px] text-[#8A7A98] leading-snug mb-1.5">
-                        Every display in this list can be ticked, whichever classroom it is filed under. The
-                        tick attaches it to {c.name} and every cast to {c.name} reaches it, the same as the
-                        ticks above; if it stands in another classroom's list, ticking it moves it here and it
-                        stops answering that other number. One TV answers one classroom number at a time, which
-                        is the only reason it is listed in one group rather than another.
+                        Tick exactly the displays standing in {c.name} — a cast to {c.name} goes to the ticked
+                        ones and nothing else. This list starts with what is already filed under {c.name}, so
+                        a room with three TVs shows three rows. If a TV you are standing in front of is not
+                        here, open the line below and tick it: it moves to {c.name} and stops answering the
+                        other classroom number, because one TV answers one number at a time.
                       </span>
-                      {(castable.length ? castable : displays).length === 0 ? (
+                      {displays.length === 0 && (c.screens || []).length === 0 ? (
                         <p className="text-[12px] text-[#8A7A98] leading-snug">
                           Nothing registered under Screen Management yet. Tick the roles above to give this
                           classroom its own projector / TVs, or register the hardware first and file it here.
+                        </p>
+                      ) : shown.length === 0 ? (
+                        <p className="text-[12px] text-[#8A7A98] leading-snug">
+                          Nothing is filed under {c.name} yet, so a cast to {c.name} has nowhere to display.
+                          Tick the roles above to give this room its own projector and TVs, or open the line
+                          below and tick a TV that is already paired somewhere else on campus.
                         </p>
                       ) : (
                         /* Grouped by the classroom it already belongs to, and one display per row in two
                            wide columns, so the names are read instead of guessed. The box is tall enough to
                            show a dozen at a time and still scrolls when there are more. */
                         <div className="max-h-[320px] overflow-y-auto rounded-xl border border-[#E6E0EC] bg-white">
-                          {displaysByClassroom(
-                            castable.length ? castable : displays,
-                            c.name,
-                            (d) => {
-                              if ((c.screens || []).some((s) => s.id === d.id)) return c.name;
-                              const holder = roomHolding(d.id, c.id);
-                              return holder ? holder.name : '';
-                            },
-                          ).map((g) => (
+                          {shown.map((g) => (
                             <div key={g.key} className="border-b border-[#F0EBF4] last:border-b-0">
                               <div className="sticky top-0 z-10 flex items-baseline gap-2 bg-[#F7F3FA] px-3 py-1.5 border-b border-[#F0EBF4]">
                                 <span className="text-[11px] font-semibold uppercase tracking-wide text-[#500071]">{g.heading}</span>
@@ -1037,6 +1076,26 @@ export const CastTimetable: React.FC<Props> = ({ pushToast }) => {
                             </div>
                           ))}
                         </div>
+                      )}
+                      {/* Everything else registered on the campus, on one line instead of in the open. The
+                          room's own TVs are the ones to tick day to day; this is only there for the day a TV
+                          gets moved between rooms, and it still says what ticking one of them does. */}
+                      {otherCount === 0 ? null : (
+                        <>
+                          <button
+                            type="button"
+                            onClick={() => setOpenOthers(opened ? '' : c.id)}
+                            className="mt-1.5 inline-flex items-center gap-1.5 rounded-lg border border-[#E6E0EC] bg-white px-2.5 py-1.5 text-[11px] font-semibold text-[#500071] hover:border-[#500071]/60 hover:bg-[#FAF8FC]"
+                          >
+                            {opened ? <ChevronUp className="w-3.5 h-3.5" /> : <ChevronDown className="w-3.5 h-3.5" />}
+                            {opened ? 'Hide' : 'Show'} the {otherCount} other registered {otherCount === 1 ? 'display' : 'displays'}
+                          </button>
+                          <span className="block text-[11px] text-[#8A7A98] leading-snug mt-1">
+                            {opened
+                              ? `These ${otherCount === 1 ? 'display answers' : 'displays answer'} another classroom number, or none yet. Ticking one moves it to ${c.name}.`
+                              : `Every other display registered on the campus is hidden here, so this list shows only the screens standing in ${c.name}.`}
+                          </span>
+                        </>
                       )}
                       {/* The count has to say how many will actually answer. A ticked role box creates a
                           screen on paper only — it has no hardware behind it and has never reported in — so
