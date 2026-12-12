@@ -4,6 +4,23 @@ Written 2026-12-10, from this repository as it stands on `main` plus the uncommi
 working tree. Everything under "the app needs" was read from `server/`, `Dockerfile`,
 `docker-compose.yml`, `deploy/` and `.github/workflows/ci-cd.yml`.
 
+## 0. What this campus actually uses today
+
+The live server is **Hostinger Web Apps** (a Node.js app Hostinger runs for you), not the shared
+`public_html` hosting and not a VPS:
+
+- Address: `https://studious-seagreen-leopard-55.hostingersite.com` — the CMS, the API, the TV player and
+  the desktop app all point at this one address. Nothing in daily use points at a laptop IP.
+- Entry file: `server/hostinger.cjs` (their runner `require()`s the entry, and `require()` refuses
+  top-level `await`, so this thin CommonJS shim does the `import()`), port **5000**.
+- On every deploy the panel runs its own `npm install` + `npm run build`, so the JavaScript file names it
+  serves never match the ones built on this laptop. To check whether a change is live, search the file the
+  site actually serves for a phrase you just added — not for a file name.
+- **Read §11 before the next deploy.** It is one environment variable, and without it every deploy logs
+  everyone out and asks every TV to pair again.
+
+Sections 1–8 below are the VPS route, kept for when the campus outgrows Web Apps or wants its own domain.
+
 ## 1. The short answer about the Business plan
 
 Your plan in the panel (Business, ₹719/mo renewal) is **shared web hosting**: it runs PHP pages and a
@@ -203,14 +220,17 @@ that is a second service to run (coturn on the same VPS), not a setting in this 
 - If you set `CAMPUSCAST_REQUIRE_DEVICE_KEY=1`, each TV must then present its device key — do that only
   once the address is public and you have handed the keys out.
 
-## 9. Before any of this: your GitHub copy is behind
+## 9. GitHub is what deploys
 
-- `github.com/inodkumar750/DYPIU-Digital-Signage-System-` (`main`) was last pushed **2026-12-02**.
-- This working tree has **~30 changed files not committed**, including the whole Smart Cast lecture and
-  casting work.
+Nothing reaches the campus until it is committed and pushed to `main` — on Web Apps the panel pulls the
+repository (or you press **Redeploy** in it), and on a VPS the GitHub Actions workflow does the same through
+the self-hosted runner. Work sitting in this working tree is work nobody else can see, so it is committed in
+readable pieces and pushed as it is finished.
 
-Since GitHub is what deploys, nothing new reaches a server until those commits are pushed. Say the word
-and I will commit the work in readable pieces and push to `main`.
+- Repository: `github.com/inodkumar750/DYPIU-Digital-Signage-System-`, branch `main`.
+- `dist/` is committed on purpose: it is what a plain `git pull` server serves. Web Apps rebuilds it anyway.
+- The CI workflow (`.github/workflows/ci-cd.yml`) type-checks and runs the unit tests on every push; a red
+  check means the deploy step did not run.
 
 ## 10. Acceptance checklist for a finished deploy
 
@@ -222,3 +242,61 @@ and I will commit the work in readable pieces and push to `main`.
 6. Cast History records the session; the TV returns to signage on Stop.
 7. Push a branch to GitHub → Actions goes green → the server rebuilds and the change is visible.
 8. Reboot the VPS: `restart: unless-stopped` brings MariaDB then the app back with no login.
+
+## 11. The one setting that keeps the TVs paired: `CAMPUSCAST_AUTH_SECRET`
+
+`server/config.js` needs a signing secret and takes it from, in this order: the `CAMPUSCAST_AUTH_SECRET`
+environment variable, then a file `server/.auth-secret`, and if neither exists it makes a new random one.
+That last case is what happens on a deploy: the app directory is rebuilt from the repository, so the file
+is not there any more, and the process picks a **different secret every time**.
+
+That secret signs two things, so a renewed secret breaks both in the same second the deploy lands:
+
+1. **Login cookies** — everyone signed in is logged out.
+2. **Every TV's device key** (`deviceKeyFor(id)` is an HMAC of the Screen id made with this secret). The
+   key each TV holds stops verifying, so the TV shows a fresh pairing code and waits for someone to type it.
+
+The TV is not broken and nothing is lost when that happens: the code it shows belongs to its own Screen id,
+so adopting that code hands the same screen a new working key. The Screen id, its classroom filing and its
+history all stay as they were. But it has to be done **once per TV**, on every deploy, until the variable is
+set — which is the actual reason to set it.
+
+### Setting it (once, about two minutes)
+
+1. Make a value. On this laptop, in the project folder:
+
+   ```bash
+   node -e "console.log(require('crypto').randomBytes(32).toString('hex'))"
+   ```
+
+   (On a Linux box: `openssl rand -hex 32`.) It prints 64 characters. Under 16 characters is ignored.
+
+2. Open hPanel → **Websites → this website → Web Apps** and open the settings/deploy screen for the NEXORA
+   application — the same screen where the database password and the other `DB_*` / `PORT` values were
+   already put, because that is the only place `server/config.js` and `server/db.js` read them from. Add one
+   more entry there:
+
+   | Name | Value |
+   |---|---|
+   | `CAMPUSCAST_AUTH_SECRET` | the 64 characters from step 1 |
+
+   Keep the value private — it is a password. It is not in the repository and must never be committed.
+
+3. Save and **redeploy/restart** the application, so the process picks the variable up.
+
+4. **Expect one pairing per TV after this particular deploy.** Installing a fixed secret is itself a change
+   of secret, so each powered-on TV shows a code once. Type each code in the CMS (**Screen Management → Pair
+   a display**) or in the Faculty Portal's pairing box. After that the keys are permanent: a redeploy, a TV
+   restart and a campus power cut all leave the TVs paired, and no code is ever asked for again.
+
+   Do step 4 at a time you can stand by the TVs for five minutes — not two minutes before a lecture.
+
+### Proof it is set
+
+- The application log stops printing `Generated a new random session secret` / `CAMPUSCAST_AUTH_SECRET is
+  not set`, and says nothing about the secret at all.
+- Redeploy from the panel while signed in: the CMS stays signed in afterwards, and the TVs stay **Online**
+  with no code on the wall. Before the fix, both of those failed on every deploy.
+
+`CAMPUSCAST_REQUIRE_DEVICE_KEY=1` (section 4) only makes sense after this: enforcing the key while the
+secret keeps changing guarantees every TV is refused.

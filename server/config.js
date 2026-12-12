@@ -36,6 +36,15 @@ function loadAuthSecret() {
   } catch (err) {
     console.warn('⚠️  Could not persist session secret; sessions reset on restart:', err.message);
   }
+  /* Set CAMPUSCAST_AUTH_SECRET in the hosting environment and this branch never runs. It is worth the
+     noise: this secret signs the login cookies AND every display's device key (deviceKeyFor), so a
+     deploy that renews it logs everyone out and invalidates every TV's key in the same second — each TV
+     then shows a fresh pairing code and has to be adopted again. The symptom reads as a broken TV, so
+     say in the log that it is a missing setting. See docs/DEPLOY-HOSTINGER.md §11. */
+  console.warn(
+    '⚠️  CAMPUSCAST_AUTH_SECRET is not set, so this process signed its keys with a random secret that ' +
+      'will not survive the next deploy. Add the variable in the deploy screen and restart.'
+  );
   return generated;
 }
 
