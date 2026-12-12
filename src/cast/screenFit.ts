@@ -51,22 +51,35 @@ export function cycleCastFit(): CastFit {
   return next;
 }
 
+/** The visible glass, and where it sits inside the page the browser lays out. */
+export type ScreenBox = { width: number; height: number; left: number; top: number };
+
 /**
- * The part of the screen the player can actually paint on.
+ * The part of the screen the player can actually paint on, and where that part sits.
  *
  * `100vh` and `position: fixed` are both measured against the layout viewport, which on a TV
  * WebView is not always the visible glass: a system strip or a page zoom leaves a band that the
  * signage background shows through - the purple strip under the picture. The visual viewport is the
  * part a person can see, so the letterbox is built from that, with the window numbers as the
  * fallback for engines that have no visualViewport at all.
+ *
+ * The position matters as much as the size. A layer pinned with `fixed inset-0` sits at the top left
+ * of the LAYOUT viewport, so when the visible part is smaller than that - zoomed page, a panel that
+ * reports a strip - anything centred inside the layout viewport is off centre on the glass, and
+ * stops short of the far edge while hanging over the near one. That is a black band down one side
+ * with the slide cut off on the other, which no amount of letterbox maths can undo, because the
+ * box itself is in the wrong place. `offsetLeft`/`offsetTop` say how far the visible part has moved,
+ * so the layer can be moved by the same amount and centred where a person is actually looking.
  */
-export function measureScreen(): { width: number; height: number } {
+export function measureScreen(): ScreenBox {
   const vv = window.visualViewport;
   const width = Math.round(Math.min(vv?.width ?? window.innerWidth, window.innerWidth));
   const height = Math.round(Math.min(vv?.height ?? window.innerHeight, window.innerHeight));
   return {
     width: width > 0 ? width : window.innerWidth,
     height: height > 0 ? height : window.innerHeight,
+    left: Math.max(0, Math.round(vv?.offsetLeft ?? 0)),
+    top: Math.max(0, Math.round(vv?.offsetTop ?? 0)),
   };
 }
 

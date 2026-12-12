@@ -791,6 +791,19 @@ export function createFacultyCast(opts: CastOptions): FacultyCast {
         'info',
       );
     }
+    /* Sound the teacher asked for and did not get. This is a browser rule, not a bug in the cast:
+       Chrome and Edge hand over sound only for a shared "Chrome tab" with "Also share tab audio"
+       ticked, and Firefox does not capture shared sound at all - a whole-screen or window share
+       simply arrives with no audio track, and the display is then silent with nothing saying why.
+       Say it at once, in the one form that actually fixes it. */
+    if (lastStart?.audio && !s.getAudioTracks().length) {
+      opts.onNotice?.(
+        surface === 'browser'
+          ? 'The class will get the picture but no sound: the browser returned no audio track. Stop, then Start casting again, pick the same tab and tick "Also share tab audio" in the little box at the top of the picker.'
+          : 'The class will get the picture but no sound. Chrome only shares sound from a "Chrome tab" with "Also share tab audio" ticked - a whole screen or a window carries no audio. Stop, then Start casting again, choose the Chrome tab that plays the video and tick that box.',
+        'error',
+      );
+    }
     if (video) {
       video.addEventListener('mute', () => {
         if (finished) return;
@@ -823,7 +836,12 @@ export function createFacultyCast(opts: CastOptions): FacultyCast {
             ? 'Single window shared.'
             : surface === 'browser'
               ? 'Single browser tab shared.'
-              : 'Screen ready.') + (s.getAudioTracks().length ? ' Audio on.' : ' (no audio selected).'),
+              : 'Screen ready.') +
+        (s.getAudioTracks().length
+          ? ' Audio on.'
+          : lastStart?.audio
+            ? ' No sound reached the browser — see the notice.'
+            : ' (sound not asked for).'),
     });
   }
 

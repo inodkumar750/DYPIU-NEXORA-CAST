@@ -1,5 +1,15 @@
 import React, { useEffect, useState } from 'react';
-import { Loader2, MonitorOff, MonitorPlay, Presentation, UserRoundX, WifiOff, CheckCircle2, VolumeX } from 'lucide-react';
+import {
+  Loader2,
+  MonitorOff,
+  MonitorPlay,
+  Presentation,
+  UserRoundX,
+  WifiOff,
+  CheckCircle2,
+  VolumeX,
+  VolumeOff,
+} from 'lucide-react';
 import { ReceiverState } from '../../cast/tvReceiver';
 import {
   CAST_FIT_EVENT,
@@ -18,6 +28,11 @@ interface Props {
   /** Called by the "Play on this TV" button when the TV's browser blocked autoplay. */
   onPlay?: () => void;
 }
+
+/** The four safe-area insets, as the arguments of one CSS max() - see the box that uses it. */
+const SAFE_AREA = ['top', 'right', 'bottom', 'left']
+  .map((side) => `env(safe-area-inset-${side}, 0px)`)
+  .join(', ');
 
 const clock = (seconds: number) => {
   const m = Math.floor(seconds / 60);
@@ -68,15 +83,22 @@ export const CastReceiverOverlay: React.FC<Props> = ({ state, videoRef, screenNa
   const [fitHint, setFitHint] = useState(false);
 
   /* Re-measure whenever the window or the visible part of it changes (a panel that reports its
-     system strip late, a kiosk window that is resized, a rotation). */
+     system strip late, a kiosk window that is resized, a rotation). The scroll event is listened for
+     as well as resize because it is the one that fires when the visible part MOVES - a page that is
+     zoomed and then panned sideways keeps exactly the same size and a different offset, and the wall
+     has to follow it or the picture drifts off one edge again. */
   useEffect(() => {
     const remeasure = () => setScreen(measureScreen());
     window.addEventListener('resize', remeasure);
+    window.addEventListener('orientationchange', remeasure);
     const vv = window.visualViewport;
     vv?.addEventListener('resize', remeasure);
+    vv?.addEventListener('scroll', remeasure);
     return () => {
       window.removeEventListener('resize', remeasure);
+      window.removeEventListener('orientationchange', remeasure);
       vv?.removeEventListener('resize', remeasure);
+      vv?.removeEventListener('scroll', remeasure);
     };
   }, []);
 
@@ -135,38 +157,71 @@ export const CastReceiverOverlay: React.FC<Props> = ({ state, videoRef, screenNa
   const boxHeight = fit === 'shrink' ? Math.round(screen.height * 0.94) : screen.height;
   const place = fitRect(boxWidth, boxHeight, incoming.width, incoming.height, fit);
 
+  /* Behind the picture, the wall has to be bigger than anything the engine might paint, so it takes
+     the larger of the two widths it reports. A fixed layer cannot be moved by the browser's own
+     scrollbar, and a page zoom can make either number the wider one, so taking the largest is the
+     only rule that never leaves a strip of signage showing through. */
+  const wall = {
+    width: Math.max(screen.width, window.innerWidth),
+    height: Math.max(screen.height, window.innerHeight),
+  };
+
   return (
     <>
       {/* The black wall the picture hangs on.
-          It is always the WHOLE layout viewport (inset-0 / 100vw x 100vh), never the measured visible
-          area. That is deliberate, and it is the reason a classroom TV used to show a blank strip down
-          one side: the wall used to be cut to the visible area the TV reported and pinned to the top
-          left corner, so an engine that reports its visible area narrower or shorter than the page -
-          a system strip, an in-app bar, a page zoom - left the rest of the glass unpainted and the
-          stage behind it (or bare black) showed there, while the picture itself stopped short of the
-          edge and looked cropped. Now the wall always covers everything the browser can draw, and the
-          measured visible area is used only for the box the picture hangs in, centred inside that wall.
+          It covers at least the whole visible glass, and it is moved by the same distance the visible
+          glass has moved inside the page. Both halves matter, and getting only one of them is what
+          produced the blank strip down one side of a classroom TV:
+            - sized to the visible area only and pinned at the top left of the layout viewport, an
+              engine that reports its visible area smaller than the page (a system strip, an in-app
+              bar, a page zoom) left the rest of the glass unpainted, and the stage behind it showed;
+            - sized to the whole layout viewport (100vw x 100vh) and centred inside it, the picture
+              was centred in the WRONG rectangle: the visible part starts further in, so the picture
+              hung over the near edge and stopped short of the far one - a slide cut off on the left
+              with black on the right, which no letterbox setting can repair.
+          `100vw` is also wider than the part the browser can actually draw whenever a scrollbar is
+          present, so it is not used at all: the wall is measured, and measured against the larger of
+          the two numbers so a panel that reports a wide visible area is covered too.
           Worst case with a wrong measurement is a slightly smaller picture on black - never a cut-off
           slide and never a stray band of signage. */}
       <div
         onDoubleClick={() => onTheWall && cycleCastFit()}
-        className={`fixed inset-0 z-[85] flex items-center justify-center bg-black transition-opacity duration-300 ${
+        className={`fixed left-0 top-0 z-[85] bg-black transition-opacity duration-300 ${
           onTheWall ? 'opacity-100' : 'opacity-0 pointer-events-none'
         }`}
-        style={{ width: '100vw', height: '100vh', boxSizing: 'border-box', overflow: 'hidden' }}
+        style={{
+          width: wall.width,
+          height: wall.height,
+          boxSizing: 'border-box',
+          overflow: 'hidden',
+          transform: `translate3d(${screen.left}px, ${screen.top}px, 0)`,
+        }}
       >
+        {/* The area a person is actually looking at, centred inside the wall. */}
+        <div
+          className="absolute left-0 top-0 flex items-center justify-center"
+          style={{ width: screen.width, height: screen.height, boxSizing: 'border-box' }}
+        >
         {/* The box the lecture actually fits in: the part of the glass this panel reports as visible,
-            less the 6% in Shrink mode for a panel that overscans and eats its own edges. */}
+            less the 6% in Shrink mode for a panel that overscans and eats its own edges.
+            The safe area is kept off symmetrically - the widest of the four insets applied to all
+            four sides. Applied per side, one reported inset (a curved edge, a system strip on the
+            right only) moves the centring box in from that side, so the picture ends up touching the
+            opposite edge with all the black on the other - a band down one side, which is the very
+            complaint this layer exists to prevent. Symmetric is never off centre. An engine without
+            CSS max() rejects the longhands and keeps the plain padding, which is what those engines
+            want anyway: they report no safe area. */}
         <div
           className="flex items-center justify-center"
           style={{
             width: boxWidth,
             height: boxHeight,
             boxSizing: 'border-box',
-            paddingTop: 'env(safe-area-inset-top, 0px)',
-            paddingRight: 'env(safe-area-inset-right, 0px)',
-            paddingBottom: 'env(safe-area-inset-bottom, 0px)',
-            paddingLeft: 'env(safe-area-inset-left, 0px)',
+            padding: 0,
+            paddingTop: `max(${SAFE_AREA})`,
+            paddingRight: `max(${SAFE_AREA})`,
+            paddingBottom: `max(${SAFE_AREA})`,
+            paddingLeft: `max(${SAFE_AREA})`,
           }}
         >
         <video
@@ -192,6 +247,7 @@ export const CastReceiverOverlay: React.FC<Props> = ({ state, videoRef, screenNa
             backgroundColor: '#000000',
           }}
         />
+        </div>
         </div>
       </div>
 
@@ -229,10 +285,24 @@ export const CastReceiverOverlay: React.FC<Props> = ({ state, videoRef, screenNa
         </div>
       )}
 
-      {/* The picture came through but the TV would not let it carry sound without being touched
-          (that is its own rule, not a fault in the cast). One press of any remote button fixes it,
-          so say so instead of leaving the room watching a silent lecture. */}
-      {receiving && state.needsSound && (
+      {/* Two silences that look identical from the screen, and only one of them is this TV's doing.
+          The first is the player's own autoplay rule: the sound is there, held back until a person
+          presses a remote button. The second is that the laptop never sent any sound at all — a
+          shared whole screen or window carries picture only, and only a shared browser tab can carry
+          audio. Telling somebody to press the remote for that one sends them hunting the wrong thing
+          while the class watches a mute lecture, so the two say different sentences. */}
+      {receiving && !state.sourceAudio && (
+        <div
+          role="status"
+          className="fixed bottom-4 left-5 z-[91] flex max-w-[min(560px,80vw)] items-center gap-2 px-3 py-1.5 rounded-full bg-[#7c2d12]/90 text-[#FFE8D6] text-[13px] backdrop-blur-sm"
+        >
+          <VolumeOff className="w-3.5 h-3.5 shrink-0" />
+          No sound is coming from the laptop. On it: stop the cast, start casting again, choose
+          “Chrome tab” and turn on “Also share tab audio”.
+        </div>
+      )}
+
+      {receiving && state.needsSound && state.sourceAudio && (
         <div
           role="status"
           className="fixed bottom-4 left-5 z-[91] flex items-center gap-2 px-3 py-1.5 rounded-full bg-[#290044]/85 text-[#EEE3B0] text-[13px] backdrop-blur-sm"

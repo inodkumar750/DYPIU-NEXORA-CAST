@@ -75,6 +75,16 @@ export interface ReceiverState {
    * this flag is what tells the room one button press brings the voice.
    */
   needsSound: boolean;
+  /**
+   * Does the picture that arrived carry sound at all?
+   *
+   * A television cannot tell the difference between "the sound is shut behind the autoplay rule, one
+   * press of the remote opens it" and "nothing with sound ever left the laptop" — both look and
+   * measure exactly the same, silence. Telling the room to press a button for the second one sends a
+   * teacher back to the remote while the real problem is on the laptop, so the two are reported
+   * apart: this flag is false when the incoming stream has no audio track to switch on.
+   */
+  sourceAudio: boolean;
 }
 
 export interface ReceiverOptions {
@@ -108,6 +118,7 @@ const base: ReceiverState = {
   cue: null,
   needsPlay: false,
   needsSound: false,
+  sourceAudio: false,
 };
 
 /** Honest capability probe — nothing is assumed about the TV or the LAN port. */
@@ -320,6 +331,7 @@ export function createTvReceiver(opts: ReceiverOptions): TvReceiver {
         return;
       }
       sb.mode = 'sequence';
+      reportAudio(); // the container just named its tracks: picture-only, or picture and sound
       sb.onupdateend = () => {
         if (gen !== relayGen) return;
         appending = false;
@@ -468,7 +480,11 @@ export function createTvReceiver(opts: ReceiverOptions): TvReceiver {
       video.pause();
       video.srcObject = null;
     }
-    if (state.needsPlay || state.needsSound) emit({ needsPlay: false, needsSound: false });
+    /* The next picture has to prove it carries sound before the screen promises it, and a TV left
+       saying "no sound is coming" after the cast stopped blames a laptop that has already logged off. */
+    if (state.needsPlay || state.needsSound || state.sourceAudio) {
+      emit({ needsPlay: false, needsSound: false, sourceAudio: false });
+    }
   }
 
   const clearCue = () => {
@@ -522,6 +538,7 @@ export function createTvReceiver(opts: ReceiverOptions): TvReceiver {
       connection: '',
       needsPlay: false,
       needsSound: false,
+      sourceAudio: false,
       detail: 'Another player opened this screen somewhere else, so the cast is going there. Close that other tab or app, then reload this page to take the screen back.',
     });
   }
@@ -536,6 +553,30 @@ export function createTvReceiver(opts: ReceiverOptions): TvReceiver {
       backTimer = null;
       emit({ ...base, capable: state.capable, sessionId: '', facultyName: '' });
     }, 5000);
+  }
+
+  /** Codecs that only show up in a recording's mime when a sound really was recorded into it. */
+  const AUDIO_CODEC = /(opus|vorbis|aac|mp4a|ac3|ec3|flac|alaw|ulaw|pcm)/i;
+
+  /**
+   * Is there any sound in the picture this TV is being fed?
+   *
+   * The two silences look the same from here — a muted-by-policy video and a video with nothing to
+   * play are both quiet — so the answer has to come from the track list, not from the volume. On the
+   * direct path a laptop that shared a whole screen hands over a stream with a video track and no
+   * audio track at all (only a shared browser tab can carry sound), and on the server path the same
+   * fact is written in the container the laptop named when it started pouring blocks in.
+   */
+  function sourceHasAudio(): boolean {
+    if (stream) return stream.getAudioTracks().length > 0;
+    if (ms) return AUDIO_CODEC.test(relayMime);
+    return false;
+  }
+
+  /** Tells the screen the above, when it changed since the last look. */
+  function reportAudio() {
+    const has = sourceHasAudio();
+    if (has !== state.sourceAudio) emit({ sourceAudio: has });
   }
 
   /**
@@ -568,12 +609,20 @@ export function createTvReceiver(opts: ReceiverOptions): TvReceiver {
       const first = !announced;
       announced = true;
       if (first) tell('Live', '', via);
+      const withSound = sourceHasAudio();
       // Only speak when there is something new to say — attachVideo calls this on a timer.
-      if (first || state.status !== 'receiving' || state.needsPlay || state.needsSound !== video.muted) {
+      if (
+        first ||
+        state.status !== 'receiving' ||
+        state.needsPlay ||
+        state.sourceAudio !== withSound ||
+        state.needsSound !== video.muted
+      ) {
         emit({
           status: 'receiving',
           needsPlay: false,
           needsSound: video.muted,
+          sourceAudio: withSound,
           detail: video.muted ? `Receiving the presentation${route}.` : `Receiving the presentation${route}, sound on.`,
         });
       }
@@ -630,6 +679,9 @@ export function createTvReceiver(opts: ReceiverOptions): TvReceiver {
         return;
       }
       stream = incoming;
+      /* Say straight away whether sound came with it. A TV that refuses autoplay never reaches
+         `drawn`, and a room left staring at silence with no reason given blames the television. */
+      reportAudio();
       liveTries = 0; // the picture is here: a later drop gets its own fresh set of tries
       /* The recording route is not needed for a direct picture and must not keep playing into the
          same element. Clearing `announced` makes this picture announce itself Live over WebRTC —
