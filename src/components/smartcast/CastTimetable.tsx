@@ -93,7 +93,7 @@ const displayFacts = (d: CastDevice, holderName: string) =>
   [
     d.deviceType || null,
     `Screen id ${d.id}`,
-    holderName ? `already in ${holderName}` : 'not filed under a classroom yet',
+    holderName ? `filed under ${holderName} — ticking moves it here` : 'not filed under a classroom yet',
     d.castingEnabled ? null : 'casting off',
     d.connectionStatus || null,
   ].filter(Boolean).join(' · ');
@@ -122,7 +122,7 @@ const displaysByClassroom = (
         ? 'Not filed under a classroom yet'
         : key === roomName.trim()
           ? 'In this classroom'
-          : `Already in ${key}`,
+          : `Filed under ${key} — ticking moves it here`,
       rank: key === roomName.trim() ? 0 : key === UNFILED ? 1 : 2,
       items: items.sort((a, b) => displayLabel(a).localeCompare(displayLabel(b))),
     }))
@@ -169,6 +169,8 @@ export const CastTimetable: React.FC<Props> = ({ pushToast }) => {
   const [roomBusy, setRoomBusy] = useState(false);
   // "classroom id:role" while its display is being created or removed, so a tick cannot be doubled.
   const [roleBusy, setRoleBusy] = useState('');
+  // "classroom id:screen id" while a display is being moved out of another classroom and into this one.
+  const [moveBusy, setMoveBusy] = useState('');
   // Classroom names being retyped in the manager: id -> what is in the box right now.
   const [roomEdits, setRoomEdits] = useState<Record<string, string>>({});
   const [error, setError] = useState('');
@@ -384,11 +386,51 @@ export const CastTimetable: React.FC<Props> = ({ pushToast }) => {
     );
   };
 
+  /* Move a display that another classroom holds into this one. The rule "a TV stands in one room" is
+     kept (the server enforces it: setClassroomScreens refuses a screen another room already lists), but
+     a grey, untickable row made the admin open two classrooms, hunt for the room that had taken it and
+     click twice — which read as the box hiding things. One tick now does the whole move.
+     Two writes in that order because the server only ever accepts one room's own list: out of the old
+     room first, then into this one. Should the second write fail, the screen is put back where it was so
+     it never ends up belonging to nowhere. */
+  const moveDisplay = async (to: CastClassroom, d: CastDevice, from: CastClassroom) => {
+    setMoveBusy(`${to.id}:${d.id}`);
+    const held = (from.screens || []).map((s) => s.id);
+    const mine = (to.screens || []).map((s) => s.id);
+    try {
+      await updateClassroom(from.id, { screenIds: held.filter((s) => s !== d.id) });
+      try {
+        await updateClassroom(to.id, { screenIds: [...mine, d.id] });
+      } catch (err) {
+        await updateClassroom(from.id, { screenIds: held }).catch(() => undefined);
+        throw err;
+      }
+      pushToast(
+        `${displayLabel(d)} moved from ${from.name} to ${to.name}. A cast to ${to.name} reaches it, a cast to ${from.name} no longer does.`,
+        'success',
+      );
+    } catch (err: any) {
+      pushToast(err?.message || 'That change did not go through.', 'error');
+    } finally {
+      setMoveBusy('');
+      setClassrooms(await getClassrooms());
+    }
+  };
+
   /* The tick-boxes under each classroom number: the projector and the left/right TV the room actually
      has. Ticking one registers that display for the room (named "575 Projector", "575 L-TV"…) and files
      it under this classroom number, so a cast to 575 reaches exactly the ticked ones. Unticking removes
      it again — but a display that has reported in at least once is real hardware, so it is only taken
      out of the room and left under Screen Management rather than deleted. */
+  /* Has this screen ever been a real display? A ticked role box creates a record on paper (registered here,
+     never reported in), and it must not be counted or described as a TV that will answer a cast. The screen
+     list is the only place that knows, because a classroom's own screens carry no last-seen. */
+  const hasReportedIn = (screenId: string) => {
+    const live = displays.find((d) => d.id === screenId);
+    if (!live) return false;
+    return !(live.connectionStatus === 'Offline' && (!live.lastSeen || live.lastSeen === 'Never'));
+  };
+
   const toggleRole = async (c: CastClassroom, def: typeof ROOM_ROLES[number], on: boolean) => {
     const id = roleScreenId(c.name, def);
     const key = `${c.id}:${def.suffix}`;
@@ -397,8 +439,7 @@ export const CastTimetable: React.FC<Props> = ({ pushToast }) => {
       if (!on) {
         const have = (c.screens || []).find((s) => s.id === id || s.name.toLowerCase() === roleScreenName(c.name, def).toLowerCase());
         if (!have) return;
-        const live = displays.find((d) => d.id === have.id);
-        const neverReported = !live || (live.connectionStatus === 'Offline' && (!live.lastSeen || live.lastSeen === 'Never'));
+        const neverReported = !hasReportedIn(have.id);
         if (neverReported) {
           await deleteScreenApi(have.id);
           pushToast(`${have.name} removed — ${c.name} no longer casts to it.`, 'success');
@@ -922,10 +963,11 @@ export const CastTimetable: React.FC<Props> = ({ pushToast }) => {
                       {/* What ticking does, said plainly: the two boxes above and here are two ways of doing
                           the same thing, and which one to use is not obvious from the names. */}
                       <span className="block text-[11px] text-[#8A7A98] leading-snug mb-1.5">
-                        Tick a screen here to attach it to {c.name} — it then leaves the "Not filed" group and
-                        every cast to {c.name} reaches it, the same as the ticks above. Use this list for a TV
-                        or projector that has already shown a pairing code; use the boxes above to give a room
-                        its own screens before the hardware exists.
+                        Every display in this list can be ticked, whichever classroom it is filed under. The
+                        tick attaches it to {c.name} and every cast to {c.name} reaches it, the same as the
+                        ticks above; if it stands in another classroom's list, ticking it moves it here and it
+                        stops answering that other number. One TV answers one classroom number at a time, which
+                        is the only reason it is listed in one group rather than another.
                       </span>
                       {(castable.length ? castable : displays).length === 0 ? (
                         <p className="text-[12px] text-[#8A7A98] leading-snug">
@@ -957,21 +999,23 @@ export const CastTimetable: React.FC<Props> = ({ pushToast }) => {
                                 {g.items.map((d) => {
                                   const mine = (c.screens || []).some((s) => s.id === d.id);
                                   const holder = mine ? undefined : roomHolding(d.id, c.id);
+                                  // A display filed under another classroom is tickable like any other: the
+                                  // tick moves it here instead of refusing. Nothing in this list is greyed
+                                  // out, because "why is this one hidden from me" was the whole complaint.
+                                  const moving = moveBusy === `${c.id}:${d.id}`;
                                   return (
                                     <label
                                       key={d.id}
                                       className={`flex items-start gap-2.5 rounded-lg border px-3 py-2.5 text-[13px] ${mine
                                         ? 'border-[#500071] bg-[#FAF8FC] text-[#290044]'
-                                        : holder
-                                          ? 'border-[#F0EBF4] bg-[#FCFBFD] text-[#8A7A98] cursor-not-allowed'
-                                          : 'border-[#E6E0EC] text-[#290044] hover:border-[#500071]/60 hover:bg-[#FAF8FC] cursor-pointer'}`}
+                                        : 'border-[#E6E0EC] text-[#290044] hover:border-[#500071]/60 hover:bg-[#FAF8FC]'} ${moving ? 'opacity-60' : 'cursor-pointer'}`}
                                     >
                                       <input
                                         type="checkbox"
                                         className="mt-0.5 h-4 w-4 accent-[#500071] shrink-0"
                                         checked={mine}
-                                        disabled={Boolean(holder)}
-                                        onChange={() => toggleScreen(c, d.id, !mine)}
+                                        disabled={moving}
+                                        onChange={() => (holder ? moveDisplay(c, d, holder) : toggleScreen(c, d.id, !mine))}
                                       />
                                       <span className="min-w-0">
                                         <span className="block font-semibold leading-snug break-words">
@@ -979,7 +1023,7 @@ export const CastTimetable: React.FC<Props> = ({ pushToast }) => {
                                           {d.castingEnabled ? '' : ' (casting off)'}
                                         </span>
                                         <span className="block text-[11px] text-[#8A7A98] leading-snug mt-0.5 break-words">
-                                          {displayFacts(d, holder ? holder.name : '')}
+                                          {moving ? 'Moving it here…' : displayFacts(d, holder ? holder.name : '')}
                                         </span>
                                       </span>
                                     </label>
@@ -990,10 +1034,19 @@ export const CastTimetable: React.FC<Props> = ({ pushToast }) => {
                           ))}
                         </div>
                       )}
+                      {/* The count has to say how many will actually answer. A ticked role box creates a
+                          screen on paper only — it has no hardware behind it and has never reported in — so
+                          "goes to all 3 of these" was promising a cast that nothing displayed. Screens that
+                          have reported at least once are the ones that answer. */}
                       <p className="text-[11px] text-[#8A7A98] mt-1 leading-snug">
-                        {c.screenCount > 1
-                          ? `A cast to ${c.name} goes to all ${c.screenCount} of these screens at once.`
-                          : 'Tick every TV or projector that carries this classroom number.'}
+                        {(() => {
+                          const listed = (c.screens || []).length;
+                          const real = (c.screens || []).filter((s) => hasReportedIn(s.id)).length;
+                          if (!listed) return 'Tick every TV or projector that carries this classroom number.';
+                          if (!real) return `${c.name} has ${listed} screen${listed === 1 ? '' : 's'} on paper (from the role boxes above), but no display has reported in yet — a cast here has nothing to show itself on until real hardware is ticked.`;
+                          const paper = listed - real;
+                          return `A cast to ${c.name} reaches the ${real} display${real === 1 ? '' : 's'} here that ${real === 1 ? 'has' : 'have'} reported in${paper ? `, out of ${listed} ticked in total (${paper} still on paper only).` : '.'}`;
+                        })()}
                       </p>
                     </div>
                     {/* Same caption height as the classroom column (kept invisible, it is not a field) so the
@@ -1014,9 +1067,10 @@ export const CastTimetable: React.FC<Props> = ({ pushToast }) => {
           )}
           <p className="text-[12px] text-[#645573]">
             A classroom does not need a TV in it: with no screens ticked the room still holds slots and the
-            faculty still get reminders, only casting is not possible there. One display can belong to only one
-            classroom, so a TV already filed under another number is shown greyed out. Removing a classroom takes
-            it off this list — timetable slots that already name it keep their text.
+            faculty still get reminders, only casting is not possible there. Every display can be ticked from
+            any classroom; a TV that answers one classroom number answers only that one, so ticking a TV that
+            stands in another classroom's list moves it here rather than adding a second copy of it. Removing a
+            classroom takes it off this list — timetable slots that already name it keep their text.
           </p>
         </div>
       </Modal>
