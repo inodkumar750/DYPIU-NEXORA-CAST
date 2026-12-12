@@ -214,6 +214,10 @@ export interface ClassroomOption {
   /** True for a room on the teacher's timetable that no display is filed under yet: it is listed so
       the picker is not empty, but it cannot take a cast until the admin registers a screen for it. */
   noDisplay?: boolean;
+  /** False for a room the teacher is NOT scheduled in today but which has a working display filed
+      under it, so it is offered under its own heading: an exam, an invigilation, a room swapped at the
+      last minute. The cast from such a room needs "this class is not on today's list". */
+  scheduledToday?: boolean;
 }
 
 export type IceServer = { urls: string };

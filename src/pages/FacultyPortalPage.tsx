@@ -11,6 +11,7 @@ import {
   TriangleAlert,
 } from 'lucide-react';
 import {
+  ClassroomOption,
   CastLecture,
   CastSession,
   DisplayState,
@@ -124,6 +125,18 @@ const needsSecureAddress = () => {
   const host = window.location.hostname.toLowerCase();
   return !['localhost', '127.0.0.1', '::1', '[::1]'].includes(host);
 };
+
+/** How a room reads in the dropdown: the number on the door first (that is what the teacher looks
+    for), then how many displays it holds and how many of them could take the cast right now. */
+function roomChoiceLabel(c: ClassroomOption) {
+  if (c.screens.length === 0) return `${c.name} — no display linked yet`;
+  const plural = c.screens.length === 1 ? '' : 's';
+  return (
+    `${c.name} — ${c.screens.length} screen${plural}` +
+    `${c.screens.length > 1 ? ` (${c.readyCount} ready)` : ''}` +
+    `${c.readyCount === 0 ? ' (not ready)' : ''}`
+  );
+}
 
 export const FacultyPortalPage: React.FC<Props> = ({ pushToast }) => {
   const [portal, setPortal] = useState<FacultyPortal | null>(null);
@@ -472,6 +485,13 @@ export const FacultyPortalPage: React.FC<Props> = ({ pushToast }) => {
   }, [portal]);
 
   const roomOptions = portal?.classrooms || [];
+  /* Rooms come in two kinds now. "Today" are the ones this teacher's timetable names for today; the
+     others are every classroom on the classroom list that has a display filed under it, which the
+     server used to leave out — so a teacher standing in front of a paired TV could see a dropdown with
+     no room numbers in it at all. They are kept apart by heading so an exam invigilation or a swapped
+     room is clearly not one of today's own classes (the "not on today's list" switch below covers it). */
+  const myRooms = roomOptions.filter((c) => c.scheduledToday !== false);
+  const otherRooms = roomOptions.filter((c) => c.scheduledToday === false);
   const pickedLabel = room ? room.name : display?.name || '';
 
   // Today's rooms that are only a name so far: their lectures show on the left, but there is no
@@ -768,15 +788,20 @@ export const FacultyPortalPage: React.FC<Props> = ({ pushToast }) => {
                 {/* The number on the door is the whole choice: a room with a projector and two TVs is
                     one option and the lesson goes to all three. Below it, the rare display that no
                     room number covers yet. */}
-                {roomOptions.length > 0 && (
+                {myRooms.length > 0 && (
                   <optgroup label="My classrooms today">
-                    {roomOptions.map((c) => (
+                    {myRooms.map((c) => (
                       <option key={c.classroomId} value={`room:${c.classroomId}`}>
-                        {c.screens.length === 0
-                          ? `${c.name} — no display linked yet`
-                          : `${c.name} — ${c.screens.length} screen${c.screens.length === 1 ? '' : 's'}${
-                              c.screens.length > 1 ? ` (${c.readyCount} ready)` : ''
-                            }${c.readyCount === 0 ? ' (not ready)' : ''}`}
+                        {roomChoiceLabel(c)}
+                      </option>
+                    ))}
+                  </optgroup>
+                )}
+                {otherRooms.length > 0 && (
+                  <optgroup label="Other classrooms with a display">
+                    {otherRooms.map((c) => (
+                      <option key={c.classroomId} value={`room:${c.classroomId}`}>
+                        {roomChoiceLabel(c)}
                       </option>
                     ))}
                   </optgroup>

@@ -180,6 +180,41 @@ router.get('/me/portal', asyncHandler(async (req, res) => {
       screens: [],
       readyCount: 0,
       noDisplay: true,
+      scheduledToday: true,
+    });
+  }
+  /* Everything above comes from THIS teacher's timetable for TODAY, which is correct for the lecture
+     cards but too narrow for the picker: a room with a working display that the teacher is not
+     scheduled in right now did not appear at all, so a teacher standing in front of a paired TV saw
+     "Choose a classroom…" with no numbers in it. Any classroom that has a display filed under it is a
+     room the cast can physically reach, and POST /sessions already accepts any classroom on the
+     classroom list (it re-checks the displays itself), so listing them here is safe. They go in after
+     the teacher's own rooms, tagged scheduledToday: false, and the portal shows them under their own
+     heading so nobody mistakes them for a class they are taking. */
+  const listed = new Set(classrooms.map((c) => c.classroomId));
+  for (const c of classrooms) if (!('scheduledToday' in c)) c.scheduledToday = true;
+  const [equipped] = await pool.query(
+    `SELECT c.id, c.name FROM cast_classrooms c
+      WHERE EXISTS (SELECT 1 FROM cast_classroom_screens cs JOIN screens s ON s.id = cs.screen_id AND s.is_active = 1
+                     WHERE cs.classroom_id = c.id)
+         OR EXISTS (SELECT 1 FROM screens s WHERE s.id = c.screen_id AND s.is_active = 1)
+      ORDER BY c.name LIMIT 200`,
+  );
+  for (const room of equipped) {
+    if (listed.has(room.id)) continue;
+    const members = await classroomScreensFor(room.id);
+    const states = [];
+    for (const m of members) {
+      const d = await displayState(m.id);
+      if (d) states.push(d);
+    }
+    if (!states.length) continue;
+    classrooms.push({
+      classroomId: room.id,
+      name: room.name,
+      screens: states,
+      readyCount: states.filter((d) => d.ready).length,
+      scheduledToday: false,
     });
   }
   const current = lectures.find((l) => l.status === 'Ongoing') || null;
@@ -347,11 +382,21 @@ router.post('/me/pair', pairLimiter, asyncHandler(async (req, res) => {
   const room = roomRows[0]?.room || '';
 
   if (found.state === 'claimed') {
-    const display = await displayState(found.screenId);
+    let display = await displayState(found.screenId);
     if (!display) throw new HttpError(404, 'That code belongs to a display that is no longer registered. Ask the admin to check the screen list.');
+    /* A display that has never been filed anywhere (registered in Screen Management, or adopted before
+       anyone said which room it stands in) is placed in the room this teacher is teaching in today.
+       One that already belongs to a classroom is left where the admin put it — a teacher pairing with
+       their own room must not move another room's television. */
+    let classroomName = display.classroom || '';
+    if (!classroomName && room) {
+      const filed = await assignScreenClassroom(display.screenId, room, req.user);
+      classroomName = filed?.classroom?.name || '';
+      display = (await displayState(display.screenId)) || display;
+    }
     res.json({
-      success: true, screenId: display.screenId, display, classroom: display.classroom, created: false,
-      message: `${display.name} was already paired. Selected it for you.`,
+      success: true, screenId: display.screenId, display, classroom: classroomName, created: false,
+      message: `${display.name} was already paired${classroomName ? ` and is filed under classroom ${classroomName}` : ''}. Selected it for you.`,
     });
     return;
   }
