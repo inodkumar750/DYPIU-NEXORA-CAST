@@ -11,7 +11,8 @@ import { asyncHandler, HttpError, notFound } from '../utils/http.js';
 import { pickLiveCampaign, zonedNow } from '../utils/schedule.js';
 import { publicBaseUrl, toDeviceUrl } from '../utils/network.js';
 import { rateLimitMiddleware } from '../utils/rateLimit.js';
-import { pairingStatus, startPairing } from '../services/pairing.js';
+import { pairingStatus, startPairing, startPairingForScreen } from '../services/pairing.js';
+import { verifyDeviceKey } from '../utils/auth.js';
 import { ackCommands, takePending } from '../services/commands.js';
 import { cleanIp } from '../utils/commands.js';
 import { getOsConfig, publicOsConfig } from '../services/osConfig.js';
@@ -144,10 +145,24 @@ router.get('/webos-update', (req, res) => {
 
 const pairLimiter = rateLimitMiddleware({ windowMs: 60_000, max: 30 });
 
+/**
+ * A display that is already registered (it holds a screen id and the device key that came back with
+ * the pairing) may ask for a code that belongs to itself. Always-checked key, whatever
+ * CAMPUSCAST_REQUIRE_DEVICE_KEY says: this call puts the display's own id on the code, so it has to
+ * prove it is that display. Without it an anonymous code shown on a paired TV would make the next
+ * teacher who typed it register a second screen for the same set.
+ */
 router.post(
   '/pair/start',
   pairLimiter,
   asyncHandler(async (req, res) => {
+    const screenId = String(req.headers['x-screen-id'] || req.body?.screenId || '').trim();
+    const deviceKey = String(req.headers['x-device-key'] || req.body?.deviceKey || req.query.key || '').trim();
+    if (screenId) {
+      if (!verifyDeviceKey(screenId, deviceKey)) throw new HttpError(401, 'This display could not be recognised, so no code was issued.');
+      res.json({ success: true, ...(await startPairingForScreen({ screenId, ip: cleanIp(req.ip), userAgent: req.headers['user-agent'] })) });
+      return;
+    }
     res.json({ success: true, ...(await startPairing(cleanIp(req.ip), req.headers['user-agent'])) });
   })
 );

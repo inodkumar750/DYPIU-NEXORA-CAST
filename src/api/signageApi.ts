@@ -128,6 +128,66 @@ export function formatMediaUrl(url?: string | null): string {
   return trimmed;
 }
 
+/* ───────────────────── KIOSK / TV DEVICE FEED ───────────────────── */
+
+/** Everything one display needs to play, in a single call addressed by its pairing. */
+export interface DeviceFeed {
+  unchanged: boolean;
+  version: string;
+  serverNowMs: number;
+  screens?: ScreenDevice[];
+  playlists?: Playlist[];
+  media?: MediaAsset[];
+  campaigns?: Campaign[];
+  groups?: ScreenGroup[];
+  settings?: UniversitySettings | null;
+}
+
+/**
+ * `GET /device/:id/feed` using the pairing the TV already holds (screen id + device key), so a
+ * classroom display needs no login. The version is echoed back as `?v=`, which turns an unchanged
+ * schedule into a few bytes instead of a full copy of the library.
+ *
+ * The HTTP status travels on the thrown error on purpose: only a 404 ("this display is not
+ * registered") is allowed to send a TV back to a pairing code. A dead network or a restarting
+ * server must never do that, or every Wi-Fi blip would un-pair a working screen.
+ */
+/**
+ * A code for a display that is already registered, asked for with the pairing the TV already holds.
+ *
+ * A first-launch TV gets an anonymous code and waits to be adopted. A display that has been adopted
+ * needs a number on its screen too — otherwise the app has to be reinstalled to cast again — so it
+ * asks for one that carries its own id. Typing it in the Faculty Portal selects this display instead
+ * of registering a second screen for the same television.
+ */
+export async function startScreenPairingApi(
+  screenId: string
+): Promise<{ code: string; expiresInSeconds: number }> {
+  const json = await request('/device/pair/start', {
+    method: 'POST',
+    headers: { 'X-Screen-Id': screenId, 'X-Device-Key': getDeviceKey() },
+  });
+  return { code: String(json?.code || ''), expiresInSeconds: Number(json?.expiresInSeconds) || 600 };
+}
+
+export async function getDeviceFeed(screenId: string, version = ''): Promise<DeviceFeed> {
+  const query = version ? `?v=${encodeURIComponent(version)}` : '';
+  const json = await request(`/device/${encodeURIComponent(screenId)}/feed${query}`, {
+    headers: { 'X-Screen-Id': screenId, 'X-Device-Key': getDeviceKey() },
+  });
+  return {
+    unchanged: Boolean(json?.unchanged),
+    version: String(json?.version || ''),
+    serverNowMs: Number(json?.serverNowMs) || 0,
+    screens: json?.data?.screens,
+    playlists: json?.data?.playlists,
+    media: json?.data?.media,
+    campaigns: json?.data?.campaigns,
+    groups: json?.data?.groups,
+    settings: json?.data?.settings ?? null,
+  };
+}
+
 /* ───────────────────────── SCREENS ───────────────────────── */
 
 export async function getScreens(): Promise<ScreenDevice[]> {

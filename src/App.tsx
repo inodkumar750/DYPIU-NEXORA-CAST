@@ -61,6 +61,7 @@ import {
   verifySessionApi,
   getSettings,
   saveSettingsApi,
+  getDeviceFeed,
 } from './api/signageApi';
 import { getEffectiveMenus } from './utils/rbac';
 
@@ -78,6 +79,7 @@ import { NotificationsPage } from './pages/NotificationsPage';
 import { UserManagementPage } from './pages/UserManagementPage';
 import { SettingsPage } from './pages/SettingsPage';
 import { TvPlayerPage } from './pages/TvPlayerPage';
+import { DisplayCodeChip } from './components/tv/DisplayCodeChip';
 import { LoginPage } from './pages/LoginPage';
 import { TvPairingPage } from './pages/TvPairingPage';
 import { SmartCastPage } from './pages/SmartCastPage';
@@ -271,6 +273,48 @@ export default function App() {
   useEffect(() => {
     if (authToken) reloadAll();
   }, [authToken, reloadAll]);
+
+  /* A TV is not signed in to anything: what it presents is its pairing (screen id + device key), so
+     the console records above are not its to read and reloadAll deliberately skips them. Without a
+     feed of its own a kiosk player had nothing to play — screens, playlists and media stayed empty,
+     activeScreen stayed undefined and the wall showed the dark "No Playlist Assigned" card, which a
+     room reads as a blank screen. This is the one call that fixes it: the same records, addressed to
+     the display instead of to a user, re-checked on the same rhythm the console uses. */
+  const feedVersionRef = useRef('');
+  const loadDeviceFeed = useCallback(async () => {
+    if (!isKioskParam || !tvId) return;
+    try {
+      const feed = await getDeviceFeed(tvId, feedVersionRef.current);
+      if (feed.unchanged) return;
+      feedVersionRef.current = feed.version;
+      if (feed.screens) setScreens(feed.screens);
+      if (feed.playlists) setPlaylists(feed.playlists);
+      if (feed.media) setMediaAssets(feed.media);
+      if (feed.campaigns) setCampaigns(feed.campaigns);
+      if (feed.groups) setGroups(feed.groups);
+      if (feed.settings) setSettings(feed.settings);
+    } catch (err: any) {
+      // Only "this display is not in Screen Management" justifies a new pairing. Forget the pairing
+      // we hold, then hand the wall a fresh code for the IT team to adopt; the old Android app cannot
+      // clear its own copy of the id, so the URL says ?pair=1 as well.
+      if (err?.status === 404) {
+        try {
+          window.localStorage.removeItem('nexora_screen_id');
+          window.localStorage.removeItem('nexora_device_key');
+        } catch {
+          /* storage switched off: the rewritten URL alone still shows a code */
+        }
+        window.location.replace(`${window.location.pathname}?kiosk=1&ticker=1&pair=1`);
+      }
+    }
+  }, [isKioskParam, tvId]);
+
+  useEffect(() => {
+    if (!isKioskParam || !tvId) return;
+    loadDeviceFeed();
+    const timer = window.setInterval(loadDeviceFeed, 5000);
+    return () => window.clearInterval(timer);
+  }, [isKioskParam, tvId, loadDeviceFeed]);
 
   const pushToast = useCallback((text: string, tone: 'info' | 'success' | 'error' = 'info') => {
     const id = `toast-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
@@ -964,6 +1008,11 @@ export default function App() {
 
   if (activeRoute === 'player') {
     return (
+      <>
+      {/* A paired display still has to be reachable: the code it shows is its own, so the app never
+          needs reinstalling to cast again. Rendered before the player and left below the cast layer
+          (z-70 against the layer's z-85), so a live lecture hides it without any coordination. */}
+      {launchKioskMode && launchScreenId ? <DisplayCodeChip screenId={launchScreenId} /> : null}
       <TvPlayerPage
         screens={screens}
         playlists={playlists}
@@ -993,6 +1042,7 @@ export default function App() {
           setActiveRoute(allowedMenus[0] || 'dashboard');
         }}
       />
+      </>
     );
   }
 

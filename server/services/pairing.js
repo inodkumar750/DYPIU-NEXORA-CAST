@@ -27,6 +27,40 @@ export async function startPairing(ip = '', userAgent = '') {
   throw new Error('Could not allocate pairing code');
 }
 
+/**
+ * A display that is already registered asks for a code of its own.
+ *
+ * `startPairing()` hands out an anonymous code, which is right for a TV that has never been paired.
+ * The same anonymous code shown by an already-registered display is a trap: the next teacher who
+ * types it would run `adoptPairingCode()` and register a second screen for the same television.
+ * So an established display gets a code that arrives already bound to its own row — the teacher's
+ * card answers "was already paired. Selected it for you." and no screen is created.
+ *
+ * The row is deleted rather than reused when the display asks again, so only the code currently on
+ * the screen is live. Nothing consumes it: the teacher's route reads it with `lookUpPairingCode()`,
+ * which does not destroy the row the way the TV's own status endpoint does.
+ */
+export async function startPairingForScreen({ screenId, ip = '', userAgent = '' }) {
+  const [rows] = await pool.query('SELECT id, is_active FROM screens WHERE id=? LIMIT 1', [screenId]);
+  if (rows.length === 0) throw new HttpError(404, 'This display is no longer registered. Ask the admin to check the screen list.');
+  if (!Number(rows[0].is_active)) throw new HttpError(403, 'This display is switched off in Screen Management, so it cannot pair again.');
+
+  await pool.query('DELETE FROM pairing_requests WHERE expires_at < NOW() OR screen_id = ?', [screenId]);
+  for (let i = 0; i < 10; i++) {
+    const code = makeCode();
+    try {
+      await pool.query(
+        'INSERT INTO pairing_requests (code, expires_at, ip_address, user_agent, screen_id) VALUES (?, DATE_ADD(NOW(), INTERVAL 10 MINUTE), ?, ?, ?)',
+        [code, String(ip || '').slice(0, 45) || null, String(userAgent || '').slice(0, 255) || null, screenId]
+      );
+      return { code, expiresInSeconds: 600, screenId };
+    } catch (err) {
+      if (err.code !== 'ER_DUP_ENTRY') throw err;
+    }
+  }
+  throw new Error('Could not allocate pairing code');
+}
+
 /** Admin side: bind a pending code to a screen. Returns true when a matching, unexpired request existed. */
 export async function claimPairingCode(code, screenId) {
   const [r] = await pool.query(
