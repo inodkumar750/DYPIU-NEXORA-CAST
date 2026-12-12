@@ -137,24 +137,38 @@ export const CastReceiverOverlay: React.FC<Props> = ({ state, videoRef, screenNa
 
   return (
     <>
-      {/* The black wall the picture hangs on. It is sized from the measured screen rather than from
-          inset-0 alone, and it is painted even before a frame arrives, so nothing of the purple
-          signage stage can be seen around the lecture. */}
+      {/* The black wall the picture hangs on.
+          It is always the WHOLE layout viewport (inset-0 / 100vw x 100vh), never the measured visible
+          area. That is deliberate, and it is the reason a classroom TV used to show a blank strip down
+          one side: the wall used to be cut to the visible area the TV reported and pinned to the top
+          left corner, so an engine that reports its visible area narrower or shorter than the page -
+          a system strip, an in-app bar, a page zoom - left the rest of the glass unpainted and the
+          stage behind it (or bare black) showed there, while the picture itself stopped short of the
+          edge and looked cropped. Now the wall always covers everything the browser can draw, and the
+          measured visible area is used only for the box the picture hangs in, centred inside that wall.
+          Worst case with a wrong measurement is a slightly smaller picture on black - never a cut-off
+          slide and never a stray band of signage. */}
       <div
         onDoubleClick={() => onTheWall && cycleCastFit()}
-        className={`fixed top-0 left-0 z-[85] flex items-center justify-center bg-black transition-opacity duration-300 ${
+        className={`fixed inset-0 z-[85] flex items-center justify-center bg-black transition-opacity duration-300 ${
           onTheWall ? 'opacity-100' : 'opacity-0 pointer-events-none'
         }`}
-        style={{
-          width: screen.width,
-          height: screen.height,
-          boxSizing: 'border-box',
-          paddingTop: 'env(safe-area-inset-top, 0px)',
-          paddingRight: 'env(safe-area-inset-right, 0px)',
-          paddingBottom: 'env(safe-area-inset-bottom, 0px)',
-          paddingLeft: 'env(safe-area-inset-left, 0px)',
-        }}
+        style={{ width: '100vw', height: '100vh', boxSizing: 'border-box', overflow: 'hidden' }}
       >
+        {/* The box the lecture actually fits in: the part of the glass this panel reports as visible,
+            less the 6% in Shrink mode for a panel that overscans and eats its own edges. */}
+        <div
+          className="flex items-center justify-center"
+          style={{
+            width: boxWidth,
+            height: boxHeight,
+            boxSizing: 'border-box',
+            paddingTop: 'env(safe-area-inset-top, 0px)',
+            paddingRight: 'env(safe-area-inset-right, 0px)',
+            paddingBottom: 'env(safe-area-inset-bottom, 0px)',
+            paddingLeft: 'env(safe-area-inset-left, 0px)',
+          }}
+        >
         <video
           ref={videoRef}
           autoPlay
@@ -178,14 +192,32 @@ export const CastReceiverOverlay: React.FC<Props> = ({ state, videoRef, screenNa
             backgroundColor: '#000000',
           }}
         />
+        </div>
       </div>
+
+      {/* How the picture is placed, and the one control that changes it. A plain TV remote has no
+          letter keys and cannot double-tap, so the button is on the wall itself: point at it with the
+          remote and press OK. The modes are Fit (whole picture, black bars, never crops), Fill (edge
+          to edge) and Shrink (a little smaller, for a panel that cuts its own edges). */}
+      {onTheWall && (
+        <button
+          type="button"
+          onClick={() => cycleCastFit()}
+          aria-label="Change how the picture fits the screen"
+          className="fixed bottom-12 right-5 z-[91] flex items-center gap-2 px-4 py-2.5 rounded-full border border-white/25 bg-black/55 text-white/85 text-[14px] backdrop-blur-sm transition-colors hover:bg-black/75 hover:text-white focus:outline-none focus-visible:ring-4 focus-visible:ring-white/60"
+        >
+          <Presentation className="w-4 h-4" />
+          Picture: {FIT_LABEL[fit]}
+        </button>
+      )}
 
       {onTheWall && fitHint && (
         <div
           role="status"
           className="fixed bottom-16 left-1/2 -translate-x-1/2 z-[91] flex items-center gap-2 px-4 py-2 rounded-full bg-black/60 text-white/85 text-[14px] backdrop-blur-sm"
         >
-          Picture: {FIT_LABEL[fit]} — press F on the keyboard or double-tap the screen to change
+          Picture: {FIT_LABEL[fit]} — use the Picture button at the bottom right, press F on a keyboard,
+          or double-tap the screen to change
         </div>
       )}
 
