@@ -92,9 +92,11 @@ export const ReminderSetup: React.FC<Props> = ({ permission, onAskPermission, pu
     >
       <div className="space-y-3">
         <div className="flex items-start gap-2.5">
-          <Dot ok={permission === 'granted'} warn={permission === 'default'} />
+          <Dot ok={permission === 'granted'} warn={permission === 'default' && desktop !== true} />
           <div className="min-w-0">
-            <p className="text-[13px] font-semibold text-[#290044]">Desktop notifications</p>
+            <p className="text-[13px] font-semibold text-[#290044]">
+              Browser notifications — only while this page is open
+            </p>
             <p className="text-[12px] leading-snug text-[#645573]">
               {permission === 'granted'
                 ? 'Allowed. A reminder appears 10 minutes before class and again when it starts.'
@@ -102,11 +104,16 @@ export const ReminderSetup: React.FC<Props> = ({ permission, onAskPermission, pu
                   ? 'Blocked for this site. Reminders still appear inside this page.'
                   : permission === 'unsupported'
                     ? 'This browser has no notification support.'
-                    : 'Not allowed yet — nothing pops up on your desktop until you allow it.'}
+                    : 'Not allowed for this site, so this page cannot pop up a message of its own. This does not affect the Nexora desktop app below — it draws its own reminder card and needs nothing from the browser.'}
+            </p>
+            <p className="text-[12px] leading-snug text-[#8A7A98]">
+              {permission === 'granted'
+                ? 'Handy while the page is open; the desktop app still covers the times it is shut.'
+                : 'Only worth allowing if you keep this page open during the day. The desktop app is what reminds you with the page closed.'}
             </p>
             {permission === 'default' && (
               <CastButton className="mt-2" onClick={() => onAskPermission()}>
-                <BellRing className="w-3.5 h-3.5" /> Allow notifications
+                <BellRing className="w-3.5 h-3.5" /> Allow notifications in this browser
               </CastButton>
             )}
           </div>
@@ -118,9 +125,9 @@ export const ReminderSetup: React.FC<Props> = ({ permission, onAskPermission, pu
             <p className="text-[13px] font-semibold text-[#290044]">Nexora desktop app — this is what reminds you</p>
             <p className="text-[12px] leading-snug text-[#645573]">
               {desktop === true
-                ? 'Running on this laptop. It works out your own classes from the campus server and pops a Windows notification 10 minutes before a lecture and again when it starts, with every Nexora window closed — this page only had to be open once, while you were signed in, to hand the app its session. Install it from its Desktop or Start-menu shortcut, and keep it in the tray.'
+                ? 'Running on this laptop. It works out your own classes from the campus server and shows a reminder card in the corner of your screen 10 minutes before a lecture and again when it starts, with every Nexora window closed — click the card and the Faculty Portal opens. This page only had to be open once, while you were signed in, to hand the app its session. Keep it in the tray; if you have just installed a newer build, run its Desktop or Start-menu shortcut again so the new one is the one that is running.'
                 : desktop === false
-                  ? 'Not running on this laptop. Install it once below: it puts a Nexora Smart Cast icon on your Desktop, starts by itself when Windows starts, and reminds you before every class from then on — no browser window has to stay open. It needs this page open once, signed in, so it can pick up your session.'
+                  ? 'Not running on this laptop. Install it once below: it puts a Nexora Smart Cast icon on your Desktop, starts by itself when Windows starts, and shows a reminder card in the corner of your screen 10 minutes before every class — click the card and the Faculty Portal opens. No browser window has to stay open. It needs this page open once, signed in, so it can pick up your session.'
                   : 'Checking this laptop…'}
             </p>
 

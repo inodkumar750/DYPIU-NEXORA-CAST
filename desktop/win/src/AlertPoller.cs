@@ -14,7 +14,7 @@ namespace NexoraSmartCast
     /// could only exist because a portal page worked it out and posted it here, so a closed window
     /// meant no reminder — which is why the app used to reopen the window. Now the app asks the same
     /// endpoint the page asks (/api/v1/casting/me/alerts, with the session the page handed over) and
-    /// draws the balloon itself: the lecture decides, the server decides when (config.reminderLeadMinutes,
+    /// draws the reminder card itself: the lecture decides, the server decides when (config.reminderLeadMinutes,
     /// 10 minutes by default, repeated until the class is actually being cast), and this only turns
     /// what is new into a notification. Nothing about which class is due is decided here.
     ///

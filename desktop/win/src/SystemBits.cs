@@ -117,14 +117,27 @@ namespace NexoraSmartCast
 
         static Icon FromArtwork()
         {
+            using (var small = Artwork(32))
+            {
+                if (small == null) return null;
+                using (small) return Icon.FromHandle(small.GetHicon());
+            }
+        }
+
+        /// <summary>
+        /// The mark as a picture at any size, for the reminder card, which is drawn rather than
+        /// handed to Windows and so needs a bitmap and not a tray icon. Null when this build has no
+        /// artwork embedded, in which case the caller draws its own purple tile.
+        /// </summary>
+        public static Bitmap Artwork(int side)
+        {
+            if (side < 8) side = 8;
             try
             {
                 using (var stream = typeof(AppIcon).Assembly.GetManifestResourceStream("NexoraAppIcon.png"))
                 {
                     if (stream == null) return null;
-                    using (var art = new Bitmap(stream))
-                    using (var scaled = Scaled(art, 32))
-                        return Icon.FromHandle(scaled.GetHicon());
+                    using (var art = new Bitmap(stream)) return Scaled(art, side);
                 }
             }
             catch { return null; }

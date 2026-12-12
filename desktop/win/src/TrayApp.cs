@@ -7,7 +7,7 @@ namespace NexoraSmartCast
     /// <summary>
     /// The tray icon, its menu, and the reminders. Nothing else: it starts no cast (the browser makes
     /// a person choose the window), it never types a password, and it shows no lecture list — it draws
-    /// balloons for lectures the campus server has already decided are due.
+    /// the reminder card for lectures the campus server has already decided are due.
     ///
     /// It used to chase the portal window: because only a live page could work out what was due, a
     /// closed window meant silent reminders, so the app reopened it during teaching hours. The app
@@ -45,7 +45,11 @@ namespace NexoraSmartCast
                 + Environment.NewLine
                 + "this app asks the campus server and shows a notification — with every Nexora window closed."
                 + Environment.NewLine
-                + "It needs the Faculty Portal opened and signed in on this laptop once, to pick up your session.";
+                + "It needs the Faculty Portal opened and signed in on this laptop once, to pick up your session."
+                + Environment.NewLine
+                + "Click a reminder card to open the Faculty Portal. Cards drawn today are listed in"
+                + Environment.NewLine
+                + "reminders-shown.txt, in the Nexora Smart Cast folder in your AppData folder.";
             menu.Items.Add(remindItem);
             menu.Items.Add(new ToolStripSeparator());
             menu.Items.Add("Send me a test reminder", null, delegate { SelfReminder(); });
@@ -86,7 +90,11 @@ namespace NexoraSmartCast
             autoItem.Checked = Autostart.IsEnabled();
             string state = Session.Status();
             string hint = AlertPoller.Hint;
-            remindItem.Text = "Class reminders: " + (hint.Length > 0 ? hint : state);
+            // Naming the last card that actually appeared is the difference between "reminders: on" and
+            // proof: a teacher who watched for one and missed it can see here that it did come.
+            string last = ReminderPopup.LastShownLabel();
+            string line = "Class reminders: " + (hint.Length > 0 ? hint : state);
+            remindItem.Text = last.Length > 0 ? line + " — " + last : line;
         }
 
         void Drain()
@@ -108,15 +116,34 @@ namespace NexoraSmartCast
             if (drainTicks % 20 == 0) RefreshMenu();
         }
 
+        /// A reminder: drawn by the app, and clicking it opens the Faculty Portal.
+        ///
+        /// Windows' own balloon channel is kept only as a fallback for the case where drawing fails.
+        /// It is not the first choice any more because it cannot be trusted to appear at all - on the
+        /// laptops this has been checked on, Windows accepted the balloon and the toast and drew
+        /// neither, while telling the caller nothing had gone wrong. The old `Visible = false;
+        /// Visible = true;` pair that used to sit here was an attempt to work around that; it did not
+        /// work, and toggling the icon also drops a balloon that is already on its way.
         void Show(string title, string body)
         {
             try
             {
-                tray.ShowBalloonTip(12000, title, body, ToolTipIcon.Info);
-                tray.Visible = false;
-                tray.Visible = true;
+                if (ReminderPopup.Show(title, body, OpenPortal)) return;
             }
             catch { }
+            try { tray.ShowBalloonTip(12000, title, body, ToolTipIcon.Info); } catch { }
+        }
+
+        /// Something to read rather than a reminder: it opens nothing when clicked, because the
+        /// message is usually the bad news that opening something would not fix.
+        void Say(string title, string body)
+        {
+            try
+            {
+                if (ReminderPopup.Show(title, body, null, 10000)) return;
+            }
+            catch { }
+            try { tray.ShowBalloonTip(10000, title, body, ToolTipIcon.Info); } catch { }
         }
 
         void SelfReminder()
@@ -156,10 +183,10 @@ namespace NexoraSmartCast
             }
             /* Asked before the window is opened, not after: a browser page against an address that
                answers nothing shows its own "Hmmm... can't reach this page" error, and a teacher
-               takes that for a broken app. The balloon says what to do instead. */
+               takes that for a broken app. The card says what to do instead. */
             if (!PortalAddress.Reachable())
             {
-                Show(Settings.AppName, "No Nexora server is answering at " + Settings.ServerUrl
+                Say(Settings.AppName, "No Nexora server is answering at " + Settings.ServerUrl
                     + ". Start the server on this computer, or right-click this icon and set the address your IT desk gives you.");
                 return;
             }
@@ -190,7 +217,7 @@ namespace NexoraSmartCast
             Settings.ServerUrl = normalised;
             try { Settings.Save(); } catch { }
             RefreshMenu();
-            Show(Settings.AppName, "Server set to " + Settings.ServerUrl);
+            Say(Settings.AppName, "Server set to " + Settings.ServerUrl);
             return true;
         }
 

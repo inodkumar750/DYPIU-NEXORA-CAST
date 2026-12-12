@@ -112,7 +112,9 @@ if (Test-Path $manifest) { $win32manifest = @('/win32manifest:' + $manifest) }
 # The tray app. Program.cs owns Main, so Installer.cs is deliberately not in this list. Session.cs and
 # AlertPoller.cs are the reminders: the session the portal hands over, and the app asking the server
 # with it, which is what lets a reminder arrive with every Nexora window closed.
-$appFiles = @('Settings.cs', 'Notifier.cs', 'SystemBits.cs', 'PortalAddress.cs', 'Session.cs', 'AlertPoller.cs', 'TrayApp.cs', 'Program.cs') |
+# ReminderPopup.cs is the reminder itself: the card the app draws at the corner of the screen, because
+# Windows' own balloon channel silently drops notifications for apps it was never introduced to.
+$appFiles = @('Settings.cs', 'Notifier.cs', 'SystemBits.cs', 'PortalAddress.cs', 'Session.cs', 'AlertPoller.cs', 'ReminderPopup.cs', 'TrayApp.cs', 'Program.cs') |
     ForEach-Object { Join-Path $src $_ }
 # The tray picture goes in as a resource as well: the tray needs an Icon object at run time, and
 # reading the same artwork keeps the corner of the screen and the Desktop shortcut identical. It is
