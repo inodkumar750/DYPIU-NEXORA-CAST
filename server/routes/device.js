@@ -147,10 +147,22 @@ const pairLimiter = rateLimitMiddleware({ windowMs: 60_000, max: 30 });
 
 /**
  * A display that is already registered (it holds a screen id and the device key that came back with
- * the pairing) may ask for a code that belongs to itself. Always-checked key, whatever
- * CAMPUSCAST_REQUIRE_DEVICE_KEY says: this call puts the display's own id on the code, so it has to
- * prove it is that display. Without it an anonymous code shown on a paired TV would make the next
- * teacher who typed it register a second screen for the same set.
+ * the pairing) may ask for a code that belongs to itself. This call puts the display's own id on the
+ * code, so it should prove it is that display: without a key, an anonymous code shown on a paired TV
+ * would make the next teacher who typed it register a second screen for the same set.
+ *
+ * A key that no longer verifies is the other case, and in practice the common one. The key is a
+ * signature made with the server's secret, so a redeploy that renews that secret (no
+ * CAMPUSCAST_AUTH_SECRET set, nothing left of server/.auth-secret) invalidates every display's copy
+ * in the same second the update lands. Refusing there is a dead end the TV cannot walk out of by
+ * itself: it has no picture, no code, and no way to hand back a key it stopped believing in, so the
+ * wall stays blank until someone reinstalls the app. So when the id is a screen we actually run, the
+ * code for that screen is issued anyway. The id is the display's own, the code appears only on that
+ * one screen, and the pairing still completes only when a teacher types it; and a bound code cannot
+ * create the second screen the strict check was written to prevent. The adoption that follows sends
+ * the display a key signed with the current secret, which is what heals it for good.
+ * CAMPUSCAST_REQUIRE_DEVICE_KEY=1 still demands the key, and an id we do not run is answered with
+ * the same anonymous code a never-paired TV gets rather than with news about the screen list.
  */
 router.post(
   '/pair/start',
@@ -159,9 +171,19 @@ router.post(
     const screenId = String(req.headers['x-screen-id'] || req.body?.screenId || '').trim();
     const deviceKey = String(req.headers['x-device-key'] || req.body?.deviceKey || req.query.key || '').trim();
     if (screenId) {
-      if (!verifyDeviceKey(screenId, deviceKey)) throw new HttpError(401, 'This display could not be recognised, so no code was issued.');
-      res.json({ success: true, ...(await startPairingForScreen({ screenId, ip: cleanIp(req.ip), userAgent: req.headers['user-agent'] })) });
-      return;
+      const recognised = verifyDeviceKey(screenId, deviceKey);
+      if (!recognised) {
+        if (config.requireDeviceKey) throw new HttpError(401, 'This display could not be recognised, so no code was issued.');
+        console.warn(`[pairing] ${screenId} at ${cleanIp(req.ip)} asked for a code with a key that no longer matches`);
+      }
+      try {
+        res.json({ success: true, ...(await startPairingForScreen({ screenId, ip: cleanIp(req.ip), userAgent: req.headers['user-agent'] })) });
+        return;
+      } catch (err) {
+        // Only a display whose key checked out is told its screen is gone; a stranger guessing ids
+        // just gets an anonymous code, the same one a TV that has never paired receives.
+        if (recognised || err?.status !== 404) throw err;
+      }
     }
     res.json({ success: true, ...(await startPairing(cleanIp(req.ip), req.headers['user-agent'])) });
   })

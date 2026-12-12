@@ -80,6 +80,13 @@ Names below are exactly as `server/config.js`, `server/db.js` and `docker-compos
 `DB_PASSWORD` and `CAMPUSCAST_AUTH_SECRET` have no defaults and the compose file refuses to start
 without them. Keep this file readable by root only; never commit it.
 
+Set `CAMPUSCAST_AUTH_SECRET` wherever the app runs, including hPanel → **Web Apps**, where the same
+names go in the environment list. Without it the server writes `server/.auth-secret` and a redeploy
+rebuilds the app directory without that file, so every deploy gets a fresh secret: everyone is logged
+out, and every TV's device key — a signature made with that secret — stops verifying on the same
+second. A display can recover from a stale key now (it is given a fresh code and a fresh key when the
+teacher adopts it), but the logout happens on each deploy until the secret is set in the environment.
+
 ```ini
 # database (compose starts MariaDB itself, so DB_HOST stays "db")
 DB_PASSWORD=<a long password you make up>
