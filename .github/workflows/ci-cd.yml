@@ -8,7 +8,10 @@ on:
 
 concurrency:
   group: ci-cd-${{ github.ref }}
-  cancel-in-progress: false
+  # A push replaces the run in front of it instead of queueing behind it forever. With false, a
+  # run that never gets a runner holds the group and every later push sits "Pending" until it is
+  # cancelled by the next push - which is how the list filled up with cancelled runs.
+  cancel-in-progress: true
 
 jobs:
   test:
@@ -33,8 +36,13 @@ jobs:
   deploy:
     name: Deploy to campus server
     needs: test
-    # Only deploy from main (never from pull requests)
-    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    # Runs only when started by hand from the Actions page ("Run workflow" on main). It needs a
+    # machine registered as a runner with the label "nexora" (Settings -> Actions -> Runners); none
+    # is registered, so running it on every push made every push wait forever for a runner that
+    # does not exist. The public site is unaffected: Hostinger's Web Apps pulls main and builds it
+    # itself, so a push is already live without this job. Start this job manually, or register the
+    # runner, when the campus Docker server is put into service.
+    if: github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch'
     runs-on: [self-hosted, nexora]
     environment: production
     steps:
