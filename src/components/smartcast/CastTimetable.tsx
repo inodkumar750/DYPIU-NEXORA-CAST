@@ -104,7 +104,9 @@ const displayFacts = (d: CastDevice, holderName: string) =>
       : portalOnly(d)
         ? `Screen id ${d.id} · paired from the Faculty Portal`
         : [d.building, d.floor, d.location].filter(Boolean).join(' · ') || null,
-    holderName ? `filed under ${holderName} — ticking moves it here` : 'not filed under a classroom yet',
+    /* Only where it stands today — the row itself carries the instruction ("Tick to move it here"), so the
+       small print does not have to repeat it and can stay a plain status line. */
+    holderName ? `already filed under ${holderName}` : null,
     d.castingEnabled ? null : 'casting off',
     d.connectionStatus || null,
   ].filter(Boolean).join(' · ');
@@ -133,7 +135,7 @@ const displaysByClassroom = (
         ? 'Not filed under a classroom yet'
         : key === roomName.trim()
           ? 'In this classroom'
-          : `Filed under ${key} — ticking moves it here`,
+          : `Filed under ${key}`,
       rank: key === roomName.trim() ? 0 : key === UNFILED ? 1 : 2,
       items: items.sort((a, b) => displayLabel(a).localeCompare(displayLabel(b))),
     }))
@@ -1055,16 +1057,27 @@ export const CastTimetable: React.FC<Props> = ({ pushToast }) => {
                                   // tick moves it here instead of refusing. Nothing in this list is greyed
                                   // out, because "why is this one hidden from me" was the whole complaint.
                                   const moving = moveBusy === `${c.id}:${d.id}`;
+                                  /* A pale border, grey small print and a bare tick mark read as "this one is
+                                     switched off for me" — which was the complaint about the hidden list.
+                                     Every row now carries its own instruction in purple, in the words the tick
+                                     actually performs, so it reads as something to do rather than a status. */
+                                  const action = moving
+                                    ? 'Moving it here…'
+                                    : holder
+                                      ? `Tick to move it to ${c.name}`
+                                      : mine
+                                        ? `Ticked — a cast to ${c.name} reaches it`
+                                        : `Tick to add it to ${c.name}`;
                                   return (
                                     <label
                                       key={d.id}
                                       className={`flex items-start gap-2.5 rounded-lg border px-3 py-2.5 text-[13px] ${mine
                                         ? 'border-[#500071] bg-[#FAF8FC] text-[#290044]'
-                                        : 'border-[#E6E0EC] text-[#290044] hover:border-[#500071]/60 hover:bg-[#FAF8FC]'} ${moving ? 'opacity-60' : 'cursor-pointer'}`}
+                                        : 'border-[#D8CFE2] bg-white text-[#290044] hover:border-[#500071] hover:bg-[#F6F1FA]'} ${moving ? 'opacity-70' : 'cursor-pointer'}`}
                                     >
                                       <input
                                         type="checkbox"
-                                        className="mt-0.5 h-4 w-4 accent-[#500071] shrink-0"
+                                        className="mt-0.5 h-[18px] w-[18px] accent-[#500071] shrink-0 cursor-pointer"
                                         checked={mine}
                                         disabled={moving}
                                         onChange={() => (holder ? moveDisplay(c, d, holder) : toggleScreen(c, d.id, !mine))}
@@ -1074,13 +1087,16 @@ export const CastTimetable: React.FC<Props> = ({ pushToast }) => {
                                           {displayLabel(d)}
                                           {d.castingEnabled ? '' : ' (casting off)'}
                                         </span>
-                                        <span className="block text-[11px] text-[#8A7A98] leading-snug mt-0.5 break-words">
+                                        <span className="block text-[11px] text-[#6C5B7B] leading-snug mt-0.5 break-words">
                                           {/* "Offline" alone does not say whether this is the TV itself
                                               switched off or an entry nothing ever used. Only the screen list
                                               knows if it ever reported in, so say which of the two it is. */}
                                           {moving
                                             ? 'Moving it here…'
                                             : `${displayFacts(d, holder ? holder.name : '')}${hasReportedIn(d.id) ? '' : ' · never reported in'}`}
+                                        </span>
+                                        <span className={`block text-[11px] font-semibold leading-snug mt-1 ${mine ? 'text-[#290044]' : 'text-[#500071]'}`}>
+                                          {action}
                                         </span>
                                       </span>
                                     </label>
@@ -1099,7 +1115,7 @@ export const CastTimetable: React.FC<Props> = ({ pushToast }) => {
                           <button
                             type="button"
                             onClick={() => setOpenOthers(opened ? '' : c.id)}
-                            className="mt-1.5 inline-flex items-center gap-1.5 rounded-lg border border-[#E6E0EC] bg-white px-2.5 py-1.5 text-[11px] font-semibold text-[#500071] hover:border-[#500071]/60 hover:bg-[#FAF8FC]"
+                            className="mt-1.5 inline-flex items-center gap-1.5 rounded-lg border border-[#500071]/45 bg-[#F6F1FA] px-3 py-1.5 text-[11px] font-semibold text-[#500071] hover:border-[#500071] hover:bg-[#EFE6F6] active:bg-[#E6DAF0]"
                           >
                             {opened ? <ChevronUp className="w-3.5 h-3.5" /> : <ChevronDown className="w-3.5 h-3.5" />}
                             {opened ? 'Hide' : 'Show'} the {otherCount} other registered {otherCount === 1 ? 'display' : 'displays'}
