@@ -481,8 +481,18 @@ export const FacultyPortalPage: React.FC<Props> = ({ pushToast }) => {
   /** Displays the classroom list does not cover — a projector never filed under a room number. */
   const looseScreens = useMemo(() => {
     const filed = new Set((portal?.classrooms || []).flatMap((c) => c.screens.map((s) => s.screenId)));
-    return (portal?.displays || []).filter((d) => !filed.has(d.screenId));
-  }, [portal]);
+    const list = (portal?.displays || []).filter((d) => !filed.has(d.screenId));
+    /* A display paired by its code a moment ago is not in the polled list yet — the portal refreshes
+       every 20 s — and on a day with no lecture it is not filed under a classroom either, so it had no
+       option at all. The pairing had already chosen it (and START CASTING was enabled), but the box
+       fell back to "Choose a classroom…": the right television selected, and nothing to show it. Its
+       own entry stands in until the poll catches up. */
+    if (screenId && !classroomId && paired && paired.screenId === screenId && !filed.has(screenId)
+        && !list.some((d) => d.screenId === screenId)) {
+      list.push(paired);
+    }
+    return list;
+  }, [portal, screenId, classroomId, paired]);
 
   const roomOptions = portal?.classrooms || [];
   /* Rooms come in two kinds now. "Today" are the ones this teacher's timetable names for today; the
@@ -810,7 +820,9 @@ export const FacultyPortalPage: React.FC<Props> = ({ pushToast }) => {
                   <optgroup label="Displays not filed under a classroom">
                     {looseScreens.map((d) => (
                       <option key={d.screenId} value={`scr:${d.screenId}`}>
-                        {[d.name, d.building].filter(Boolean).join(' — ')}
+                        {d.classroom
+                          ? `${d.classroom} — ${d.name}`
+                          : [d.name, d.building].filter(Boolean).join(' — ')}
                         {d.ready ? '' : ' (not ready)'}
                       </option>
                     ))}
@@ -819,7 +831,8 @@ export const FacultyPortalPage: React.FC<Props> = ({ pushToast }) => {
               </select>
               {roomOptions.length === 0 && looseScreens.length === 0 && (
                 <p className="text-[12px] text-[#8A7A98] leading-snug">
-                  Nothing to choose yet: a classroom appears here on a day you are scheduled to teach in it.
+                  Nothing to choose yet: a room appears here as soon as a display is registered for it, and
+                  today&apos;s classrooms appear on a day you are scheduled to teach in them.
                 </p>
               )}
               {/* Rooms on today's timetable that no display is filed under: said out loud, with the

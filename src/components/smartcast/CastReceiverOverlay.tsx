@@ -168,20 +168,17 @@ export const CastReceiverOverlay: React.FC<Props> = ({ state, videoRef, screenNa
 
   return (
     <>
-      {/* The black wall the picture hangs on.
-          It covers at least the whole visible glass, and it is moved by the same distance the visible
-          glass has moved inside the page. Both halves matter, and getting only one of them is what
-          produced the blank strip down one side of a classroom TV:
-            - sized to the visible area only and pinned at the top left of the layout viewport, an
-              engine that reports its visible area smaller than the page (a system strip, an in-app
-              bar, a page zoom) left the rest of the glass unpainted, and the stage behind it showed;
-            - sized to the whole layout viewport (100vw x 100vh) and centred inside it, the picture
-              was centred in the WRONG rectangle: the visible part starts further in, so the picture
-              hung over the near edge and stopped short of the far one - a slide cut off on the left
-              with black on the right, which no letterbox setting can repair.
-          `100vw` is also wider than the part the browser can actually draw whenever a scrollbar is
-          present, so it is not used at all: the wall is measured, and measured against the larger of
-          the two numbers so a panel that reports a wide visible area is covered too.
+      {/* The black wall the picture hangs on: the whole region the browser can paint, which for a
+          fixed layer means the layout viewport - `measureScreen()`'s normal answer.
+          This wall used to be cut down to the visual viewport and pushed by its offsets, on the theory
+          that a TV reports a visible area smaller than the page (a system strip, an in-app bar). In a
+          classroom that theory cost more than it paid: an Android WebView reserves room for a keyboard
+          or a remote it never draws over the page, so the wall came out smaller than the glass and
+          shifted down and right - black across the top, a wider black band down the right, the slide
+          cut off at the bottom-left. Covering the layout viewport cannot leave a band: it is the whole
+          drawable area by definition. The only case the smaller box is right for is a genuine pinch
+          zoom, and measureScreen() still reports that one, which is why the shift is applied here.
+          `100vw` is not used: it counts a scrollbar the browser would not paint into.
           Worst case with a wrong measurement is a slightly smaller picture on black - never a cut-off
           slide and never a stray band of signage. */}
       <div

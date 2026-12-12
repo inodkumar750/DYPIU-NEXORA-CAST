@@ -57,29 +57,38 @@ export type ScreenBox = { width: number; height: number; left: number; top: numb
 /**
  * The part of the screen the player can actually paint on, and where that part sits.
  *
- * `100vh` and `position: fixed` are both measured against the layout viewport, which on a TV
- * WebView is not always the visible glass: a system strip or a page zoom leaves a band that the
- * signage background shows through - the purple strip under the picture. The visual viewport is the
- * part a person can see, so the letterbox is built from that, with the window numbers as the
- * fallback for engines that have no visualViewport at all.
+ * A cast layer is pinned with `position: fixed`, and a fixed layer is laid out against the LAYOUT
+ * viewport - which is exactly the region the browser is able to paint, because the browser's own
+ * window is what the TV turns into pictures. So the layout viewport is the honest answer, and using
+ * anything smaller leaves the glass uncovered: the wall stops short of the top and the right, the
+ * slide is cut off at the bottom-left, and no amount of letterbox maths can fill a band outside the
+ * box it is drawing in.
  *
- * The position matters as much as the size. A layer pinned with `fixed inset-0` sits at the top left
- * of the LAYOUT viewport, so when the visible part is smaller than that - zoomed page, a panel that
- * reports a strip - anything centred inside the layout viewport is off centre on the glass, and
- * stops short of the far edge while hanging over the near one. That is a black band down one side
- * with the slide cut off on the other, which no amount of letterbox maths can undo, because the
- * box itself is in the wrong place. `offsetLeft`/`offsetTop` say how far the visible part has moved,
- * so the layer can be moved by the same amount and centred where a person is actually looking.
+ * The earlier version trusted `visualViewport` instead, and that is what the black bands came from.
+ * A TV WebView regularly reports a visual viewport smaller than, and shifted inside, its layout
+ * viewport while nobody has zoomed anything - the Android WebView reserves room for a software
+ * keyboard, an on-screen remote, or a system strip it never actually shows over the page. Shrinking
+ * and translating the wall by those numbers moved it down and right and left the two bands the
+ * teacher sees. `window.innerWidth/innerHeight` are what a fixed layer really gets, so they win.
+ *
+ * The one case the visual viewport is still right for is a real pinch zoom: at scale > 1 the visible
+ * part genuinely is smaller than the layout viewport and does move, so its size and offsets are used
+ * there. A tolerance keeps a WebView that reports 1.0000001 for what is no zoom at all.
  */
+const ZOOM_TOLERANCE = 1.01;
+
 export function measureScreen(): ScreenBox {
   const vv = window.visualViewport;
-  const width = Math.round(Math.min(vv?.width ?? window.innerWidth, window.innerWidth));
-  const height = Math.round(Math.min(vv?.height ?? window.innerHeight, window.innerHeight));
+  if (!vv || vv.scale <= ZOOM_TOLERANCE) {
+    return { width: window.innerWidth, height: window.innerHeight, left: 0, top: 0 };
+  }
+  const width = Math.round(Math.min(vv.width, window.innerWidth));
+  const height = Math.round(Math.min(vv.height, window.innerHeight));
   return {
     width: width > 0 ? width : window.innerWidth,
     height: height > 0 ? height : window.innerHeight,
-    left: Math.max(0, Math.round(vv?.offsetLeft ?? 0)),
-    top: Math.max(0, Math.round(vv?.offsetTop ?? 0)),
+    left: Math.max(0, Math.round(vv.offsetLeft)),
+    top: Math.max(0, Math.round(vv.offsetTop)),
   };
 }
 

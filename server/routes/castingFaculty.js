@@ -217,6 +217,30 @@ router.get('/me/portal', asyncHandler(async (req, res) => {
       scheduledToday: false,
     });
   }
+  /* Neither list above can reach a display that is not filed under a classroom. It has no row in
+     cast_classrooms, and with no lecture today (a Saturday, an exam day, a swapped room) there was no
+     timetable row pointing at it either. That is the case right after a teacher pairs with the code on
+     the screen: the pairing answers "was already paired. Selected it for you." — and on a day with no
+     lecture there is no class to file it under, so nothing was filed — yet the picker went on showing
+     "Choose a classroom…" with no way to reach that very television. Any active display the classrooms
+     above do not already cover is therefore offered on its own. POST /sessions takes a bare screenId
+     and re-checks the display itself, so this only widens what can be chosen, not what is allowed. */
+  const covered = new Set(displays.map((d) => d.screenId));
+  for (const c of classrooms) for (const d of c.screens) covered.add(d.screenId);
+  const [unfiled] = await pool.query(
+    `SELECT s.id FROM screens s
+      WHERE s.is_active = 1
+        AND NOT EXISTS (SELECT 1 FROM cast_classroom_screens cs WHERE cs.screen_id = s.id)
+        AND NOT EXISTS (SELECT 1 FROM cast_classrooms c WHERE c.screen_id = s.id)
+      ORDER BY s.name LIMIT 60`,
+  );
+  for (const row of unfiled) {
+    if (covered.has(row.id)) continue;
+    const d = await displayState(row.id);
+    if (!d) continue;
+    covered.add(row.id);
+    displays.push(d);
+  }
   const current = lectures.find((l) => l.status === 'Ongoing') || null;
   const next = lectures.find((l) => l.startAt > nowSql) || null;
   /* The whole week of this teacher's own timetable, so an empty list today can be explained instead of
