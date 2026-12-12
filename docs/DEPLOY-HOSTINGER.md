@@ -301,3 +301,69 @@ set — which is the actual reason to set it.
 
 `CAMPUSCAST_REQUIRE_DEVICE_KEY=1` (section 4) only makes sense after this: enforcing the key while the
 secret keeps changing guarantees every TV is refused.
+
+## 12. A classroom nobody has to touch: no remote, no menu, no choosing
+
+Goal: the room is switched on (one switch, or the faculty walks in and the TV is already there) and the
+display is **ready to receive a cast**, with nothing to pick on the TV itself. That is how the campus should
+run, and most of it is already built. Three separate things make it up — the app, the TV's own two settings,
+and the projector.
+
+### The app starts itself (already in the builds)
+
+| Display | What runs on it | What happens when it is powered on |
+|---|---|---|
+| Android TV / Android box or stick | the NEXORA TV app (`android-tv-app/`) | `BootReceiver` fires on `BOOT_COMPLETED` / `LOCKED_BOOT_COMPLETED` / `QUICKBOOT_POWERON` and starts the player again by itself, as long as **Launch on startup** was ticked at setup (it is ticked by default) and the server address was saved once. `AutoLaunchService` keeps it up and brings it back if the launcher pushes it away. |
+| LG webOS TV | the DYPIU OS loader (`webos-app/`) | It is installed as the TV's **home** app (Home Chooser picks it), so the TV boots into DYPIU OS: boot video → home screen → signage after the idle time. See `webos-app/PROVISIONING.md`. |
+| Plain consumer TV, no app possible | a stick or mini-PC on its HDMI | Same as the first row, on the stick. The TV itself only has to be on the right input (next subsection). |
+| Projector | nothing at all | A projector has no app and no menu to choose from: it shows the HDMI it is fed. See "The projector" below. |
+
+Two one-time choices make the Android route fully hands-off:
+
+1. **Make it the Home app.** The manifest carries `KioskHomeAlias` with `category.HOME`, so on the box's own
+   "Default home app" / "Startup app" setting you can name NEXORA. Then a boot, and the HOME key, both land on
+   the player instead of the vendor's launcher — nothing to select, ever.
+2. **Grant usage access once** (`adb shell appops set <package> GET_USAGE_STATS allow`) if you want the
+   home-watch to keep pulling the TV back after something else comes to the front. Without it the app says
+   `home watch OFF: usage access not granted` on its own status line, and everything else still works.
+
+After the first pairing there is nothing to press again: an unpaired TV opens straight onto its pairing code,
+a paired one straight onto the campus home/signage screen. §11 is what keeps that true after a deploy.
+
+### The two settings that are the TV's, not the app's
+
+These are the only reasons a room still needs a remote, and both are one-time settings on the TV. Brand wording
+differs — look for the nearest name, and check it on the set you actually have (I cannot see these menus).
+
+1. **Power.** Consumer TVs almost always go back to *standby* after a power cut, so a switched socket alone
+   will not wake the screen. Use whichever applies:
+   - **HDMI-CEC** — names: *Anynet+* (Samsung), *SimLink / Simplink* (LG), *BRAVIA Sync* (Sony), *EasyLink*
+     (Philips), *System Audio Control / Device power on*. Turn it on and allow the connected device to switch
+     the TV on: the box/mini-PC waking up brings the screen up with it.
+   - **AC Power On / Power On after Power Failure** on commercial and signage displays — set it to *On* and the
+     screen boots by itself the moment the socket is live. This is the setting that makes a wall switch or a
+     timer enough for a whole floor.
+2. **Input.** So the TV opens on the right HDMI instead of "Live TV":
+   - **Input / Source auto-switch** (switch to the HDMI that starts sending a signal), or
+   - **Input lock / Last used input** so it returns to the same HDMI every time, or
+   - on hospitality/professional sets, a **fixed boot source** (boot straight into HDMI 2). This is the cleanest
+     answer for a classroom and is worth asking the vendor about when a floor is being fitted.
+
+### The projector
+
+A projector is the easiest one to keep remote-free, because there is nothing on it to choose: it displays the
+HDMI cable. So put the player on the machine that feeds that cable — a mini-PC or the classroom PC, always on,
+opening the kiosk player page (`/tv?kiosk=1`) at startup — and set on the projector:
+**Source Auto Select → off/locked** to its HDMI input, and **Auto Power On / Power On by Signal** so it lights
+up when the PC wakes. Then the projector is ready the moment the PC is, and the cast appears without anyone
+touching it. The display row in Screen Management still needs its own registration and *casting enabled*, or
+the cast skips it with the reason "cannot receive casting right now".
+
+### The one remaining wait (LG home screens)
+
+While the DYPIU OS home screen is up, the signage player is deliberately unloaded (that is the lag fix), so a
+cast that starts at that moment is picked up when the home screen next falls back to signage — the idle time,
+2 minutes by default — instead of in the same second. A TV already sitting on signage, and every Android
+player, take the cast immediately. Making an incoming cast pull an LG off its home screen at once needs the
+loader to watch for it while the home screen is up; that is a small change to `webos-app/app/index.html` plus a
+"does this screen have a cast starting" check on the server, and is not done yet.
