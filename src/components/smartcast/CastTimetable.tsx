@@ -77,6 +77,53 @@ const roleScreenId = (roomName: string, def: typeof ROOM_ROLES[number]) =>
 const roleScreenName = (roomName: string, def: typeof ROOM_ROLES[number]) =>
   `${String(roomName || '').trim()} ${def.role}`;
 
+/** How a registered display is named in words. A device can be registered without a name (the screen id
+    is what the TV shows), so fall back to its position and then to the id — a tick-box row must never
+    come out blank, it looks like a broken control rather than an unnamed screen. */
+const displayLabel = (d: CastDevice) =>
+  d.name?.trim() || [d.building, d.floor, d.location].filter(Boolean).join(' ') || d.id;
+
+/** Small print under a display's name: what it is, whether it is reachable, and which classroom already
+    owns it. Built from what is known so a row never reads as an empty line. */
+const displayFacts = (d: CastDevice, holderName: string) =>
+  [
+    d.deviceType || null,
+    holderName ? `already in ${holderName}` : 'not filed under a classroom yet',
+    d.castingEnabled ? null : 'casting off',
+    d.connectionStatus || null,
+  ].filter(Boolean).join(' · ');
+
+/* The group a display with no classroom of its own goes into. */
+const UNFILED = '';
+
+/** The registered displays split into one group per classroom, so the list under a classroom number reads
+    top-down: yours, then the ones nobody has filed yet, then the ones already taken by another room —
+    each under a heading that says whose it is, instead of one long flat column to squint at. */
+const displaysByClassroom = (
+  list: CastDevice[],
+  roomName: string,
+  holderOf: (d: CastDevice) => string,
+) => {
+  const groups = new Map<string, CastDevice[]>();
+  for (const d of list) {
+    const key = holderOf(d).trim() || UNFILED;
+    const bucket = groups.get(key);
+    if (bucket) bucket.push(d); else groups.set(key, [d]);
+  }
+  return [...groups.entries()]
+    .map(([key, items]) => ({
+      key,
+      heading: key === UNFILED
+        ? 'Not filed under a classroom yet'
+        : key === roomName.trim()
+          ? 'In this classroom'
+          : `Already in ${key}`,
+      rank: key === roomName.trim() ? 0 : key === UNFILED ? 1 : 2,
+      items: items.sort((a, b) => displayLabel(a).localeCompare(displayLabel(b))),
+    }))
+    .sort((a, b) => a.rank - b.rank || a.heading.localeCompare(b.heading));
+};
+
 const blank = (): Draft => ({
   id: '',
   facultyUserId: '',
@@ -749,6 +796,10 @@ export const CastTimetable: React.FC<Props> = ({ pushToast }) => {
         isOpen={manageRooms}
         onClose={() => setManageRooms(false)}
         title="Classrooms"
+        /* The widest box the dialog framework has. At the default size the row split three narrow columns
+           and the display tick-boxes came out about 200px wide — the names truncated to nothing and the
+           list looked like a column of empty boxes. */
+        size="xl"
         subtitle="The one place classrooms are added. Rooms as they are written on the door; a timetable slot picks from this list and a timetable sheet adds its rooms by themselves. Tick the displays a room has — Projector, L-TV, R-TV — to make it a group: one cast to that classroom number then reaches all of them."
         footer={<CastButton onClick={() => setManageRooms(false)}><X className="w-3.5 h-3.5" /> Close</CastButton>}
       >
@@ -792,10 +843,11 @@ export const CastTimetable: React.FC<Props> = ({ pushToast }) => {
                 const typed = roomEdits[c.id] ?? c.name;
                 const dirty = typed.trim() !== c.name;
                 return (
-                  /* items-start, not items-end: each column holds a caption, a control and a caption, and
-                     the columns are different heights. Aligning the bottoms used to drag the short columns
-                     down; aligning the tops keeps every caption on one line and every control under it. */
-                  <li key={c.id} className="px-4 py-3 grid grid-cols-1 sm:grid-cols-[minmax(0,1fr)_minmax(0,1fr)_auto] gap-3 items-start bg-white">
+                  /* Two columns, not three: the classroom name and its Remove button on the top line, the
+                     displays underneath across the whole width. With three equal columns the display list
+                     was squeezed into a narrow strip, so the names were cut off and the tick-boxes looked
+                     empty. items-start keeps each caption on its own line above its control. */
+                  <li key={c.id} className="px-4 py-4 grid grid-cols-1 sm:grid-cols-[minmax(0,1fr)_auto] gap-x-4 gap-y-3 items-start bg-white">
                     <div>
                       <span className="block text-[12px] font-semibold text-[#645573] mb-1">Classroom</span>
                       <div className="flex items-center gap-2">
@@ -821,8 +873,9 @@ export const CastTimetable: React.FC<Props> = ({ pushToast }) => {
                     </div>
                     {/* What is mounted in this room, ticked by role. Tick Projector + L-TV + R-TV and
                         the room becomes a 3-screen group under its own number, so faculty picking "A612"
-                        put the lesson on all three at once. Untick all and it is reminders only again. */}
-                    <div>
+                        put the lesson on all three at once. Untick all and it is reminders only again.
+                        The second row, full width, so the tick-boxes have room to be read. */}
+                    <div className="sm:col-span-2 sm:row-start-2">
                       <span className="block text-[12px] font-semibold text-[#645573] mb-1">
                         Displays in this classroom
                         {c.screenCount ? (
@@ -831,25 +884,34 @@ export const CastTimetable: React.FC<Props> = ({ pushToast }) => {
                           </span>
                         ) : null}
                       </span>
-                      <div className="flex flex-wrap items-center gap-x-4 gap-y-1.5 rounded-lg border border-[#E6E0EC] bg-[#FAF8FC] px-2.5 py-2">
+                      {/* Each role is a whole clickable card, not a bare tick-box in a row of text: the
+                          box and the word sit in a bordered pill that shades when ticked, so the state is
+                          obvious from across the room and the click target is the card, not 16px. */}
+                      <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 rounded-lg border border-[#E6E0EC] bg-[#FAF8FC] p-2">
                         {ROOM_ROLES.map((def) => {
                           const id = roleScreenId(c.name, def);
                           const ticked = (c.screens || []).some((s) => s.id === id || s.name.toLowerCase() === roleScreenName(c.name, def).toLowerCase());
                           return (
-                            <label key={def.suffix} className="flex items-center gap-1.5 text-[13px] text-[#290044] whitespace-nowrap">
+                            <label
+                              key={def.suffix}
+                              className={`flex items-center gap-2 rounded-lg border px-3 py-2 text-[13px] font-semibold cursor-pointer ${ticked ? 'border-[#500071] bg-white text-[#290044]' : 'border-[#E6E0EC] bg-white/60 text-[#645573] hover:border-[#500071]/50'}`}
+                            >
                               <input
                                 type="checkbox"
-                                className="accent-[#500071] shrink-0"
+                                className="h-4 w-4 accent-[#500071] shrink-0"
                                 checked={ticked}
                                 disabled={roleBusy === `${c.id}:${def.suffix}`}
                                 onChange={() => toggleRole(c, def, !ticked)}
                               />
-                              {def.role}
+                              <span className="min-w-0 truncate">
+                                {def.role}
+                                <span className="block text-[11px] font-normal text-[#8A7A98]">{def.deviceType}</span>
+                              </span>
                             </label>
                           );
                         })}
                       </div>
-                      <span className="block text-[12px] font-semibold text-[#645573] mt-2 mb-1">
+                      <span className="block text-[12px] font-semibold text-[#645573] mt-3 mb-1.5">
                         Or file a display that is already registered
                       </span>
                       {(castable.length ? castable : displays).length === 0 ? (
@@ -858,29 +920,61 @@ export const CastTimetable: React.FC<Props> = ({ pushToast }) => {
                           classroom its own projector / TVs, or register the hardware first and file it here.
                         </p>
                       ) : (
-                        <div className="max-h-[124px] overflow-y-auto rounded-lg border border-[#E6E0EC] divide-y divide-[#F0EBF4] bg-white">
-                          {(castable.length ? castable : displays).map((d) => {
-                            const mine = (c.screens || []).some((s) => s.id === d.id);
-                            const holder = mine ? undefined : roomHolding(d.id, c.id);
-                            return (
-                              <label
-                                key={d.id}
-                                className={`flex items-center gap-2 px-2.5 py-1.5 text-[13px] ${holder ? 'text-[#8A7A98]' : 'text-[#290044] hover:bg-[#FAF8FC]'}`}
-                              >
-                                <input
-                                  type="checkbox"
-                                  className="accent-[#500071] shrink-0"
-                                  checked={mine}
-                                  disabled={Boolean(holder)}
-                                  onChange={() => toggleScreen(c, d.id, !mine)}
-                                />
-                                <span className="truncate">{d.name}{d.castingEnabled ? '' : ' (casting off)'}</span>
-                                {holder && (
-                                  <span className="ml-auto shrink-0 text-[11px] text-[#8A7A98]">in {holder.name}</span>
-                                )}
-                              </label>
-                            );
-                          })}
+                        /* Grouped by the classroom it already belongs to, and one display per row in two
+                           wide columns, so the names are read instead of guessed. The box is tall enough to
+                           show a dozen at a time and still scrolls when there are more. */
+                        <div className="max-h-[320px] overflow-y-auto rounded-xl border border-[#E6E0EC] bg-white">
+                          {displaysByClassroom(
+                            castable.length ? castable : displays,
+                            c.name,
+                            (d) => {
+                              if ((c.screens || []).some((s) => s.id === d.id)) return c.name;
+                              const holder = roomHolding(d.id, c.id);
+                              return holder ? holder.name : '';
+                            },
+                          ).map((g) => (
+                            <div key={g.key} className="border-b border-[#F0EBF4] last:border-b-0">
+                              <div className="sticky top-0 z-10 flex items-baseline gap-2 bg-[#F7F3FA] px-3 py-1.5 border-b border-[#F0EBF4]">
+                                <span className="text-[11px] font-semibold uppercase tracking-wide text-[#500071]">{g.heading}</span>
+                                <span className="text-[11px] text-[#8A7A98]">
+                                  {g.items.length} {g.items.length === 1 ? 'display' : 'displays'}
+                                </span>
+                              </div>
+                              <div className="grid grid-cols-1 md:grid-cols-2 gap-2 p-2">
+                                {g.items.map((d) => {
+                                  const mine = (c.screens || []).some((s) => s.id === d.id);
+                                  const holder = mine ? undefined : roomHolding(d.id, c.id);
+                                  return (
+                                    <label
+                                      key={d.id}
+                                      className={`flex items-start gap-2.5 rounded-lg border px-3 py-2.5 text-[13px] ${mine
+                                        ? 'border-[#500071] bg-[#FAF8FC] text-[#290044]'
+                                        : holder
+                                          ? 'border-[#F0EBF4] bg-[#FCFBFD] text-[#8A7A98] cursor-not-allowed'
+                                          : 'border-[#E6E0EC] text-[#290044] hover:border-[#500071]/60 hover:bg-[#FAF8FC] cursor-pointer'}`}
+                                    >
+                                      <input
+                                        type="checkbox"
+                                        className="mt-0.5 h-4 w-4 accent-[#500071] shrink-0"
+                                        checked={mine}
+                                        disabled={Boolean(holder)}
+                                        onChange={() => toggleScreen(c, d.id, !mine)}
+                                      />
+                                      <span className="min-w-0">
+                                        <span className="block font-semibold leading-snug break-words">
+                                          {displayLabel(d)}
+                                          {d.castingEnabled ? '' : ' (casting off)'}
+                                        </span>
+                                        <span className="block text-[11px] text-[#8A7A98] leading-snug mt-0.5 break-words">
+                                          {displayFacts(d, holder ? holder.name : '')}
+                                        </span>
+                                      </span>
+                                    </label>
+                                  );
+                                })}
+                              </div>
+                            </div>
+                          ))}
                         </div>
                       )}
                       <p className="text-[11px] text-[#8A7A98] mt-1 leading-snug">
@@ -889,9 +983,10 @@ export const CastTimetable: React.FC<Props> = ({ pushToast }) => {
                           : 'Tick every TV or projector that carries this classroom number.'}
                       </p>
                     </div>
-                    {/* Same caption height as the other columns (kept invisible, it is not a field) so the
-                        button starts at exactly the same height as the classroom box next to it. */}
-                    <div>
+                    {/* Same caption height as the classroom column (kept invisible, it is not a field) so the
+                        button starts at exactly the same height as the classroom box next to it. Pinned to
+                        the top row; the displays take the whole second row. */}
+                    <div className="sm:col-start-2 sm:row-start-1">
                       <span aria-hidden="true" className="block text-[12px] font-semibold text-transparent mb-1 select-none">
                         Remove
                       </span>
