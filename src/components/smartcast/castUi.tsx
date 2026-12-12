@@ -9,18 +9,59 @@ export const CastCard: React.FC<{
   action?: React.ReactNode;
   children: React.ReactNode;
   className?: string;
-}> = ({ title, subtitle, action, children, className = '' }) => (
+  /** "lg" is the casting card on the faculty portal: read across a lecture theatre and on the
+      desktop app's narrower window, so its heading and support line are set bigger. */
+  size?: 'sm' | 'lg';
+}> = ({ title, subtitle, action, children, className = '', size = 'sm' }) => (
   <section
     className={`bg-white border border-[#E6E0EC] rounded-xl shadow-[0_1px_2px_rgba(41,0,68,0.04)] ${className}`}
   >
-    <header className="flex items-start justify-between gap-3 px-5 py-4 border-b border-[#F0EBF4]">
+    <header className={`flex items-start justify-between gap-3 border-b border-[#F0EBF4] ${size === 'lg' ? 'px-6 py-5' : 'px-5 py-4'}`}>
       <div className="min-w-0">
-        <h3 className="text-[15px] leading-[1.35] font-semibold text-[#290044]">{title}</h3>
-        {subtitle && <p className="type-support text-[#645573] mt-0.5">{subtitle}</p>}
+        <h3
+          className={
+            size === 'lg'
+              ? 'text-[22px] leading-[1.25] font-bold tracking-[-0.01em] text-[#290044]'
+              : 'text-[15px] leading-[1.35] font-semibold text-[#290044]'
+          }
+        >
+          {title}
+        </h3>
+        {subtitle && (
+          <p className={`mt-1 ${size === 'lg' ? 'text-[15px] leading-snug text-[#645573]' : 'type-support text-[#645573]'}`}>
+            {subtitle}
+          </p>
+        )}
       </div>
       {action && <div className="shrink-0">{action}</div>}
     </header>
-    <div className="px-5 py-4">{children}</div>
+    <div className={size === 'lg' ? 'px-6 py-5' : 'px-5 py-4'}>{children}</div>
+  </section>
+);
+
+/** One numbered, full-width block of a task — the casting card's steps sit one below the other
+    instead of in side-by-side columns, because each one needs the whole width to be readable. */
+export const StepBlock: React.FC<{
+  n: number;
+  title: string;
+  note?: React.ReactNode;
+  children: React.ReactNode;
+  className?: string;
+}> = ({ n, title, note, children, className = '' }) => (
+  <section className={`rounded-xl border border-[#E0D8E6] bg-white ${className}`}>
+    <header className="flex items-start gap-3 px-5 py-4 border-b border-[#F0EBF4]">
+      <span
+        aria-hidden="true"
+        className="w-9 h-9 shrink-0 grid place-items-center rounded-full bg-[#500071] text-white text-[16px] font-bold"
+      >
+        {n}
+      </span>
+      <div className="min-w-0">
+        <h4 className="text-[19px] leading-tight font-bold text-[#290044]">{title}</h4>
+        {note && <p className="mt-1.5 text-[14px] leading-snug text-[#645573]">{note}</p>}
+      </div>
+    </header>
+    <div className="px-5 py-4 space-y-3">{children}</div>
   </section>
 );
 

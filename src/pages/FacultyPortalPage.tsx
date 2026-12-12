@@ -26,7 +26,7 @@ import { CastState, createFacultyCast, FacultyCast } from '../cast/facultyCast';
 import { useFacultyAlerts } from '../cast/facultyAlerts';
 import { lectureState } from '../cast/lectureTiming';
 import { CastControls } from '../components/smartcast/CastControls';
-import { CastButton, CastCard, CastPill, EmptyNote, ErrorNote, shortTime } from '../components/smartcast/castUi';
+import { CastButton, CastCard, CastPill, EmptyNote, ErrorNote, StepBlock, shortTime } from '../components/smartcast/castUi';
 import { ReminderSetup } from '../components/smartcast/ReminderSetup';
 import { inAppWindow } from '../cast/portalApp';
 
@@ -668,12 +668,11 @@ export const FacultyPortalPage: React.FC<Props> = ({ pushToast }) => {
           displayLabel={pickedLabel}
         />
       ) : (
-        <CastCard title="Start casting" subtitle="Pick your lecture and the classroom display, then share your screen.">
-          <div className="grid grid-cols-1 lg:grid-cols-[1fr_1fr] gap-4">
-            <div className="space-y-2">
-              <span className="block text-[13px] font-semibold text-[#290044]">Lecture to cast</span>
+        <CastCard size="lg" title="Start casting" subtitle="Pick your lecture and the classroom display, then share your screen.">
+          <div className="space-y-4">
+            <StepBlock n={1} title="Lecture to cast">
               {portal.todayLectures.length === 0 ? (
-                <p className="text-[13px] text-[#645573] leading-snug">
+                <p className="text-[15px] text-[#645573] leading-relaxed">
                   Nothing on your timetable for {weekdayOf(now.date)} (today) — so there is nothing to
                   pick here. This list is <span className="font-semibold">today only</span>: a class you
                   saved for another day is under “Your week” below, and it becomes pickable here on the
@@ -681,7 +680,7 @@ export const FacultyPortalPage: React.FC<Props> = ({ pushToast }) => {
                   today’s list.
                 </p>
               ) : (
-                <ul className="space-y-2 max-h-[220px] overflow-y-auto pr-1">
+                <ul className="space-y-2.5 max-h-[320px] overflow-y-auto pr-1">
                   {portal.todayLectures.map((l) => {
                     const on = lectureId === l.id;
                     /* A lecture whose end time has gone by is a finished class, not a thing you can cast:
@@ -700,19 +699,19 @@ export const FacultyPortalPage: React.FC<Props> = ({ pushToast }) => {
                              again to let go of it instead of being stuck with it. */
                           onClick={() => (on ? setLectureId('') : pickLecture(l))}
                           aria-pressed={on}
-                          className={`w-full text-left rounded-lg border p-3 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#8A2A78] ${
+                          className={`w-full text-left rounded-lg border p-4 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#8A2A78] ${
                             closed
                               ? 'border-[#F0EBF4] bg-[#FAF8FC] opacity-70 cursor-not-allowed'
                               : on
-                                ? 'border-[#500071] bg-[#FAF8FC]'
-                                : 'border-[#E6E0EC] bg-white hover:bg-[#FAF8FC]'
+                                ? 'border-[#500071] bg-[#FAF8FC] ring-1 ring-[#500071]'
+                                : 'border-[#D8CEDF] bg-white hover:bg-[#FAF8FC] hover:border-[#8A2A78]/60'
                           }`}
                         >
-                          <p className={`text-[14px] font-semibold ${closed ? 'text-[#8A7A98]' : 'text-[#290044]'}`}>
+                          <p className={`text-[16px] font-semibold ${closed ? 'text-[#8A7A98]' : 'text-[#290044]'}`}>
                             {shortTime(l.startTime)}–{shortTime(l.endTime)} · {l.subject}{' '}
                             {l.classLabel && <span className="font-normal text-[#645573]">({l.classLabel})</span>}
                           </p>
-                          <p className="text-[12px] text-[#645573]">
+                          <p className="mt-0.5 text-[14px] text-[#645573]">
                             {l.roomName || 'Classroom not named'}
                             {/* Honest about what this lecture can do, before anyone presses the button. */}
                             {!closed && !l.screenId && (
@@ -720,8 +719,8 @@ export const FacultyPortalPage: React.FC<Props> = ({ pushToast }) => {
                             )}
                           </p>
                           {closed ? (
-                            <p className="mt-1 flex items-center gap-1.5 text-[12px] font-medium text-[#8A7A98]">
-                              <History className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                            <p className="mt-1.5 flex items-center gap-1.5 text-[14px] font-medium text-[#8A7A98]">
+                              <History className="w-4 h-4 shrink-0" aria-hidden="true" />
                               {state === 'cancelled' ? 'Cancelled — nothing to cast' : `Ended ${shortTime(l.endTime)} · class over`}
                             </p>
                           ) : state === 'live' ? (
@@ -737,7 +736,7 @@ export const FacultyPortalPage: React.FC<Props> = ({ pushToast }) => {
                 </ul>
               )}
               {portal.todayLectures.length > 0 && (
-                <p className="text-[12px] leading-snug text-[#8A7A98]">
+                <p className="text-[14px] leading-snug text-[#645573]">
                   A class whose end time has gone by is finished and listed for reference only — it cannot be
                   cast. Click the highlighted class again to let go of it.
                 </p>
@@ -747,15 +746,15 @@ export const FacultyPortalPage: React.FC<Props> = ({ pushToast }) => {
                   old way needed an admin account, which is exactly who is not standing in the room. Now
                   anyone can say so, and the server writes that statement into the cast history. */}
               {!lectureId && (
-                <label className="flex items-start gap-2 rounded-lg border border-[#E6E0EC] bg-white p-3 cursor-pointer hover:bg-[#FAF8FC]">
+                <label className="flex items-start gap-3 rounded-lg border border-[#D8CEDF] bg-white p-4 cursor-pointer hover:bg-[#FAF8FC] hover:border-[#8A2A78]/60">
                   <input
                     type="checkbox"
                     checked={unscheduled}
                     onChange={(e) => setUnscheduled(e.target.checked)}
-                    className="mt-0.5 w-4 h-4 shrink-0 accent-[#500071] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#8A2A78]"
+                    className="mt-1 w-5 h-5 shrink-0 accent-[#500071] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#8A2A78]"
                   />
-                  <span className="text-[12px] leading-snug text-[#645573]">
-                    <span className="block text-[13px] font-semibold text-[#290044]">
+                  <span className="text-[14px] leading-relaxed text-[#645573]">
+                    <span className="block text-[16px] font-semibold text-[#290044]">
                       This class is not on today’s list
                     </span>
                     Tick this to cast a class you are actually taking right now that the timetable does
@@ -765,15 +764,13 @@ export const FacultyPortalPage: React.FC<Props> = ({ pushToast }) => {
                   </span>
                 </label>
               )}
-            </div>
+            </StepBlock>
 
-            <div className="space-y-2">
-              <span className="block text-[13px] font-semibold text-[#290044]">Classroom</span>
-              {/* Two ways to say where the lesson goes, side by side because they are the same
+            <StepBlock n={2} title="Classroom" note="Pick the room the class is in. The lesson goes to every display filed under that room number.">
+              {/* Two ways to say where the lesson goes, one under the other because they are the same
                   decision: pick a room the timetable already knows, or hand over the code a TV that
                   nobody has registered yet is showing. */}
-              <div className="grid gap-3 sm:grid-cols-[minmax(0,2fr)_minmax(0,1fr)] sm:items-start">
-                <div className="space-y-2">
+              <div className="space-y-2">
               <select
                 value={classroomId ? `room:${classroomId}` : screenId ? `scr:${screenId}` : ''}
                 onChange={(e) => {
@@ -792,7 +789,7 @@ export const FacultyPortalPage: React.FC<Props> = ({ pushToast }) => {
                   }
                 }}
                 aria-label="Classroom"
-                className="w-full px-3 py-2 rounded-lg border border-[#E6E0EC] bg-white text-[14px] text-[#1A1025] focus:outline-none focus:ring-2 focus:ring-[#8A2A78]"
+                className="w-full px-4 py-3 rounded-lg border border-[#D8CEDF] bg-white text-[16px] text-[#1A1025] focus:outline-none focus:ring-2 focus:ring-[#8A2A78] focus:border-[#8A2A78]"
               >
                 <option value="">Choose a classroom…</option>
                 {/* The number on the door is the whole choice: a room with a projector and two TVs is
@@ -830,7 +827,7 @@ export const FacultyPortalPage: React.FC<Props> = ({ pushToast }) => {
                 )}
               </select>
               {roomOptions.length === 0 && looseScreens.length === 0 && (
-                <p className="text-[12px] text-[#8A7A98] leading-snug">
+                <p className="text-[14px] text-[#645573] leading-snug">
                   Nothing to choose yet: a room appears here as soon as a display is registered for it, and
                   today&apos;s classrooms appear on a day you are scheduled to teach in them.
                 </p>
@@ -838,7 +835,7 @@ export const FacultyPortalPage: React.FC<Props> = ({ pushToast }) => {
               {/* Rooms on today's timetable that no display is filed under: said out loud, with the
                   admin step that fixes it, instead of the teacher hunting for the room in a list. */}
               {roomsWithoutDisplay.length > 0 && (
-                <p className="text-[12px] text-[#8A7A98] leading-snug">
+                <p className="text-[14px] text-[#645573] leading-snug">
                   {roomsWithoutDisplay.join(', ')}{" "}
                   {roomsWithoutDisplay.length === 1 ? 'has' : 'have'} no classroom display yet — reminders
                   work, casting needs the admin to register a screen in that room and link it under Smart
@@ -851,9 +848,9 @@ export const FacultyPortalPage: React.FC<Props> = ({ pushToast }) => {
                     screen with nowhere to type the code, because the page that used to take it is an
                     admin page. The server registers the screen, switches casting on for it and files it
                     under the room this teacher is teaching in today. */}
-                <div className="rounded-xl border border-[#E6E0EC] bg-[#FAF7FC] p-3 space-y-2">
-                  <span className="flex items-center gap-1.5 text-[12px] font-semibold text-[#290044]">
-                    <KeyRound className="w-3.5 h-3.5 shrink-0" /> Pair a display
+                <div className="mx-auto w-full max-w-2xl rounded-xl border-2 border-[#500071]/25 bg-[#FAF7FC] p-5 sm:p-6 space-y-3.5">
+                  <span className="flex items-center justify-center gap-2.5 text-[19px] font-bold text-[#290044]">
+                    <KeyRound className="w-5 h-5 shrink-0" /> Pair a display
                   </span>
                   <input
                     value={pairCode}
@@ -869,40 +866,39 @@ export const FacultyPortalPage: React.FC<Props> = ({ pushToast }) => {
                     autoCapitalize="characters"
                     spellCheck={false}
                     maxLength={7}
-                    className="w-full px-3 py-2 rounded-lg border border-[#E6E0EC] bg-white text-[16px] font-semibold uppercase tracking-[0.3em] text-[#1A1025] placeholder:font-normal placeholder:normal-case placeholder:tracking-normal placeholder:text-[#A99BB5] focus:outline-none focus:ring-2 focus:ring-[#8A2A78]"
+                    className="mx-auto block w-full max-w-md px-4 py-3.5 rounded-lg border-2 border-[#D8CEDF] bg-white text-center text-[26px] font-bold uppercase tracking-[0.35em] text-[#1A1025] placeholder:font-normal placeholder:normal-case placeholder:tracking-normal placeholder:text-[15px] placeholder:text-[#A99BB5] focus:outline-none focus:ring-2 focus:ring-[#8A2A78] focus:border-[#8A2A78]"
                   />
                   <button
                     type="button"
                     onClick={pairByCode}
                     disabled={pairBusy || pairCode.length !== 6}
-                    className="w-full inline-flex items-center justify-center gap-2 px-3 py-2 rounded-lg bg-[#500071] hover:bg-[#8A2A78] active:bg-[#290044] text-white text-[13px] font-semibold focus:outline-none focus-visible:ring-2 focus-visible:ring-[#EEE3B0] disabled:opacity-50 transition-colors"
+                    className="mx-auto flex w-full max-w-md items-center justify-center gap-2 px-6 py-3 rounded-lg bg-[#500071] hover:bg-[#8A2A78] active:bg-[#290044] text-white text-[16px] font-bold tracking-wide focus:outline-none focus-visible:ring-2 focus-visible:ring-[#EEE3B0] disabled:opacity-50 transition-colors"
                   >
                     {pairBusy ? 'Pairing…' : 'PAIR'}
                   </button>
                   {pairError && (
-                    <p className="flex items-start gap-1.5 text-[12px] text-red-700 leading-snug">
-                      <TriangleAlert className="w-3.5 h-3.5 mt-0.5 shrink-0" /> {pairError}
+                    <p className="flex items-start gap-1.5 text-[14px] text-red-700 leading-snug">
+                      <TriangleAlert className="w-4 h-4 mt-0.5 shrink-0" /> {pairError}
                     </p>
                   )}
                 </div>
-              </div>
 
               {/* The same three steps the TV itself lists, from this end: a teacher reading either one
                   gets the same answer. Shown while nothing is chosen yet. */}
               {!room && !display && !pairNote && (
-                <ol className="list-decimal list-inside space-y-0.5 text-[12px] text-[#8A7A98] leading-snug">
+                <ol className="mx-auto max-w-2xl list-decimal list-inside space-y-1 text-[14px] text-[#645573] leading-relaxed">
                   <li>Switch the TV on and open the Nexora player — it shows a six-character code.</li>
                   <li>Put this laptop on the same Wi-Fi network as the TV.</li>
                   <li>Type those six characters in the box above and press PAIR.</li>
                 </ol>
               )}
               {pairNote && (
-                <p className="flex items-start gap-1.5 text-[12px] text-emerald-700 leading-snug">
-                  <MonitorCheck className="w-3.5 h-3.5 mt-0.5 shrink-0" /> {pairNote}
+                <p className="flex items-start gap-2 text-[15px] text-emerald-700 leading-snug">
+                  <MonitorCheck className="w-5 h-5 mt-0.5 shrink-0" /> {pairNote}
                 </p>
               )}
               {pairWatching && (
-                <p className="text-[12px] text-[#8A7A98] leading-snug">
+                <p className="text-[14px] text-[#645573] leading-snug">
                   Waiting for the display to come online — this line updates by itself.
                 </p>
               )}
@@ -910,23 +906,23 @@ export const FacultyPortalPage: React.FC<Props> = ({ pushToast }) => {
               {/* The room the teacher picked, screen by screen: a class of thirty finds out fast that
                   one of the three TVs is dark, so say it here, before the lecture starts. */}
               {room && (
-                <div className="rounded-lg border border-[#E6E0EC] bg-white p-3 space-y-1.5">
-                  <p className="flex items-center gap-2 text-[13px] font-semibold text-[#290044]">
-                    {room.readyCount > 0 ? <MonitorCheck className="w-4 h-4" /> : <MonitorOff className="w-4 h-4" />}
+                <div className="rounded-xl border border-[#D8CEDF] bg-white p-4 space-y-2">
+                  <p className="flex flex-wrap items-center gap-2 text-[17px] font-bold text-[#290044]">
+                    {room.readyCount > 0 ? <MonitorCheck className="w-5 h-5" /> : <MonitorOff className="w-5 h-5" />}
                     {room.name}
                     <CastPill
                       status={room.screens.length === 0 ? 'Unlinked' : room.readyCount === room.screens.length ? 'Live' : room.readyCount ? 'Waiting' : 'Offline'}
                       dot={room.readyCount > 0}
                     />
                   </p>
-                  <p className="text-[12px] text-[#645573] leading-snug">
+                  <p className="text-[14px] text-[#645573] leading-relaxed">
                     {room.screens.length === 0
                       ? 'No display is filed under this classroom yet, so it cannot take your screen. Your reminders for this class work as they are; the IT desk has to register a screen in the room and file it under this room number (Smart Cast → Timetable → Classrooms), and it appears here by itself.'
                       : `Casting to this classroom sends your screen to all ${room.screens.length} of its displays at once.`}
                   </p>
                   <ul className="space-y-1">
                     {room.screens.map((s) => (
-                      <li key={s.screenId} className="flex items-start justify-between gap-2 text-[12px] leading-snug">
+                      <li key={s.screenId} className="flex items-start justify-between gap-2 text-[14px] leading-snug">
                         <span className="text-[#1A1025] truncate">{s.name}</span>
                         <span className={s.ready ? 'text-emerald-700' : 'text-amber-800'}>
                           {s.ready ? 'ready' : s.blocker || 'not ready'}
@@ -937,13 +933,13 @@ export const FacultyPortalPage: React.FC<Props> = ({ pushToast }) => {
                 </div>
               )}
               {display && (
-                <div className="rounded-lg border border-[#E6E0EC] bg-white p-3 space-y-1.5">
-                  <p className="flex items-center gap-2 text-[13px] font-semibold text-[#290044]">
-                    {display.ready ? <MonitorCheck className="w-4 h-4" /> : <MonitorOff className="w-4 h-4" />}
+                <div className="rounded-xl border border-[#D8CEDF] bg-white p-4 space-y-2">
+                  <p className="flex flex-wrap items-center gap-2 text-[17px] font-bold text-[#290044]">
+                    {display.ready ? <MonitorCheck className="w-5 h-5" /> : <MonitorOff className="w-5 h-5" />}
                     {display.classroom ? `${display.classroom} — ${display.name}` : display.name}
                     <CastPill status={display.online ? (display.wsConnected ? 'Live' : 'Waiting') : 'Offline'} dot={display.ready} />
                   </p>
-                  <p className="text-[12px] text-[#645573] leading-snug">
+                  <p className="text-[14px] text-[#645573] leading-relaxed">
                     {display.webrtcCapable === true
                       ? 'The player on this display confirmed it can receive a WebRTC stream.'
                       : display.webrtcCapable === false
@@ -951,48 +947,48 @@ export const FacultyPortalPage: React.FC<Props> = ({ pushToast }) => {
                         : 'The player has never reported its capability — the admin sees the same unknown.'}
                   </p>
                   {display.blocker && (
-                    <p className="flex items-start gap-1.5 text-[12px] text-amber-800 leading-snug">
-                      <TriangleAlert className="w-3.5 h-3.5 mt-0.5 shrink-0" /> {display.blocker}
+                    <p className="flex items-start gap-2 text-[14px] text-amber-800 leading-snug">
+                      <TriangleAlert className="w-4 h-4 mt-0.5 shrink-0" /> {display.blocker}
                     </p>
                   )}
                 </div>
               )}
-              <label className="flex items-center gap-2 text-[13px] text-[#290044]">
+              <label className="flex items-center gap-3 text-[16px] font-semibold text-[#290044] cursor-pointer">
                 <input
                   type="checkbox"
                   checked={audio}
                   onChange={(e) => setAudio(e.target.checked)}
-                  className="w-4 h-4 accent-[#500071]"
+                  className="w-5 h-5 shrink-0 accent-[#500071] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#8A2A78]"
                 />
                 Share tab audio as well
               </label>
-              <p className="text-[12px] text-[#645573] leading-snug">
+              <p className="text-[14px] text-[#645573] leading-relaxed">
                 Sound comes from the laptop <em>and</em> the display: the browser copies whatever the
                 laptop plays, so the laptop has to keep playing it for the display to hear it. There is
                 no setting that sends the sound to the display only — turning the laptop down or muting
                 it also silences the display. A separate audio driver would be needed to split them, and
                 nothing is installed on a faculty laptop.
               </p>
-            </div>
+            </StepBlock>
           </div>
 
-          <div className="mt-4 flex flex-wrap items-center gap-3">
+          <div className="mt-5 flex flex-wrap items-center gap-4">
             <button
               type="button"
               onClick={begin}
               disabled={busy || !portal.canCast || (!screenId && !classroomId)}
-              className="inline-flex items-center gap-2 px-6 py-3 rounded-xl bg-[#500071] text-white text-[15px] font-bold hover:bg-[#8A2A78] transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#EEE3B0] disabled:opacity-50"
+              className="inline-flex items-center gap-2.5 px-8 py-4 rounded-xl bg-[#500071] text-white text-[17px] font-bold tracking-wide hover:bg-[#8A2A78] active:bg-[#290044] transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#EEE3B0] disabled:opacity-50"
             >
-              <ScreenShare className="w-5 h-5" />
+              <ScreenShare className="w-6 h-6" />
               {busy ? 'Starting…' : 'START CASTING'}
             </button>
-            {blocked && <p className="text-[13px] text-amber-800 leading-snug max-w-md">{blocked}</p>}
+            {blocked && <p className="text-[14px] text-amber-800 leading-snug max-w-md">{blocked}</p>}
           </div>
 
           {/* The picker asks three things (Entire screen / Window / Chrome tab) and the wrong answer looks
               like a broken cast: minimise a shared window and the class stares at a frozen frame. Said once
               here, before the click, is cheaper than debugging it from the classroom. */}
-          <p className="mt-3 text-[12px] text-[#645573] leading-snug max-w-2xl">
+          <p className="mt-4 text-[14px] text-[#645573] leading-relaxed max-w-3xl">
             When Chrome asks what to share, choose <span className="font-semibold">Your Entire Screen</span> for a
             lecture. “Window” sends only that one window — the moment you minimise it or put it behind another
             program the classroom is left with a frozen picture; “Chrome tab” sends only that tab. You will be told
