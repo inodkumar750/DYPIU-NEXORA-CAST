@@ -68,12 +68,12 @@ apt update && apt install -y git curl
 curl -fsSL https://get.docker.com | sh
 
 # 2. your code, from GitHub
-git clone https://github.com/inodkumar750/DYPIU-Digital-Signage-System- /opt/nexora-src
+git clone https://github.com/inodkumar750/DYPIU-NEXORA-CAST /opt/nexora-src
 
 # 3. the one-time setup: Docker + /opt/nexora + the GitHub runner
 cd /opt/nexora-src/deploy
 sudo bash setup-server.sh \
-     --repo https://github.com/inodkumar750/DYPIU-Digital-Signage-System- \
+     --repo https://github.com/inodkumar750/DYPIU-NEXORA-CAST \
      --token <PASTE-A-RUNNER-TOKEN> \
      --public-url https://cast.your-domain.example
 ```
@@ -227,7 +227,8 @@ repository (or you press **Redeploy** in it), and on a VPS the GitHub Actions wo
 the self-hosted runner. Work sitting in this working tree is work nobody else can see, so it is committed in
 readable pieces and pushed as it is finished.
 
-- Repository: `github.com/inodkumar750/DYPIU-Digital-Signage-System-`, branch `main`.
+- Repository: `github.com/inodkumar750/DYPIU-NEXORA-CAST`, branch `main` — the same repository the Web Apps
+  application in the panel is pointed at.
 - `dist/` is committed on purpose: it is what a plain `git pull` server serves. Web Apps rebuilds it anyway.
 - The CI workflow (`.github/workflows/ci-cd.yml`) type-checks and runs the unit tests on every push; a red
   check means the deploy step did not run.
@@ -272,9 +273,9 @@ set — which is the actual reason to set it.
    (On a Linux box: `openssl rand -hex 32`.) It prints 64 characters. Under 16 characters is ignored.
 
 2. Open hPanel → **Websites → this website → Web Apps** and open the settings/deploy screen for the NEXORA
-   application — the same screen where the database password and the other `DB_*` / `PORT` values were
-   already put, because that is the only place `server/config.js` and `server/db.js` read them from. Add one
-   more entry there:
+   application — the same screen where the `DB_HOST` / `DB_USER` / `DB_PASSWORD` values were already put
+   (the panel's Database setting stays **None**; the MySQL created under **hPanel → MySQL** is handed to the
+   app through those variables, and the app host there is `localhost`). Add one more entry there:
 
    | Name | Value |
    |---|---|
