@@ -26,6 +26,7 @@ import { API_BASE, formatMediaUrl, getAuthToken, getDeviceKey } from '../api/sig
 import { getCastingConfigAsDevice } from '../api/castingApi';
 import { useTvReceiver } from '../cast/tvReceiver';
 import { CastReceiverOverlay } from '../components/smartcast/CastReceiverOverlay';
+import { enterFullSurface, exitFullSurface, isFullSurface, watchFullSurface } from '../cast/fullscreen';
 import { markDisplayIdle } from '../components/tv/displayIdle';
 import { resolveActiveCampaignForScreen } from '../utils/campaignSchedule';
 
@@ -342,7 +343,7 @@ export const TvPlayerPage: React.FC<TvPlayerPageProps> = ({
   const [currentSlideIndex, setCurrentSlideIndex] = useState(0);
   const [isPlaying, setIsPlaying] = useState(true);
   const [isMuted, setIsMuted] = useState(true);
-  const [isFullscreen, setIsFullscreen] = useState(false);
+  const [isFullscreen, setIsFullscreen] = useState(isFullSurface);
   const [showControls, setShowControls] = useState(!initialKioskMode && !initialCastMode);
   const [slideProgress, setSlideProgress] = useState(0);
   const [nowTick, setNowTick] = useState<Date>(() => new Date());
@@ -1050,24 +1051,21 @@ export const TvPlayerPage: React.FC<TvPlayerPageProps> = ({
     }, 4000);
   };
 
+  // Whether the page owns the screen is the browser's decision, not this page's: F11, the remote's
+  // back button and the browser's own menu all change it. Follow the real state instead of assuming
+  // the request worked, which used to leave the button showing the wrong icon.
+  useEffect(() => watchFullSurface(setIsFullscreen), []);
+
   const toggleFullscreen = () => {
-    if (!document.fullscreenElement) {
-      document.documentElement.requestFullscreen().catch(() => {});
-      setIsFullscreen(true);
-    } else {
-      document.exitFullscreen().catch(() => {});
-      setIsFullscreen(false);
-    }
+    if (isFullSurface()) void exitFullSurface().then(setIsFullscreen);
+    else void enterFullSurface().then(setIsFullscreen);
   };
 
   // Option 3: Clean Cast / Mirror Mode handler
   const activateCastMode = () => {
     setIsCastMode(true);
     setShowControls(false);
-    if (!document.fullscreenElement) {
-      document.documentElement.requestFullscreen().catch(() => {});
-      setIsFullscreen(true);
-    }
+    void enterFullSurface().then(setIsFullscreen);
     setCastHint(
       'Cast View active (Screen Awake on). On phone: open Smart View / Cast. On Windows: press Win + K to mirror to Sansui TV.'
     );
@@ -1462,10 +1460,7 @@ export const TvPlayerPage: React.FC<TvPlayerPageProps> = ({
               onClick={() => {
                 setIsKioskMode(true);
                 setShowControls(false);
-                if (!document.fullscreenElement) {
-                  document.documentElement.requestFullscreen().catch(() => {});
-                  setIsFullscreen(true);
-                }
+                void enterFullSurface().then(setIsFullscreen);
               }}
               className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg hover:bg-white/20 text-white/90 text-xs font-medium cursor-pointer"
               title="Lock Kiosk Mode (Option 2: 24/7 TV Signage — Triple-tap DYP logo to unlock)"

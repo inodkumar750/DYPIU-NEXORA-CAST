@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   Loader2,
   MonitorOff,
@@ -9,8 +9,17 @@ import {
   CheckCircle2,
   VolumeX,
   VolumeOff,
+  Maximize,
+  Minimize,
 } from 'lucide-react';
 import { ReceiverState } from '../../cast/tvReceiver';
+import {
+  enterFullSurface,
+  exitFullSurface,
+  fullSurfaceAvailable,
+  isFullSurface,
+  watchFullSurface,
+} from '../../cast/fullscreen';
 import {
   CAST_FIT_EVENT,
   FIT_LABEL,
@@ -108,6 +117,45 @@ export const CastReceiverOverlay: React.FC<Props> = ({ state, videoRef, screenNa
     window.addEventListener(CAST_FIT_EVENT, onChoice);
     return () => window.removeEventListener(CAST_FIT_EVENT, onChoice);
   }, []);
+
+  /* ---- full screen ----
+     A page can only paint inside its browser window. Where a display is driven by a browser started
+     in a window rather than in kiosk mode, the page is a rectangle smaller than the glass, and the
+     black strip the class sees across the top and down the right is the desktop and the browser's own
+     bar showing through - outside the page, so no CSS on this wall can reach it. The page has to be
+     put into full screen, and the browser only allows that from a press or a key by a person, never
+     from a message that arrives over the network. So: a button on the wall for the remote, the same
+     request hung off "Play on this TV" (which is already such a press), and one quiet attempt at the
+     first press of any kind while the lecture is on the wall. */
+  const [fullSurface, setFullSurface] = useState(isFullSurface);
+  const canFullScreen = useRef(fullSurfaceAvailable()).current;
+  useEffect(() => watchFullSurface(setFullSurface), []);
+
+  useEffect(() => {
+    if (!onTheWall || !canFullScreen || fullSurface) return;
+    const once = () => {
+      void enterFullSurface().then((took) => {
+        setFullSurface(took);
+        if (took) setSurfaceHint(false);
+      });
+    };
+    window.addEventListener('keydown', once, { once: true });
+    window.addEventListener('pointerdown', once, { once: true });
+    return () => {
+      window.removeEventListener('keydown', once);
+      window.removeEventListener('pointerdown', once);
+    };
+  }, [onTheWall, canFullScreen, fullSurface]);
+
+  const [surfaceHint, setSurfaceHint] = useState(false);
+  useEffect(() => {
+    if (!onTheWall || fullSurface || !canFullScreen) {
+      setSurfaceHint(false);
+      return;
+    }
+    const t = window.setTimeout(() => setSurfaceHint(true), 4000);
+    return () => window.clearTimeout(t);
+  }, [onTheWall, fullSurface, canFullScreen]);
 
   /* Say what the picture is now doing for a few seconds after every change, so whoever is standing
      at the TV with a remote can see the button worked. */
@@ -264,6 +312,49 @@ export const CastReceiverOverlay: React.FC<Props> = ({ state, videoRef, screenNa
         </button>
       )}
 
+      {/* The other half of "the picture is cut off": when the browser on that display is running in a
+          window, the page ends before the glass, and the black is the desktop showing through. This
+          button hands the page the whole screen. It has to be a press — the browser refuses the same
+          request from a network message — so it lives on the wall where the remote can reach it. */}
+      {onTheWall && canFullScreen && !fullSurface && (
+        <button
+          type="button"
+          onClick={() => {
+            void enterFullSurface().then(setFullSurface);
+            setSurfaceHint(false);
+          }}
+          aria-label="Make this display fill the whole screen"
+          className="fixed bottom-24 right-5 z-[91] flex items-center gap-2 px-4 py-2.5 rounded-full border border-white/25 bg-black/55 text-white/85 text-[14px] backdrop-blur-sm transition-colors hover:bg-black/75 hover:text-white focus:outline-none focus-visible:ring-4 focus-visible:ring-white/60"
+        >
+          <Maximize className="w-4 h-4" />
+          Full screen
+        </button>
+      )}
+
+      {onTheWall && canFullScreen && fullSurface && (
+        <button
+          type="button"
+          onClick={() => {
+            void exitFullSurface().then(setFullSurface);
+          }}
+          aria-label="Leave full screen"
+          className="fixed bottom-24 right-5 z-[91] flex items-center gap-2 px-4 py-2.5 rounded-full border border-white/20 bg-black/45 text-white/70 text-[13px] backdrop-blur-sm transition-colors hover:bg-black/70 hover:text-white focus:outline-none focus-visible:ring-4 focus-visible:ring-white/60"
+        >
+          <Minimize className="w-4 h-4" />
+          Exit full screen
+        </button>
+      )}
+
+      {onTheWall && surfaceHint && (
+        <div
+          role="status"
+          className="fixed bottom-28 left-1/2 -translate-x-1/2 z-[91] flex max-w-[min(680px,86vw)] items-center gap-2 rounded-full bg-black/60 px-4 py-2 text-center text-[14px] text-white/85 backdrop-blur-sm"
+        >
+          Black at the edges? The picture can only cover the browser window. Press Full screen to give
+          it the whole display.
+        </div>
+      )}
+
       {onTheWall && fitHint && (
         <div
           role="status"
@@ -398,7 +489,12 @@ export const CastReceiverOverlay: React.FC<Props> = ({ state, videoRef, screenNa
             </p>
             <button
               type="button"
-              onClick={() => onPlay?.()}
+              onClick={() => {
+                // Borrow the press: this is one of the few user gestures a kiosk display ever gets, so
+                // it also asks for the whole screen while it is handing the video permission to play.
+                void enterFullSurface().then(setFullSurface);
+                onPlay?.();
+              }}
               className="mt-8 inline-flex items-center gap-3 rounded-2xl bg-[#EEE3B0] px-10 py-6 text-[22px] font-semibold text-[#290044] transition-transform hover:scale-[1.02] active:scale-[0.99] focus:outline-none focus-visible:ring-4 focus-visible:ring-white/60"
             >
               <MonitorPlay className="w-7 h-7" />
