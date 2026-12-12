@@ -58,38 +58,41 @@ export type ScreenBox = { width: number; height: number; left: number; top: numb
  * The part of the screen the player can actually paint on, and where that part sits.
  *
  * A cast layer is pinned with `position: fixed`, and a fixed layer is laid out against the LAYOUT
- * viewport - which is exactly the region the browser is able to paint, because the browser's own
- * window is what the TV turns into pictures. So the layout viewport is the honest answer, and using
- * anything smaller leaves the glass uncovered: the wall stops short of the top and the right, the
- * slide is cut off at the bottom-left, and no amount of letterbox maths can fill a band outside the
- * box it is drawing in.
+ * viewport - the whole region the browser is able to paint, because the browser's own window is what
+ * the TV turns into pictures. So that is the only answer here, and the box is never shifted:
+ * `visualViewport` is not consulted at all.
  *
- * The earlier version trusted `visualViewport` instead, and that is what the black bands came from.
- * A TV WebView regularly reports a visual viewport smaller than, and shifted inside, its layout
- * viewport while nobody has zoomed anything - the Android WebView reserves room for a software
- * keyboard, an on-screen remote, or a system strip it never actually shows over the page. Shrinking
- * and translating the wall by those numbers moved it down and right and left the two bands the
- * teacher sees. `window.innerWidth/innerHeight` are what a fixed layer really gets, so they win.
- *
- * The one case the visual viewport is still right for is a real pinch zoom: at scale > 1 the visible
- * part genuinely is smaller than the layout viewport and does move, so its size and offsets are used
- * there. A tolerance keeps a WebView that reports 1.0000001 for what is no zoom at all.
+ * It used to be, for a pinch zoom nobody performs on a classroom display, and that is where the black
+ * bands came from. A TV engine regularly reports a visible area smaller than, and offset inside, the
+ * area it is really able to paint - it reserves room for a keyboard, an on-screen remote or a system
+ * strip it never draws over the page - and a box cut down to that and moved by its offsets shows as
+ * black on two sides with the slide jammed against the other two. A box cut down to
+ * `screen.width/height` did the same thing on a browser running in a window rather than full screen.
+ * Nothing in this box can reach the strip outside the page; only full screen can, and that is a
+ * separate request (see `cast/fullscreen.ts`), not something the geometry can pretend its way out of.
  */
-const ZOOM_TOLERANCE = 1.01;
-
 export function measureScreen(): ScreenBox {
-  const vv = window.visualViewport;
-  if (!vv || vv.scale <= ZOOM_TOLERANCE) {
-    return { width: window.innerWidth, height: window.innerHeight, left: 0, top: 0 };
-  }
-  const width = Math.round(Math.min(vv.width, window.innerWidth));
-  const height = Math.round(Math.min(vv.height, window.innerHeight));
-  return {
-    width: width > 0 ? width : window.innerWidth,
-    height: height > 0 ? height : window.innerHeight,
-    left: Math.max(0, Math.round(vv.offsetLeft)),
-    top: Math.max(0, Math.round(vv.offsetTop)),
-  };
+  return { width: window.innerWidth, height: window.innerHeight, left: 0, top: 0 };
+}
+
+/**
+ * Whether the page really owns the screen it is drawing on.
+ *
+ * `screen` is the glass; `window` is what the browser is willing to let the page paint on. When a
+ * display runs the player in a browser window instead of full screen the second is smaller than the
+ * first, and the difference is a black band outside the page - the desktop and the browser's own bar
+ * showing through - which no amount of letterbox maths can cover. This is the check that says so, so
+ * the player can name the real fix (full screen, or kiosk) instead of showing a black edge and
+ * looking as though the picture itself were broken. The 2% tolerance keeps a window that sits a few
+ * pixels inside the reported screen, or a TV whose panel overscans, from nagging about nothing.
+ */
+export function surfaceShortfall(): { full: boolean; windowW: number; windowH: number; screenW: number; screenH: number } {
+  const windowW = window.innerWidth;
+  const windowH = window.innerHeight;
+  const screenW = Math.max(screen.width, windowW);
+  const screenH = Math.max(screen.height, windowH);
+  const full = windowW >= screenW * 0.98 && windowH >= screenH * 0.98;
+  return { full, windowW, windowH, screenW, screenH };
 }
 
 /** Rectangle of the picture inside a box, keeping the source shape (contain) or filling it. */

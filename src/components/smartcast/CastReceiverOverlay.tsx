@@ -27,6 +27,7 @@ import {
   fitRect,
   measureScreen,
   readCastFit,
+  surfaceShortfall,
   type CastFit,
 } from '../../cast/screenFit';
 
@@ -79,25 +80,24 @@ export const CastReceiverOverlay: React.FC<Props> = ({ state, videoRef, screenNa
   const onTheWall = receiving || (state.status === 'lost' && !blipOver);
 
   /* ---- picture placement ----
-     The letterbox is built from two measurements instead of from CSS alone. The first is the part of
-     the screen the player can really paint on: on a TV WebView the layout viewport that `fixed
-     inset-0` and `100vh` are measured against can be taller than the visible glass, and the signage
-     background then shows through as a strip under the picture. The second is the size of the picture
-     that actually arrived, which the player reads from the stream itself. The <video> is then given
-     that exact rectangle, so the shape is kept by geometry on every engine - including the TV
-     WebViews that stretch a WebRTC stream because they ignore object-fit. */
+     The letterbox is built from two measurements instead of from CSS alone. The first is the page the
+     wall is painted on - the area the browser lays a `fixed inset-0` layer over - because a picture
+     has to be given a size, and the only size that is certain to be inside the wall is the page's own.
+     The second is the size of the picture that actually arrived, which the player reads from the
+     stream itself. The <video> is then given that exact rectangle, so the shape is kept by geometry on
+     every engine - including the TV WebViews that stretch a WebRTC stream because they ignore
+     object-fit. Coverage of the screen is not worked out here at all: the wall is pinned to the edges
+     by the browser (see below), and anything outside the page is full screen's job, not the box's. */
   const [fit, setFit] = useState<CastFit>(readCastFit);
-  const [screen, setScreen] = useState(measureScreen);
+  const [page, setPage] = useState(measureScreen);
   const [incoming, setIncoming] = useState({ width: 0, height: 0 });
   const [fitHint, setFitHint] = useState(false);
 
-  /* Re-measure whenever the window or the visible part of it changes (a panel that reports its
-     system strip late, a kiosk window that is resized, a rotation). The scroll event is listened for
-     as well as resize because it is the one that fires when the visible part MOVES - a page that is
-     zoomed and then panned sideways keeps exactly the same size and a different offset, and the wall
-     has to follow it or the picture drifts off one edge again. */
+  /* Re-measure the page whenever it changes size - the window being resized or maximised, entering or
+     leaving full screen, a rotation - because the box the picture fits in has to follow. The wall
+     itself needs no re-measuring: it is pinned to the edges and the browser moves it by itself. */
   useEffect(() => {
-    const remeasure = () => setScreen(measureScreen());
+    const remeasure = () => setPage(measureScreen());
     window.addEventListener('resize', remeasure);
     window.addEventListener('orientationchange', remeasure);
     const vv = window.visualViewport;
@@ -117,6 +117,11 @@ export const CastReceiverOverlay: React.FC<Props> = ({ state, videoRef, screenNa
     window.addEventListener(CAST_FIT_EVENT, onChoice);
     return () => window.removeEventListener(CAST_FIT_EVENT, onChoice);
   }, []);
+
+  /* How much of the glass the page actually owns: the page's own size against the size of the screen
+     it is drawn on. Read once per render, before the full-screen effects below, because they are what
+     decide whether to ask for the rest of it. */
+  const short = surfaceShortfall();
 
   /* ---- full screen ----
      A page can only paint inside its browser window. Where a display is driven by a browser started
@@ -147,15 +152,19 @@ export const CastReceiverOverlay: React.FC<Props> = ({ state, videoRef, screenNa
     };
   }, [onTheWall, canFullScreen, fullSurface]);
 
+  /* Nag about full screen only when it would actually do something: when the page is measurably
+     smaller than the screen it is drawn on, so the black the room is looking at is outside the page.
+     A page that already covers the glass needs the Picture button, not this, and a hint that points at
+     the wrong control wastes the few seconds somebody standing at the TV is willing to give it. */
   const [surfaceHint, setSurfaceHint] = useState(false);
   useEffect(() => {
-    if (!onTheWall || fullSurface || !canFullScreen) {
+    if (!onTheWall || fullSurface || !canFullScreen || short.full) {
       setSurfaceHint(false);
       return;
     }
     const t = window.setTimeout(() => setSurfaceHint(true), 4000);
     return () => window.clearTimeout(t);
-  }, [onTheWall, fullSurface, canFullScreen]);
+  }, [onTheWall, fullSurface, canFullScreen, short.full]);
 
   /* Say what the picture is now doing for a few seconds after every change, so whoever is standing
      at the TV with a remote can see the button worked. */
@@ -201,51 +210,40 @@ export const CastReceiverOverlay: React.FC<Props> = ({ state, videoRef, screenNa
     };
   }, [onTheWall, videoRef]);
 
-  const boxWidth = fit === 'shrink' ? Math.round(screen.width * 0.94) : screen.width;
-  const boxHeight = fit === 'shrink' ? Math.round(screen.height * 0.94) : screen.height;
+  /* The box is the page, not the display. A box wider or taller than the wall it sits in gets cut
+     down by the wall's own `overflow: hidden`, and the safe-area padding then shifts what is left of
+     it sideways - a picture hard against one edge with all the black on the other, which is the
+     off-centre result this layer was supposed to make impossible. Inside the page the box cannot
+     overflow, so the centring stays centred on every panel. */
+  const boxWidth = fit === 'shrink' ? Math.round(page.width * 0.94) : page.width;
+  const boxHeight = fit === 'shrink' ? Math.round(page.height * 0.94) : page.height;
   const place = fitRect(boxWidth, boxHeight, incoming.width, incoming.height, fit);
 
-  /* Behind the picture, the wall has to be bigger than anything the engine might paint, so it takes
-     the larger of the two widths it reports. A fixed layer cannot be moved by the browser's own
-     scrollbar, and a page zoom can make either number the wider one, so taking the largest is the
-     only rule that never leaves a strip of signage showing through. */
-  const wall = {
-    width: Math.max(screen.width, window.innerWidth),
-    height: Math.max(screen.height, window.innerHeight),
-  };
+  /* The wall is `inset-0` and nothing else: four edges pinned by the browser itself, so it is the
+     whole drawable area whatever the engine reports, and it cannot be pushed off by a scrollbar, a
+     zoom or a wrong measurement. Every previous version of this layer sized itself from a number the
+     engine supplied - the visual viewport, then the larger of two measurements, plus a translate by
+     the reported offsets - and every one of them could end up short of an edge, which is how a
+     classroom got black across the top and down the right with the slide jammed into the bottom-left
+     corner. Coverage is now the browser's job; the numbers are used only where they are actually
+     needed, to size the picture inside the wall. */
 
   return (
     <>
-      {/* The black wall the picture hangs on: the whole region the browser can paint, which for a
-          fixed layer means the layout viewport - `measureScreen()`'s normal answer.
-          This wall used to be cut down to the visual viewport and pushed by its offsets, on the theory
-          that a TV reports a visible area smaller than the page (a system strip, an in-app bar). In a
-          classroom that theory cost more than it paid: an Android WebView reserves room for a keyboard
-          or a remote it never draws over the page, so the wall came out smaller than the glass and
-          shifted down and right - black across the top, a wider black band down the right, the slide
-          cut off at the bottom-left. Covering the layout viewport cannot leave a band: it is the whole
-          drawable area by definition. The only case the smaller box is right for is a genuine pinch
-          zoom, and measureScreen() still reports that one, which is why the shift is applied here.
-          `100vw` is not used: it counts a scrollbar the browser would not paint into.
-          Worst case with a wrong measurement is a slightly smaller picture on black - never a cut-off
-          slide and never a stray band of signage. */}
+      {/* The black wall the picture hangs on. `inset-0` rather than a measured width and height: the
+          browser pins it to all four edges of everything it can paint, so the wall cannot come out
+          short of an edge however odd the engine's own measurements are. */}
       <div
         onDoubleClick={() => onTheWall && cycleCastFit()}
-        className={`fixed left-0 top-0 z-[85] bg-black transition-opacity duration-300 ${
+        className={`fixed inset-0 z-[85] bg-black transition-opacity duration-300 ${
           onTheWall ? 'opacity-100' : 'opacity-0 pointer-events-none'
         }`}
-        style={{
-          width: wall.width,
-          height: wall.height,
-          boxSizing: 'border-box',
-          overflow: 'hidden',
-          transform: `translate3d(${screen.left}px, ${screen.top}px, 0)`,
-        }}
+        style={{ boxSizing: 'border-box', overflow: 'hidden' }}
       >
         {/* The area a person is actually looking at, centred inside the wall. */}
         <div
-          className="absolute left-0 top-0 flex items-center justify-center"
-          style={{ width: screen.width, height: screen.height, boxSizing: 'border-box' }}
+          className="absolute inset-0 flex items-center justify-center"
+          style={{ boxSizing: 'border-box' }}
         >
         {/* The box the lecture actually fits in: the part of the glass this panel reports as visible,
             less the 6% in Shrink mode for a panel that overscans and eats its own edges.
@@ -362,6 +360,20 @@ export const CastReceiverOverlay: React.FC<Props> = ({ state, videoRef, screenNa
         >
           Picture: {FIT_LABEL[fit]} — use the Picture button at the bottom right, press F on a keyboard,
           or double-tap the screen to change
+        </div>
+      )}
+
+      {/* The numbers, on the wall, while a lecture is being received. "The picture is cut off" has
+          three different causes that look the same in a photograph — the page ending before the glass
+          (full screen fixes it), the arriving picture being a different shape from the screen (the
+          Picture button fixes it), and a panel that overscans and eats its own edge (Shrink fixes it)
+          — and each one is settled by one glance at these four figures. Small, dim and out of the
+          way in the corner, but it turns the next photo from a guess into an answer. */}
+      {receiving && (
+        <div className="fixed top-3 left-4 z-[91] rounded-md bg-black/40 px-2 py-1 text-[11px] leading-snug text-white/45">
+          page {short.windowW}×{short.windowH} · screen {short.screenW}×{short.screenH} · picture{' '}
+          {incoming.width || '—'}×{incoming.height || '—'} · {FIT_LABEL[fit]} ·{' '}
+          {fullSurface ? 'full screen' : 'window'}
         </div>
       )}
 
