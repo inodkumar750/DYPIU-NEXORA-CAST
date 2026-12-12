@@ -1,6 +1,15 @@
 import React, { useEffect, useState } from 'react';
 import { Loader2, MonitorOff, MonitorPlay, Presentation, UserRoundX, WifiOff, CheckCircle2, VolumeX } from 'lucide-react';
 import { ReceiverState } from '../../cast/tvReceiver';
+import {
+  CAST_FIT_EVENT,
+  FIT_LABEL,
+  cycleCastFit,
+  fitRect,
+  measureScreen,
+  readCastFit,
+  type CastFit,
+} from '../../cast/screenFit';
 
 interface Props {
   state: ReceiverState;
@@ -45,28 +54,140 @@ export const CastReceiverOverlay: React.FC<Props> = ({ state, videoRef, screenNa
   /** What the class should see: the live picture, or the last frame held while it reconnects. */
   const onTheWall = receiving || (state.status === 'lost' && !blipOver);
 
+  /* ---- picture placement ----
+     The letterbox is built from two measurements instead of from CSS alone. The first is the part of
+     the screen the player can really paint on: on a TV WebView the layout viewport that `fixed
+     inset-0` and `100vh` are measured against can be taller than the visible glass, and the signage
+     background then shows through as a strip under the picture. The second is the size of the picture
+     that actually arrived, which the player reads from the stream itself. The <video> is then given
+     that exact rectangle, so the shape is kept by geometry on every engine - including the TV
+     WebViews that stretch a WebRTC stream because they ignore object-fit. */
+  const [fit, setFit] = useState<CastFit>(readCastFit);
+  const [screen, setScreen] = useState(measureScreen);
+  const [incoming, setIncoming] = useState({ width: 0, height: 0 });
+  const [fitHint, setFitHint] = useState(false);
+
+  /* Re-measure whenever the window or the visible part of it changes (a panel that reports its
+     system strip late, a kiosk window that is resized, a rotation). */
+  useEffect(() => {
+    const remeasure = () => setScreen(measureScreen());
+    window.addEventListener('resize', remeasure);
+    const vv = window.visualViewport;
+    vv?.addEventListener('resize', remeasure);
+    return () => {
+      window.removeEventListener('resize', remeasure);
+      vv?.removeEventListener('resize', remeasure);
+    };
+  }, []);
+
+  /* The choice is per display and survives a restart, so a classroom set up once stays set up. */
+  useEffect(() => {
+    const onChoice = (e: Event) => setFit((e as CustomEvent<CastFit>).detail);
+    window.addEventListener(CAST_FIT_EVENT, onChoice);
+    return () => window.removeEventListener(CAST_FIT_EVENT, onChoice);
+  }, []);
+
+  /* Say what the picture is now doing for a few seconds after every change, so whoever is standing
+     at the TV with a remote can see the button worked. */
+  useEffect(() => {
+    setFitHint(true);
+    const t = window.setTimeout(() => setFitHint(false), 5000);
+    return () => window.clearTimeout(t);
+  }, [fit]);
+
+  /* F on a keyboard or a USB remote, and a double tap on the picture itself (a TV screen with a
+     touch overlay, or the browser preview on a laptop), cycle Fit → Fill → Shrink. */
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'f' || e.key === 'F') cycleCastFit();
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, []);
+
+  /* The shape of the arriving stream: set on the first frame, and again whenever the faculty
+     changes window or resolution mid-lecture. Polled as well as listened for, because several TV
+     WebViews never fire the media "resize" event. */
+  useEffect(() => {
+    if (!onTheWall) return;
+    const readShape = () => {
+      const el = videoRef.current;
+      if (!el || !el.videoWidth || !el.videoHeight) return;
+      setIncoming((previous) =>
+        previous.width === el.videoWidth && previous.height === el.videoHeight
+          ? previous
+          : { width: el.videoWidth, height: el.videoHeight },
+      );
+    };
+    readShape();
+    const el = videoRef.current;
+    el?.addEventListener('loadedmetadata', readShape);
+    el?.addEventListener('resize', readShape);
+    const timer = window.setInterval(readShape, 500);
+    return () => {
+      el?.removeEventListener('loadedmetadata', readShape);
+      el?.removeEventListener('resize', readShape);
+      window.clearInterval(timer);
+    };
+  }, [onTheWall, videoRef]);
+
+  const boxWidth = fit === 'shrink' ? Math.round(screen.width * 0.94) : screen.width;
+  const boxHeight = fit === 'shrink' ? Math.round(screen.height * 0.94) : screen.height;
+  const place = fitRect(boxWidth, boxHeight, incoming.width, incoming.height, fit);
+
   return (
     <>
-      {onTheWall && <div aria-hidden className="fixed inset-0 bg-black z-[85]" />}
-      <video
-        ref={videoRef}
-        autoPlay
-        playsInline
-        /* Starts muted on purpose: a smart-TV browser or the TV app allows a muted video to begin on
-           its own and refuses an audible one, and a black screen is what the room would otherwise see.
-           The receiver unmutes on the first press of the remote (see the chip below). */
-        muted
-        aria-label="Presentation from the faculty laptop"
-        className={`fixed inset-0 w-full h-full bg-black z-[86] transition-opacity duration-300 ${
+      {/* The black wall the picture hangs on. It is sized from the measured screen rather than from
+          inset-0 alone, and it is painted even before a frame arrives, so nothing of the purple
+          signage stage can be seen around the lecture. */}
+      <div
+        onDoubleClick={() => onTheWall && cycleCastFit()}
+        className={`fixed top-0 left-0 z-[85] flex items-center justify-center bg-black transition-opacity duration-300 ${
           onTheWall ? 'opacity-100' : 'opacity-0 pointer-events-none'
         }`}
-        /* Explicit letterbox. A shared 4:3 PowerPoint window is not 16:9, and several TV
-           WebViews (Google TV, webOS) do not preserve the aspect ratio of a WebRTC stream
-           unless told to - they stretch it to the panel, which cut the bottom line of a
-           slide off the screen. contain keeps the whole picture on the TV with black bars
-           instead of cropping the content. */
-        style={{ width: '100%', height: '100%', objectFit: 'contain', backgroundColor: '#000000' }}
-      />
+        style={{
+          width: screen.width,
+          height: screen.height,
+          boxSizing: 'border-box',
+          paddingTop: 'env(safe-area-inset-top, 0px)',
+          paddingRight: 'env(safe-area-inset-right, 0px)',
+          paddingBottom: 'env(safe-area-inset-bottom, 0px)',
+          paddingLeft: 'env(safe-area-inset-left, 0px)',
+        }}
+      >
+        <video
+          ref={videoRef}
+          autoPlay
+          playsInline
+          /* Starts muted on purpose: a smart-TV browser or the TV app allows a muted video to begin on
+             its own and refuses an audible one, and a black screen is what the room would otherwise see.
+             The receiver unmutes on the first press of the remote (see the chip below). */
+          muted
+          aria-label="Presentation from the faculty laptop"
+          className="bg-black"
+          /* The rectangle the picture fits in, worked out from the stream's own size. Sizing the box
+             by geometry is what makes it behave on the TV WebViews that ignore object-fit and stretch
+             a WebRTC stream to the panel - that stretching is what pushed the bottom line of a slide
+             off the screen. object-fit stays as the second line of defence. */
+          style={{
+            width: place.width,
+            height: place.height,
+            maxWidth: '100%',
+            maxHeight: '100%',
+            objectFit: fit === 'fill' ? 'cover' : 'contain',
+            backgroundColor: '#000000',
+          }}
+        />
+      </div>
+
+      {onTheWall && fitHint && (
+        <div
+          role="status"
+          className="fixed bottom-16 left-1/2 -translate-x-1/2 z-[91] flex items-center gap-2 px-4 py-2 rounded-full bg-black/60 text-white/85 text-[14px] backdrop-blur-sm"
+        >
+          Picture: {FIT_LABEL[fit]} — press F on the keyboard or double-tap the screen to change
+        </div>
+      )}
 
       {receiving && (
         <div className="fixed bottom-4 right-5 z-[90] flex items-center gap-2 px-3 py-1.5 rounded-full bg-black/45 text-white/80 text-[13px] backdrop-blur-sm">
