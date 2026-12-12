@@ -1,6 +1,8 @@
 using System;
+using System.Collections.Generic;
 using System.IO;
 using System.Net;
+using System.Net.NetworkInformation;
 using System.Net.Sockets;
 using System.Text;
 
@@ -75,7 +77,12 @@ namespace NexoraSmartCast
 
             // The server answers on this laptop (usually: it runs on it): open it there, on the port
             // it really uses. A loopback address counts as secure, so casting works in this window.
-            int local = LocalPort(typed.Port);
+            //
+            // Only when this laptop really hosts the configured server. A laptop that runs the server
+            // for testing while its settings still point at the college's own site would otherwise get
+            // the local copy's window opened - same page, different data. A pairing code typed in one
+            // is not in the other, and the portal then says the code on the TV is wrong.
+            int local = HostedHere(typed) ? LocalPort(typed.Port) : 0;
             if (local > 0)
             {
                 best = "http://127.0.0.1:" + local + "/?portal=1";
@@ -107,7 +114,7 @@ namespace NexoraSmartCast
 
             string origin = Settings.Origin;
             if (origin.Length > 0 && IsNexora(Get(origin + "/api/health", 1500))) return true;
-            if (LocalPort(typed.Port) > 0) return true;
+            if (HostedHere(typed) && LocalPort(typed.Port) > 0) return true;
 
             /* Nothing was recognised, but something is listening there: an older server that does
                not say CampusCast, or an https address this plain probe cannot read. Open it and let
@@ -118,6 +125,55 @@ namespace NexoraSmartCast
         static bool IsLoopback(string host)
         {
             return host == "localhost" || host == "127.0.0.1" || host == "::1" || host == "[::1]";
+        }
+
+        /// True when the address in the settings is served by this very laptop, which is the only
+        /// case where opening the same server on 127.0.0.1 shows the same data. Covers the three
+        /// ways a campus writes its own address: the loopback name, a LAN IP this machine owns, and
+        /// a host name that resolves back to one of this machine's addresses. A public site such as
+        /// the hosted college page never resolves here, so its portal is opened on the site itself.
+        static bool HostedHere(Uri typed)
+        {
+            string host = typed.Host;
+            if (host.Length == 0) return false;
+            if (IsLoopback(host)) return true;
+
+            string[] mine = LocalAddresses();
+            foreach (string a in mine)
+                if (string.Equals(a, host, StringComparison.OrdinalIgnoreCase)) return true;
+
+            try
+            {
+                foreach (IPAddress found in Dns.GetHostAddresses(host))
+                {
+                    string text = found.ToString();
+                    foreach (string a in mine)
+                        if (string.Equals(a, text, StringComparison.OrdinalIgnoreCase)) return true;
+                }
+            }
+            catch { }
+            return false;
+        }
+
+        /// Every address on this laptop's own network cards, as text. Only cards that are plugged in
+        /// and up are asked, so an old adapter remembered as down cannot claim the campus IP.
+        static string[] LocalAddresses()
+        {
+            var list = new List<string>();
+            try
+            {
+                foreach (NetworkInterface nic in NetworkInterface.GetAllNetworkInterfaces())
+                {
+                    if (nic.OperationalStatus != OperationalStatus.Up) continue;
+                    foreach (UnicastIPAddressInformation single in nic.GetIPProperties().UnicastAddresses)
+                    {
+                        string text = single.Address.ToString();
+                        if (text.Length > 0) list.Add(text);
+                    }
+                }
+            }
+            catch { }
+            return list.ToArray();
         }
 
         /// True only when the answer really is our server: some other program on this laptop could
