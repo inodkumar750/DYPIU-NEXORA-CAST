@@ -53,7 +53,9 @@ router.post(
           id,
           name,
           str(b.building, { field: 'Building', max: 100, required: true }),
-          str(b.floor, { max: 100, fallback: 'Ground Floor' }),
+          // A floor nobody typed is recorded as blank, not as 'Ground Floor'. Screen lists already drop
+          // a blank, so a display with no floor simply shows no floor instead of claiming one.
+          str(b.floor, { max: 100, fallback: '' }),
           str(b.location, { max: 255 }),
           str(b.deviceType, { max: 100, fallback: 'Smart TV' }),
           playlistId,
@@ -198,8 +200,11 @@ router.post(
       pairingCode,
       screenName: str(b.screenName, { max: 255 }),
       building: str(b.building, { max: 100, fallback: 'Unassigned building' }),
-      floor: str(b.floor, { max: 100, fallback: 'Ground Floor' }),
-      location: str(b.location, { max: 255, fallback: 'Corridor' }),
+      // Neither the floor nor the spot is invented any more: the adopt form asks for a name and a
+      // building, so anything else stays blank rather than filing the TV on a floor or in a corridor
+      // that was never mentioned.
+      floor: str(b.floor, { max: 100, fallback: '' }),
+      location: str(b.location, { max: 255, fallback: '' }),
     });
     res.json({
       success: true,

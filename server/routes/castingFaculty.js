@@ -429,7 +429,10 @@ router.post('/me/pair', pairLimiter, asyncHandler(async (req, res) => {
     pairingCode: code,
     screenName: room ? `${room} TV` : '',
     building: room ? 'Classroom displays' : 'Unassigned building',
-    floor: 'Ground Floor',
+    /* Nothing here knows what floor the TV stands on, so record nothing. This used to write
+       'Ground Floor' for every paired display, and a campus that has no ground floor ended up with
+       rows claiming one. Every screen list already drops a blank floor from its display text. */
+    floor: '',
     location: room ? `Classroom ${room}` : 'Paired from the Faculty Portal',
   });
   if (!boundToTv) {

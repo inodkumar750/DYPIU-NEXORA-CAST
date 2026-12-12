@@ -428,7 +428,7 @@ export const ScreenManagementPage: React.FC<ScreenManagementPageProps> = ({
   // Real pairing: the TV already asked the server for this code. Claiming it calls
   // /screens/pair-verify, which creates the screen row server-side and links the TV to it.
   const adoptPendingTv = async (p: PendingPairing) => {
-    const f = adoptForm[p.code] || { name: '', building: buildingOptions[0] || '', floor: floors.find((f) => f !== 'All') || 'Ground Floor' };
+    const f = adoptForm[p.code] || { name: '', building: buildingOptions[0] || '', floor: '' };
     if (!f.name.trim()) {
       toast('Give the screen a name first.', 'error');
       return;
@@ -980,7 +980,7 @@ export const ScreenManagementPage: React.FC<ScreenManagementPageProps> = ({
             </div>
           ) : (
             pendingPairings.map((p) => {
-              const f = adoptForm[p.code] || { name: '', building: buildingOptions[0] || '', floor: floors.find((f) => f !== 'All') || 'Ground Floor' };
+              const f = adoptForm[p.code] || { name: '', building: buildingOptions[0] || '', floor: '' };
               const set = (patch: Partial<typeof f>) =>
                 setAdoptForm((cur) => ({ ...cur, [p.code]: { ...f, ...patch } }));
               return (
@@ -1012,8 +1012,8 @@ export const ScreenManagementPage: React.FC<ScreenManagementPageProps> = ({
                     <input
                       value={f.floor}
                       onChange={(e) => set({ floor: e.target.value })}
-                      placeholder="Floor"
-                      className="w-28 px-3 py-2 text-xs bg-white border border-[#E8E2EE] rounded-lg focus:outline-none focus:border-[#8A2A78]"
+                      placeholder="Floor (leave empty if not sure)"
+                      className="w-44 px-3 py-2 text-xs bg-white border border-[#E8E2EE] rounded-lg focus:outline-none focus:border-[#8A2A78]"
                     />
                     <button
                       type="button"

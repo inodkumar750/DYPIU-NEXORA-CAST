@@ -88,10 +88,22 @@ const displayLabel = (d: CastDevice) => d.name?.trim() || d.id;
     in, and which classroom already owns it. Built from what is known so a row never reads as an empty line.
     The screen id is left out when the row's own name already is that id, and put in when the display has a
     proper name, so every row carries the number printed on the TV exactly once. */
+/* True for the records the Faculty Portal's pairing card created: that card filed every TV it adopted
+   under one made-up place — "Unassigned building / Ground Floor / Paired from the Faculty Portal" — and
+   a classroom with three TVs then read "Ground Floor" four times over for a floor nobody uses. The
+   record is still the record; what was wrong was the row claiming a location that does not exist. */
+const portalOnly = (d: CastDevice) => /paired from the faculty portal/i.test(d.location || '');
+
 const displayFacts = (d: CastDevice, holderName: string) =>
   [
     d.deviceType || null,
-    d.name?.trim() ? `Screen id ${d.id}` : [d.building, d.floor, d.location].filter(Boolean).join(' · ') || null,
+    d.name?.trim()
+      ? `Screen id ${d.id}`
+      /* No name and paired from the portal: name the id the TV itself shows and say nothing about a
+         building or floor, because nothing recorded here says where it stands. */
+      : portalOnly(d)
+        ? `Screen id ${d.id} · paired from the Faculty Portal`
+        : [d.building, d.floor, d.location].filter(Boolean).join(' · ') || null,
     holderName ? `filed under ${holderName} — ticking moves it here` : 'not filed under a classroom yet',
     d.castingEnabled ? null : 'casting off',
     d.connectionStatus || null,
@@ -481,7 +493,9 @@ export const CastTimetable: React.FC<Props> = ({ pushToast }) => {
           id,
           name: roleScreenName(c.name, def),
           building,
-          floor: 'Ground Floor',
+          // No floor is claimed: this record is created from a tick-box, and nobody typed which floor
+          // the projector or TV stands on. A blank floor is dropped from every screen list.
+          floor: '',
           location: `Classroom ${c.name}`,
           deviceType: def.deviceType,
           // Everything the TV would report itself is left as "not reported" — nothing is invented here.
