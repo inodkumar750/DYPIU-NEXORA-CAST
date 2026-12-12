@@ -154,7 +154,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
           <a
             href="/NEXORA-TV.apk"
             download="NEXORA-TV.apk"
-            title={collapsed ? 'Download NEXORA TV APK (v1.0.4)' : undefined}
+            title={collapsed ? 'Download the NEXORA TV app for Android TVs' : undefined}
             className="w-full flex items-center justify-between gap-3 px-3 py-2.5 rounded-lg text-[15px] leading-[1.35] font-semibold bg-[#EEE3B0]/15 text-[#EEE3B0] hover:bg-[#EEE3B0] hover:text-[#290044] transition-colors whitespace-nowrap focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#EEE3B0]"
           >
             <span className="flex items-center gap-3 min-w-0">
