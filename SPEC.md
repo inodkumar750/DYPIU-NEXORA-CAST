@@ -1038,3 +1038,68 @@ in the browser ("Now it's working correctly", "Yes now the order is correct").
 - [x] `Ground Floor` appears only as the caption for rooms whose name carries no readable number.
 - [x] `npm run lint` (tsc) exits 0, and the order itself was checked against the real helper
       (`.probe/floorOrder.check.mjs`): 1st, 10th, 7th, 6th, 5th, 4th, 3rd, 2nd, Ground Floor.
+
+---
+
+# 5j. A cast runs until the teacher stops it, and the sound goes where he chooses
+
+Asked for on 2026-12-13: *"while casting after some time the cast is disconnected automatically it should
+not happen, it should stay continuous properly until user stop cast by him"*, and *"the sound is not coming
+while video playing, when I touch the screen then it comes… what for non-touch screen TVs… make a button
+from the desktop app in the casting portal like audio on TV: on click then audio will play on TVs, it off
+then it plays audio on their device"*.
+
+## 1. A lecture ends when a person ends it
+
+The server only ever ends a session on a human decision — the presenter's STOP, an admin terminate, casting
+switched off, or an override by another cast. Those four reasons are the whole vocabulary, and the TV prints
+`Ended` only when the server told it to. Everything else that reaches the laptop as `Ended` (a signaling
+socket that closed on a Wi-Fi blip, a TV whose player restarted and left its old socket behind, a server
+restarting under a live cast) is a machine, and a machine does not decide to end a class.
+
+So the sender treats a machine-ended session as another disconnect: unless the reason reads as one of the
+four human decisions, and while this laptop is still holding a live screen, the peer is opened again on the
+same session id. The same rule covers the clock: a display that has already painted a frame of this lecture
+is no longer given up on after the ten-minute recovery window — it moves to a slow 20-second retry and stays
+`Reconnecting` with the reason in its own line, because a set-top box that rebooted is not a cancelled class.
+A display that never showed a single frame is still reported as failed: that is the wrong television, and
+silence about it would be worse.
+
+Two things used to end a healthy cast from the laptop side, and neither is a decision: the machine going to
+sleep, and the tab sitting hidden while the browser throttles its timers. While a cast runs the engine asks
+the browser for a screen wake lock (released on STOP and on dispose, re-asked whenever the tab comes back —
+Chrome drops it on hide and never hands it back), and on every return to the foreground every display that
+is not `Live` is pushed to try again immediately instead of waiting for a throttled timer.
+
+## 2. The Sound switch
+
+A wall-mounted television is not going to be touched mid-lecture, so the choice belongs to the teacher and
+is made on **Your cast right now**: `Sound on the TV(s)` / `Sound on my laptop`, a real
+`role="switch"` button with the volume icon and a one-line explanation of each position.
+
+- **Where it lives:** in the cast engine (`state.soundOn`), not in the card's own React state — the engine
+  has to carry the same choice to a display that joins late, to one whose player restarts mid-class, and to
+  one that reconnects over a brand-new path. It is remembered per session on the server (`sessionSounds`)
+  and replayed to a receiver that rejoins after a reboot, so a television that comes back at half-time finds
+  the sound where he left it.
+- **How it travels:** `{ t: 'sound', sessionId, on }` over `/ws/cast`, authorised exactly like the join it
+  belongs to, relayed to that screen's receiver socket. The receiver's own `wantedSound` is what a new
+  `startPlaying` starts from, so the switch survives a player restart on the television itself.
+- **On:** the display unmutes. A TV that refuses without a press says so on its own screen and on the card,
+  instead of pretending.
+- **Off:** the display mutes and the sound stays on the laptop; the television stays quiet, remote untouched.
+- The picture never depends on it: if a player refuses an unmuted start, it retries muted and keeps showing
+  the lesson rather than losing the screen over the noise.
+
+## 3. Acceptance checklist (this feature)
+
+- [ ] Nothing in the code ends a cast on a timer: after ten minutes of no answer a display that went live
+      stays `Reconnecting` and keeps retrying every 20 s; its line reads
+      `waiting on the display (no answer for 10 minutes) — the lesson resumes the moment it answers`.
+- [ ] A session that ends for any reason other than STOP / admin terminate / casting disabled / admin
+      override is reopened on the same session id, without the teacher pressing anything.
+- [ ] Pressing STOP still ends the cast and takes the wake lock back.
+- [ ] `Sound on the TV(s)` is the default; switching to `Sound on my laptop` silences the display within a
+      second, and switching back restores it.
+- [ ] A TV that restarts mid-cast comes back with the sound on the side the switch was left at.
+- [ ] `npm run lint` (tsc) exits 0.

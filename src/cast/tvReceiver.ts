@@ -160,6 +160,11 @@ export function createTvReceiver(opts: ReceiverOptions): TvReceiver {
   let gestureHooked = false;
   /** Has someone already unlocked the sound with a real press? A re-attached video must stay unmuted. */
   let soundOn = false;
+  /** Where the teacher's "Sound on the TV" switch stands for this room. It belongs to the television,
+   *  not to one lecture: a player that restarts mid-class comes back with the sound where he left it. */
+  let wantedSound = true;
+  /** The listener that lets one press of the remote open the sound, while one is still needed. */
+  let wakeGesture: (() => void) | null = null;
   /** How many times the cast socket has been reopened in a row — drives the reconnect spacing. */
   let wsTries = 0;
   /** When this session started, for the "nothing ever painted" bound in retryFromHere. */
@@ -546,7 +551,8 @@ export function createTvReceiver(opts: ReceiverOptions): TvReceiver {
        that is watching the lesson, and this TV would have to announce its own first frame again. */
     if (keepRelay) return;
     announced = false; // the next session has to draw its own first frame before it may say Live
-    soundOn = false; // and the next one is on mute again until a press opens it
+    unhookRemote(); // the next one hooks its own press
+    soundOn = wantedSound; // the teacher's switch belongs to the TV, so the next cast starts with it
     if (video) {
       video.onplaying = video.onloadeddata = null;
       video.pause();
@@ -712,55 +718,119 @@ export function createTvReceiver(opts: ReceiverOptions): TvReceiver {
       announced = true;
       if (first) tell('Live', '', via);
       const withSound = sourceHasAudio();
+      const blocked = soundBlocked();
       // Only speak when there is something new to say — attachVideo calls this on a timer.
       if (
         first ||
         state.status !== 'receiving' ||
         state.needsPlay ||
         state.sourceAudio !== withSound ||
-        state.needsSound !== video.muted
+        state.needsSound !== blocked
       ) {
         emit({
           status: 'receiving',
           needsPlay: false,
-          needsSound: video.muted,
+          needsSound: blocked,
           sourceAudio: withSound,
-          detail: video.muted ? `Receiving the presentation${route}.` : `Receiving the presentation${route}, sound on.`,
+          detail: soundDetail(route),
         });
       }
       startTick();
     };
     video.onplaying = drawn;
     video.onloadeddata = drawn;
-    video.play().then(drawn, () => {
-      if (state.needsPlay) return; // already asked; the button on screen is the way out
-      emit({ needsPlay: true, detail: 'The picture arrived — this TV is waiting for someone to press play.' });
-    });
+    /* A TV is asked for sound first: the teacher's switch says the room should hear it, and a kiosk or
+       TV player that was started for this purpose is normally allowed to play. A player that refuses an
+       unmuted start is not allowed to lose the picture over it, so it falls back to muted and asks for
+       a press — the same way it always has. */
+    const playNow = (muted: boolean) => {
+      const el = video;
+      if (!el) return; // the player is gone (the page moved on); nothing to start
+      el.muted = muted;
+      el.play().then(drawn, () => {
+        if (!muted) { playNow(true); return; } // refused with sound: try again quietly
+        soundOn = false;
+        if (state.needsPlay) return; // already asked; the button on screen is the way out
+        emit({ needsPlay: true, needsSound: wantedSound, detail: 'The picture arrived — this TV is waiting for someone to press play.' });
+      });
+    };
+    playNow(!soundOn);
     hookRemote();
+  }
+
+  /** Is the room being cheated of sound that the teacher asked for? Muted on purpose is not a problem. */
+  function soundBlocked() {
+    return Boolean(video && video.muted && wantedSound);
+  }
+
+  /** What the screen says about sound, including the one case the old wording could not express. */
+  function soundDetail(route = '') {
+    if (!video) return `Receiving the presentation${route}.`;
+    if (!video.muted) return `Receiving the presentation${route}, sound on.`;
+    if (wantedSound) return `Receiving the presentation${route}.`; // the player is still refusing
+    return `Receiving the presentation${route}, sound from the presenter's laptop.`;
+  }
+
+  /**
+   * The teacher's "Sound on the TV" switch, carried here by the server.
+   *
+   * Turning sound off always works — a player may be told to be quiet at any moment. Turning it on can
+   * be refused by a player that has never seen a real press, and then this TV says so instead of
+   * claiming sound the room cannot hear.
+   */
+  function applySound(on: boolean) {
+    wantedSound = on; // remembered for the rest of this class, and for a player that restarts mid-lecture
+    if (!video || (!stream && !ms)) return; // nothing on screen yet; the next startPlaying uses it
+    if (!on) {
+      soundOn = false;
+      video.muted = true;
+      emit({ needsSound: false, detail: soundDetail(relayFed ? ' via the server' : '') });
+      return;
+    }
+    soundOn = true;
+    video.muted = false;
+    if (video.paused) video.play().catch(() => undefined);
+    if (video.muted) { // this player wants a press before it will make noise
+      soundOn = false;
+      hookRemote();
+      emit({ needsSound: true, detail: 'Sound asked for — this TV is still waiting for someone to press play.' });
+      return;
+    }
+    unhookRemote();
+    emit({ needsSound: false, needsPlay: false, detail: soundDetail(relayFed ? ' via the server' : '') });
+  }
+
+  /** Stops listening for the unlocking press once sound is where the teacher wants it. */
+  function unhookRemote() {
+    if (wakeGesture) {
+      document.removeEventListener('keydown', wakeGesture, true);
+      document.removeEventListener('pointerdown', wakeGesture, true);
+      wakeGesture = null;
+    }
+    gestureHooked = false;
   }
 
   /** One press of the remote (or a tap) is all a TV needs to allow sound: let it in and stop asking. */
   function hookRemote() {
     if (gestureHooked) return;
     gestureHooked = true;
-    const wake = () => {
+    wakeGesture = () => {
       // Either route counts: a relayed picture needs the same press to open its sound.
       if (!video || (!stream && !ms)) return;
       if (video.paused) video.play().catch(() => undefined);
+      if (!wantedSound) return; // the teacher chose the laptop for this one; the TV stays quiet
       if (video.muted) {
         video.muted = false;
         if (video.paused) video.muted = true; // refused as well: still waiting for a press that works
       }
       if (!video.muted) {
         soundOn = true;
-        document.removeEventListener('keydown', wake, true);
-        document.removeEventListener('pointerdown', wake, true);
-        gestureHooked = false;
+        unhookRemote();
         emit({ needsSound: false, needsPlay: false, detail: 'Receiving the presentation, sound on.' });
       }
     };
-    document.addEventListener('keydown', wake, true);
-    document.addEventListener('pointerdown', wake, true);
+    document.addEventListener('keydown', wakeGesture, true);
+    document.addEventListener('pointerdown', wakeGesture, true);
   }
 
   function buildPeer(iceServers: { urls: string }[] = []) {
@@ -1002,6 +1072,10 @@ export function createTvReceiver(opts: ReceiverOptions): TvReceiver {
       if (msg.t === 'cast:stop' && String(msg.sessionId || '') === state.sessionId) {
         tell('Ended', String(msg.reason || 'session ended'));
         returnToReady('Session ended by the presenter.');
+        return;
+      }
+      if (msg.t === 'sound' && String(msg.sessionId || '') === state.sessionId) {
+        applySound(msg.on !== false);
         return;
       }
       if (msg.t === 'signal' && String(msg.sessionId || '') === state.sessionId) {

@@ -159,6 +159,7 @@ export function stopCastOnReceiver(screenId, sessionId, reason) {
   notifyFaculty(sessionId, { t: 'session-state', sessionId, status: 'Ended', reason });
   sessionMembers.delete(String(sessionId));
   sessionTails.delete(String(sessionId));
+  sessionSounds.delete(String(sessionId));
 }
 
 /**
@@ -373,6 +374,27 @@ async function relaySignal(ws, msg) {
   }
 }
 
+/** The teacher's "Sound on the TV" switch, remembered per session so a TV whose player restarts in
+ *  the middle of a lecture comes back with the sound where the teacher left it. */
+const sessionSounds = new Map();
+
+/**
+ * The teacher's sound switch, carried to the one display of that session.
+ *
+ * It is not signaling for the media path and there is nothing to queue: the receiver's own default is
+ * "sound on", so a TV that is off the wire for a moment simply comes back with sound and the sender
+ * repeats the current choice whenever it rebuilds that display's path.
+ */
+async function relaySound(ws, msg) {
+  const m = await resolveSession(msg.sessionId);
+  if (!m) return;
+  if (ws.__castRole !== 'faculty' || ws.__castUser !== m.facultyUserId) return; // not your session
+  m.lastActivity = Date.now();
+  const on = msg.on !== false; // no value means "sound on", which is the receiver's default anyway
+  sessionSounds.set(String(msg.sessionId), on);
+  send(receiverSockets.get(m.screenId), { t: 'sound', sessionId: msg.sessionId, on });
+}
+
 function facultySocketFor(userId, msg) {
   const set = facultySockets.get(String(userId));
   if (!set) return null;
@@ -458,6 +480,9 @@ async function authConnection(ws, url, req) {
       held.failedSince = 0; // it is trying again now
       sessionMembers.set(String(row.id), held);
       send(ws, { t: 'cast:start', iceServers: iceServers(), session: { id: row.id, sessionId: row.id, facultyUserId: row.faculty_user_id, lectureId: row.lecture_id } });
+      /* The teacher's sound switch was set for this lecture, not for this player: a TV that restarted
+         its player mid-class comes back with the sound exactly where he left it. */
+      if (sessionSounds.has(String(row.id))) send(ws, { t: 'sound', sessionId: row.id, on: sessionSounds.get(String(row.id)) });
     } else replayPendingCue(ws.__castScreen);
   } else {
     send(ws, { t: 'reject' });
@@ -498,6 +523,7 @@ async function authConnection(ws, url, req) {
     if (msg.t === 'join' && ws.__castRole === 'faculty') ws.__castSessions.add(String(msg.sessionId));
     if (msg.t === 'leave') ws.__castSessions.delete(String(msg.sessionId));
     if (msg.t === 'signal') return relaySignal(ws, msg);
+    if (msg.t === 'sound' && ws.__castRole === 'faculty') return relaySound(ws, msg);
     if (msg.t === 'state' && ws.__castRole === 'receiver') {
       const m = await resolveSession(msg.sessionId);
       if (m) { m.lastActivity = Date.now(); await applyReceiverState(ws, msg); }

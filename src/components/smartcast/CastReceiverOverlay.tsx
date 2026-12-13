@@ -398,7 +398,7 @@ export const CastReceiverOverlay: React.FC<Props> = ({ state, videoRef, screenNa
         >
           <VolumeOff className="w-3.5 h-3.5 shrink-0" />
           No sound is coming from the laptop. On it: stop the cast, start casting again, choose
-          “Chrome tab” and turn on “Also share tab audio”.
+          “Chrome tab” and tick “Share tab audio as well”.
         </div>
       )}
 
@@ -408,7 +408,7 @@ export const CastReceiverOverlay: React.FC<Props> = ({ state, videoRef, screenNa
           className="fixed bottom-4 left-5 z-[91] flex items-center gap-2 px-3 py-1.5 rounded-full bg-[#290044]/85 text-[#EEE3B0] text-[13px] backdrop-blur-sm"
         >
           <VolumeX className="w-3.5 h-3.5" />
-          Sound is off — press any button on the remote to hear the class
+          The teacher put the sound on this display, but it will not play until something is pressed
         </div>
       )}
 

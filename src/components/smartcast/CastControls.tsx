@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { Eye, EyeOff, Maximize2, Minimize2, RotateCcw, Square } from 'lucide-react';
+import { Eye, EyeOff, Maximize2, Minimize2, RotateCcw, Square, Volume2, VolumeX } from 'lucide-react';
 import { CastState, CastPhase, FacultyCast } from '../../cast/facultyCast';
 import { CastButton, CastCard, CastPill } from './castUi';
 
@@ -109,6 +109,10 @@ export const CastControls: React.FC<Props> = ({ state, engine, busy, onStop, onR
   const canReconnect =
     state.phase === 'failed' || state.phase === 'reconnecting' || state.phase === 'live' || state.phase === 'stopped';
 
+  /* The engine holds the switch (not this component), because it also has to tell displays that join
+     after this card was drawn, and a display whose player restarted mid-lecture. */
+  const soundOn = state.soundOn;
+
   return (
     <CastCard
       title="Your cast right now"
@@ -163,6 +167,47 @@ export const CastControls: React.FC<Props> = ({ state, engine, busy, onStop, onR
               {state.hasVideo ? 'Screen sharing on' : 'No screen track'} ·{' '}
               {state.hasAudio ? 'audio included' : 'no audio'}
             </p>
+          </div>
+
+          {/* Where the sound of the lesson plays. A browser refuses to make a television talk until
+              somebody touches it, and most classroom displays are not touch screens and nobody is
+              going to reach for a remote, so the teacher decides it from here: ON puts the sound on
+              every display in this room, OFF leaves it on his own laptop and keeps the room quiet.
+              The switch is carried to displays that join later or whose player restarts mid-class. */}
+          <div className="rounded-xl border border-[#E6E0EC] bg-white p-3 space-y-2">
+            <p className="text-[12px] uppercase tracking-wide text-[#645573] font-semibold">Sound</p>
+            <button
+              type="button"
+              role="switch"
+              aria-checked={soundOn}
+              onClick={() => engine.setSound(!soundOn)}
+              className={`w-full flex items-center gap-3 rounded-lg border px-3 py-2 text-left transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-[#8A2A78] ${
+                soundOn ? 'border-[#D8CCE4] bg-[#FAF7FD] hover:bg-[#F4EEF9]' : 'border-[#E6E0EC] bg-white hover:bg-[#F7F3FA]'
+              }`}
+            >
+              {soundOn
+                ? <Volume2 className="w-4 h-4 shrink-0 text-[#500071]" aria-hidden="true" />
+                : <VolumeX className="w-4 h-4 shrink-0 text-[#645573]" aria-hidden="true" />}
+              <span className="min-w-0 flex-1">
+                <span className="block text-[13px] font-semibold text-[#290044]">
+                  {soundOn ? 'Sound on the TV(s)' : 'Sound on my laptop'}
+                </span>
+                <span className="block text-[11px] text-[#645573] leading-snug">
+                  {soundOn ? 'The classroom hears it through the displays.' : 'The displays stay quiet; the sound stays here.'}
+                </span>
+              </span>
+              <span
+                className={`shrink-0 w-10 h-5 rounded-full relative transition-colors ${soundOn ? 'bg-[#500071]' : 'bg-[#C9BCD4]'}`}
+                aria-hidden="true"
+              >
+                <span
+                  className={`absolute top-0.5 w-4 h-4 rounded-full bg-white transition-all ${soundOn ? 'right-0.5' : 'left-0.5'}`}
+                />
+              </span>
+            </button>
+            {state.hasAudio
+              ? <p className="text-[11px] text-[#8A7A98] leading-snug">Turning this on also un-mutes any display that was waiting to be allowed to play.</p>
+              : <p className="text-[11px] text-[#8A7A98] leading-snug">This share carries no audio, so there is nothing to send yet — start the cast with “Share tab audio as well” ticked to use this switch.</p>}
           </div>
 
           {/* A classroom can hold more than one display. The room line above says "Live on 2 of 3", so

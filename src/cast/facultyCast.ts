@@ -60,6 +60,8 @@ export interface CastState {
   /** What the TV reported back about the stream (first display). */
   receiver: string;
   ice: string;
+  /** Where the teacher's "Sound on the TV" switch stands. Off means the room hears the laptop. */
+  soundOn: boolean;
 }
 
 export interface CastOptions {
@@ -78,6 +80,7 @@ const base: CastState = {
   hasAudio: false,
   receiver: '',
   ice: '',
+  soundOn: true,
 };
 
 /* Screen-share constraints. Width only, on purpose: asking for 1920x1080 names an aspect ratio,
@@ -92,6 +95,9 @@ export interface FacultyCast {
   start(args: { screenId?: string; classroomId?: string; lectureId?: string; audio: boolean; force?: boolean; unscheduled?: boolean }): Promise<void>;
   stop(reason?: string): Promise<void>;
   reconnect(): Promise<void>;
+  /** The teacher's "Sound on the TV" switch: on sends the lesson's sound to the classroom's
+   *  televisions, off leaves it on his own laptop. Works before and during a cast. */
+  setSound(on: boolean): void;
   /** Point a <video> at the captured screen so the presenter can see (and full-screen) it. */
   attachPreview(el: HTMLVideoElement | null): void;
   /** Which ICE servers this browser would use — shown so the LAN setup is not a mystery. */
@@ -151,9 +157,13 @@ export function createFacultyCast(opts: CastOptions): FacultyCast {
    *  fresh sessions for the same class and room without asking the teacher again. */
   let lastStart: { screenId?: string; classroomId?: string; lectureId?: string; audio: boolean; force?: boolean; unscheduled?: boolean } | null = null;
   let finished = false;
+  /** Where the teacher's "Sound on the TV" switch stands for this lecture. It survives a display's
+   *  player restarting, so the room is not left without noise because a television rebooted. */
+  let soundOn = true;
 
   const emit = (patch: Partial<CastState> = {}) => {
-    state = { ...state, ...patch };
+    // soundOn is the engine's own, so a `emit({ ...base, … })` (a fresh cast) keeps his choice.
+    state = { ...state, ...patch, soundOn };
     opts.onState(state);
   };
 
@@ -381,6 +391,46 @@ export function createFacultyCast(opts: CastOptions): FacultyCast {
     peers.forEach(clearPeerRecovery);
   };
 
+  /* A lecture ends when the TEACHER ends it. Two things used to decide otherwise on their own: the
+     laptop going to sleep (the browser stops encoding, the displays lose their source, and the room
+     sits on a black screen while the portal still says ON AIR), and the tab being hidden long enough
+     for its clocks to slow down while the displays waited. So while a cast is running we ask the
+     system to stay awake, and when the tab comes back into view we check the displays again at once
+     instead of waiting for the next timer to be allowed to fire. A browser that refuses the ask (or
+     has no such API) changes nothing else about the cast. */
+  let wakeLock: WakeLockSentinel | null = null;
+
+  const keepAwake = () => {
+    if (finished || wakeLock || !navigator.wakeLock) return;
+    navigator.wakeLock.request('screen').then((sentinel) => {
+      /* The browser takes the lock back by itself the moment the page is hidden, and hands it to
+         nobody else: the release listener only keeps our record straight. */
+      sentinel.addEventListener('release', () => { if (wakeLock === sentinel) wakeLock = null; });
+      if (finished) { sentinel.release().catch(() => undefined); return; }
+      wakeLock = sentinel;
+    }).catch(() => undefined); // not supported, or the page is not focused: the cast goes on regardless
+  };
+
+  const releaseAwake = () => {
+    const lock = wakeLock;
+    wakeLock = null;
+    lock?.release().catch(() => undefined);
+  };
+
+  const onVisibleAgain = () => {
+    if (finished || document.visibilityState !== 'visible') return;
+    keepAwake();
+    if (!stream) return;
+    /* Coming back to the tab: anything that was still trying is given an attempt now (the timer that
+       would have done it may have been throttled away), and anything already given up on while the
+       tab was in the background gets another chance — the teacher never asked for it to end. */
+    for (const p of peers) {
+      if (p.sessionClosed || p.phase === 'live') continue;
+      if (p.recoveryTimer === null) recover(p, 'Waiting for the display');
+    }
+  };
+  document.addEventListener('visibilitychange', onVisibleAgain);
+
   /** keepStream = throw away the peer connections but go on sharing the same screen (Reconnect
    *  without making the teacher pick the window again). */
   const closeMedia = (keepStream = false) => {
@@ -460,6 +510,9 @@ export function createFacultyCast(opts: CastOptions): FacultyCast {
      server restart without ever asking the teacher to do anything. */
   const RECOVERY_WINDOW_MS = 10 * 60_000;
   const recoveryDelay = (n: number) => Math.min(1500 * n, 10_000);
+  /** The pace once the fast window is done: a display that has already carried this lesson is retried
+   *  forever, but often enough to come back on its own and rarely enough not to flood the network. */
+  const SLOW_RETRY_MS = 20_000;
 
   /** Same screen, same session, new ICE path — no share picker, no new session on the server. */
   async function retryPeer(p: Peer) {
@@ -529,6 +582,9 @@ export function createFacultyCast(opts: CastOptions): FacultyCast {
       recover(p, 'The server casting channel is still unreachable');
       return;
     }
+    /* A brand-new path is a brand-new receiver on the television, which starts from its own defaults.
+       The teacher's sound choice belongs to the lecture, so it goes with the new path. */
+    send({ t: 'sound', sessionId: p.sessionId, on: soundOn });
     buildPeer(p);
     p.phase = 'reconnecting';
     p.detail = `new path (try ${p.noLiveTries + 1})`;
@@ -599,6 +655,23 @@ export function createFacultyCast(opts: CastOptions): FacultyCast {
     p.recoveryTry += 1;
     if (Date.now() - p.recoverySince > RECOVERY_WINDOW_MS) {
       const minutes = Math.round(RECOVERY_WINDOW_MS / 60_000);
+      /* A display that has already shown this lesson to the room is not given up on while the teacher
+         is still sharing: he asked for the cast to run until HE stops it, and a television whose box
+         rebooted or whose access point dropped associations is exactly the case a ten-minute clock
+         used to throw away mid-lecture. Keep trying, on a slow clock so a dead set is not hammered,
+         and say what the room is waiting for. A display that never painted a single frame is still
+         named a failure — that is the wrong television, not a bad minute, and waiting longer only
+         hides it. */
+      const stillSharing = Boolean(stream?.getVideoTracks().some((t) => t.readyState === 'live'));
+      if (p.wentLive && stillSharing) {
+        p.phase = 'reconnecting';
+        p.detail = `waiting on the display (no answer for ${minutes} minutes) — the lesson resumes the moment it answers`;
+        aggregate();
+        p.recoverySince = Date.now(); // a fresh window on the slow clock below
+        p.recoveryTry = 0;
+        p.recoveryTimer = window.setTimeout(() => void retryPeer(p), SLOW_RETRY_MS);
+        return;
+      }
       clearPeerRecovery(p);
       p.phase = 'failed';
       p.detail = `no answer for ${minutes} minutes`;
@@ -647,7 +720,13 @@ export function createFacultyCast(opts: CastOptions): FacultyCast {
         window.clearTimeout(fail);
         ws = sock;
         sock.send(JSON.stringify({ t: 'hello', role: 'faculty' }));
-        for (const p of peers) sock.send(JSON.stringify({ t: 'join', sessionId: p.sessionId }));
+        /* Re-joining after a Wi-Fi drop puts the display's player back on the server, and it may have
+           restarted its own player meanwhile. Carrying the sound switch with the join means the room
+           hears what the teacher chose, not what a restarted television guesses. */
+        for (const p of peers) {
+          sock.send(JSON.stringify({ t: 'join', sessionId: p.sessionId }));
+          sock.send(JSON.stringify({ t: 'sound', sessionId: p.sessionId, on: soundOn }));
+        }
         resolve();
       };
       sock.onerror = () => {
@@ -751,9 +830,13 @@ export function createFacultyCast(opts: CastOptions): FacultyCast {
       clearPeerRecovery(p);
       p.sessionClosed = true;
       const reason = why || 'The classroom display closed the cast.';
-      const serverGaveUp = /connection lost|lost connection|timed out/i.test(reason);
+      /* Only a person ends a lecture. Everything else the server can hand back — its own tidy job
+         during a Wi-Fi restart, a socket that went quiet, a player that restarted while the teacher
+         kept talking — is a machine, and a machine does not decide when a class is over. These four
+         sentences are the whole vocabulary of human decisions on the server. */
+      const someoneDecided = /stopped by presenter|terminated by admin|casting disabled by admin|replaced by admin override/i.test(reason);
       const stillSharing = Boolean(stream?.getVideoTracks().some((t) => t.readyState === 'live'));
-      if (serverGaveUp && p.wentLive && stillSharing) {
+      if (!someoneDecided && p.wentLive && stillSharing) {
         p.phase = 'reconnecting';
         p.detail = 'session dropped, reopening';
         aggregate();
@@ -1111,6 +1194,7 @@ export function createFacultyCast(opts: CastOptions): FacultyCast {
       aggregate();
       for (const p of peers) report(p, 'Connecting');
       startTick();
+      keepAwake(); // the lesson holds until he ends it, so keep the machine that carries it awake
       /* Cap the encoder from the first second, then watch the wire: an uncapped screen share happily
          asks for 8 Mbps and loses it in pieces, which the room sees as a freeze. */
       void applyQuality();
@@ -1123,6 +1207,7 @@ export function createFacultyCast(opts: CastOptions): FacultyCast {
     async stop(reason = 'stopped by faculty') {
       finished = true;
       clearTimers();
+      releaseAwake(); // his laptop may sleep again now — the lesson is over by his hand, not ours
       for (const p of peers) {
         send({ t: 'leave', sessionId: p.sessionId, reason });
         void stopCastSession(p.sessionId, reason).catch(() => undefined);
@@ -1205,6 +1290,19 @@ export function createFacultyCast(opts: CastOptions): FacultyCast {
       startTick();
     },
 
+    /**
+     * The teacher's sound switch, sent to every display of the room.
+     *
+     * Off is always allowed — a player can be told to be quiet at any moment. On is carried the same
+     * way, and a television that still refuses sound without a press reports that back rather than
+     * sitting silent while the panel claims the room can hear.
+     */
+    setSound(on) {
+      soundOn = Boolean(on);
+      for (const p of peers) send({ t: 'sound', sessionId: p.sessionId, on: soundOn });
+      emit({});
+    },
+
     attachPreview(el) {
       if (!el) return;
       /* The controls call this on every render and once a second as a safety net, so re-assigning an
@@ -1220,6 +1318,8 @@ export function createFacultyCast(opts: CastOptions): FacultyCast {
     dispose() {
       finished = true;
       clearTimers();
+      releaseAwake();
+      document.removeEventListener('visibilitychange', onVisibleAgain);
       closeMedia();
       peers = [];
       if (ws) {
