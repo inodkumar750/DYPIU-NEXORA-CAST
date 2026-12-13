@@ -8,7 +8,9 @@
  * that names rooms, and a timetable slot saved with a room name nobody had added.
  */
 import { pool } from '../db.js';
+import { config } from '../config.js';
 import { HttpError } from '../utils/http.js';
+import { parseHeartbeatMs } from '../utils/heartbeat.js';
 import { castId, castLog, roomKey } from './castCore.js';
 
 const NAME_MAX = 120;
@@ -170,10 +172,12 @@ export async function assignScreenClassroom(screenId, name, actor = {}) {
   // out, and stop there — no log line, because nothing about the grouping actually changed.
   if (previous && previous.id === room.id) {
     await pool.query('INSERT INTO cast_classroom_screens (classroom_id, screen_id) VALUES (?,?)', [room.id, screen.id]);
+    await retireStaleSiblings(room.id, screen, actor);
     await refreshRoomMirror(room.id);
     return { classroom: { id: room.id, name: room.name } };
   }
   await pool.query('INSERT INTO cast_classroom_screens (classroom_id, screen_id) VALUES (?,?)', [room.id, screen.id]);
+  await retireStaleSiblings(room.id, screen, actor);
   await refreshRoomMirror(room.id);
   await castLog({
     actor: actor.id,
@@ -191,6 +195,149 @@ export async function classroomOptions() {
        FROM cast_classrooms c ORDER BY c.name`
   );
   return rows.map((r) => ({ id: r.id, name: r.name, screenCount: Number(r.screenCount) || 0 }));
+}
+
+/**
+ * Hand the room over from a paper row to the television that actually answers.
+ *
+ * A classroom ends up with two rows for one physical TV whenever a display pairs itself while the
+ * registered one is still waiting for its first connection: the admin files "700 Projector" from
+ * Screen Management (it is Offline and says "Last Seen: Never" until a TV logs into it, which none
+ * ever will, because the TV in that room registered itself under its own id), and the portal lists
+ * both — one Online under a serial-number name, one Offline under the name on the door. Nothing here
+ * deletes either. The row that has connected keeps its id and its device key, so the TV in the room
+ * goes on working untouched; it takes over the name, building, floor and spot the admin typed, and
+ * the never-connected twin is left in the list, renamed so nobody picks it again.
+ *
+ * Only a display that HAS connected can trigger this, and only siblings that have never connected
+ * are retired: a second real television in the room is never touched.
+ */
+async function retireStaleSiblings(roomId, screen, actor = {}) {
+  const [mine] = await pool.query('SELECT last_heartbeat FROM screens WHERE id = ? LIMIT 1', [screen.id]);
+  if (!mine.length || !mine[0].last_heartbeat) return null;
+  const [stale] = await pool.query(
+    `SELECT s.id, s.name, s.building, s.floor, s.location
+       FROM cast_classroom_screens cs
+       JOIN screens s ON s.id = cs.screen_id AND s.is_active = 1
+      WHERE cs.classroom_id = ? AND cs.screen_id <> ? AND s.last_heartbeat IS NULL
+      ORDER BY s.name`,
+    [roomId, screen.id]
+  );
+  if (!stale.length) return null;
+  const [roomName] = await pool.query('SELECT name FROM cast_classrooms WHERE id = ? LIMIT 1', [roomId]);
+  for (const s of stale) {
+    // The live display inherits the admin's naming once, and only while it still has the generic
+    // name the pairing gave it — a TV somebody has since renamed by hand stays under its own name.
+    const [current] = await pool.query('SELECT name, location FROM screens WHERE id = ? LIMIT 1', [screen.id]);
+    const generic = current.length && (/^DYPIU-TV-\d+$/.test(current[0].name) || current[0].name === current[0].location || /TV$/.test(current[0].name));
+    if (generic) {
+      await pool.query('UPDATE screens SET name = ?, building = ?, floor = ?, location = ? WHERE id = ?',
+        [s.name, s.building, s.floor, s.location, screen.id]);
+    }
+    await pool.query('DELETE FROM cast_classroom_screens WHERE classroom_id = ? AND screen_id = ?', [roomId, s.id]);
+    await pool.query('UPDATE screens SET name = ? WHERE id = ?',
+      [`${s.name} (kept, never connected)`.slice(0, 255), s.id]);
+  }
+  await pool.query('UPDATE cast_classrooms SET screen_id = NULL WHERE id = ? AND screen_id NOT IN (SELECT screen_id FROM cast_classroom_screens WHERE classroom_id = ?)', [roomId, roomId]);
+  await castLog({
+    actor: actor.id,
+    action: 'display-handoff',
+    detail: `classroom "${roomName?.[0]?.name || '?'}": "${screen.name}" is the display that actually connects, so the ${stale.length === 1 ? 'waiting row' : `${stale.length} waiting rows`} ${stale.map((s) => `"${s.name}"`).join(', ')} ${stale.length === 1 ? 'was' : 'were'} renamed and left out of the room (nothing deleted)`,
+  });
+  return { retired: stale.map((s) => s.id) };
+}
+
+/**
+ * A display the admin registered for a room that is still waiting for its first connection. The
+ * Faculty Portal checks here before registering a newly paired TV: binding the TV's code to that row
+ * (claimPairingCode) means one row for one television, and the admin's name and classroom survive.
+ */
+export async function waitingScreenInRoom(name) {
+  const raw = String(name || '').trim();
+  if (!raw) return null;
+  const [rows] = await pool.query(
+    `SELECT s.id, s.name
+       FROM cast_classrooms c
+       JOIN cast_classroom_screens cs ON cs.classroom_id = c.id
+       JOIN screens s ON s.id = cs.screen_id AND s.is_active = 1
+      WHERE c.room_key = ? AND s.last_heartbeat IS NULL
+      ORDER BY s.name LIMIT 1`,
+    [keyOf(raw)]
+  );
+  return rows[0] || null;
+}
+
+/**
+ * Displays that answer the server but belong to no classroom — a TV that paired itself in a room the
+ * teacher's timetable did not name. The casting route will only file one of these into a room whose
+ * registered displays have never answered, and only when there is a single candidate to choose from.
+ */
+export async function unfiledLiveScreens() {
+  const [rows] = await pool.query(
+    `SELECT s.id, s.name, s.last_heartbeat AS lastHeartbeat
+       FROM screens s
+      WHERE s.is_active = 1 AND s.connection_status = 'Online' AND s.last_heartbeat IS NOT NULL
+        AND NOT EXISTS (SELECT 1 FROM cast_classroom_screens cs WHERE cs.screen_id = s.id)
+        AND NOT EXISTS (SELECT 1 FROM cast_classrooms c WHERE c.screen_id = s.id)
+      ORDER BY s.name`
+  );
+  /* "Alive" is judged the same way the screen list judges it — the same heartbeat window, worked out in
+     JavaScript because the stored heartbeat and the database clock are not guaranteed to share a time
+     zone. A display that last answered this morning is not a display standing in the room right now. */
+  const nowMs = Date.now();
+  return rows.filter((r) => {
+    const ageSec = (nowMs - parseHeartbeatMs(r.lastHeartbeat)) / 1000;
+    return Number.isFinite(ageSec) && ageSec >= 0 && ageSec <= config.heartbeatOfflineSeconds;
+  });
+}
+
+/**
+ * Rooms whose every filed display has never answered the server, listed with the room's name.
+ * That state means the row was typed in at a desk and the television in the room was never paired with
+ * this server (or was paired under its own DYPIU-TV row) — a cast to that room can never start.
+ */
+async function roomsWithNoLiveDisplay() {
+  const [rows] = await pool.query(
+    `SELECT c.id, c.name, COUNT(*) AS members
+       FROM cast_classrooms c
+       JOIN cast_classroom_screens cs ON cs.classroom_id = c.id
+       JOIN screens s ON s.id = cs.screen_id AND s.is_active = 1
+      GROUP BY c.id, c.name
+     HAVING SUM(CASE WHEN s.last_heartbeat IS NOT NULL THEN 1 ELSE 0 END) = 0
+      ORDER BY c.name`
+  );
+  return rows;
+}
+
+/**
+ * Repair on boot the mismatch the screen list shows as "700 Projector · Offline · Last Seen: Never"
+ * sitting next to "DYPIU-TV-9201 · Online": put the display that actually answers the server into the
+ * room it is standing in, which also retires the paper row (renamed, never deleted).
+ *
+ * Done one certain match at a time. If more than one room is short a display, or more than one display
+ * is loose, nothing is guessed — a display filed in the wrong room is worse than the state it started
+ * in, and the cast route will still offer the same repair the moment a teacher picks a room.
+ * Returns the repairs made, for the startup log.
+ */
+export async function healRoomDisplays() {
+  const done = [];
+  for (let round = 0; round < 10; round++) {
+    const needs = await roomsWithNoLiveDisplay();
+    if (!needs.length) break;
+    const candidates = await unfiledLiveScreens();
+    if (needs.length !== 1 || candidates.length !== 1) {
+      if (done.length === 0 && needs.length) {
+        console.log(`📺 ${needs.length} classroom(s) have only never-connected displays and ${candidates.length} unfiled display(s) online — not guessing which belongs where.`);
+      }
+      break;
+    }
+    const room = needs[0];
+    const live = candidates[0];
+    await assignScreenClassroom(live.id, room.name, { id: null });
+    console.log(`📺 ${room.name}: "${live.name}" is the display that answers the server, so it is filed in that room (the room's never-connected row was kept and renamed, nothing deleted).`);
+    done.push({ classroom: room.name, screenId: live.id, name: live.name });
+  }
+  return done;
 }
 
 /** Point the legacy single-display column at the room's current first member (or at nothing). */

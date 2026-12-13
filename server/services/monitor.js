@@ -5,6 +5,7 @@ import { zonedNow } from '../utils/schedule.js';
 import { getSettings } from './serializers.js';
 import { logActivity } from './audit.js';
 import { tickLectures, tidyCastSessions } from './castCore.js';
+import { healRoomDisplays } from './castClassrooms.js';
 import { sessionAlive, stopCastOnReceiver } from './castSignaling.js';
 import { registerCastReminderChannels } from './castNotify.js';
 
@@ -109,6 +110,21 @@ export function startBackgroundJobs() {
     ),
   ];
   timers.forEach((t) => t.unref?.());
+  /* One classroom whose filed displays have never reported in, plus exactly one display that answers
+     the server and belongs to no room, is the mix-up the screen list shows as
+     "700 Projector · Offline · Last Seen: Never" next to "DYPIU-TV-9201 · Online". Checked a minute
+     after start (the displays need a few seconds to reconnect) and every ten minutes after that, so a
+     room repairs itself while the teacher is still walking to it. The repair refuses to guess when
+     there is more than one room short a display or more than one display loose, so a television is
+     never filed in a room it is not standing in. */
+  const healDisplays = async () => {
+    const healed = await healRoomDisplays();
+    if (healed.length) console.log(`📺 Filed ${healed.map((h) => `${h.classroom} → "${h.name}"`).join(', ')} — that display is the one that actually reports in.`);
+  };
+  setTimeout(safe('healDisplays', healDisplays), 90_000).unref?.();
+  const healTimer = setInterval(safe('healDisplays', healDisplays), 10 * 60_000);
+  healTimer.unref?.();
+  timers.push(healTimer);
   safe('campaignStatus', refreshCampaignStatuses)();
   safe('sweepScreens', sweepScreens)();
   safe('lectures', tickLectures)();

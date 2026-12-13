@@ -32,6 +32,10 @@ export async function listScreens({ includeKeys = false } = {}) {
       connectionStatus: live.connectionStatus,
       lastSeen: live.lastSeen,
       lastHeartbeat: Number.isFinite(live.hbMs) ? formatTimestamp(live.hbMs) : r.last_heartbeat || '',
+      /* A display that has never phoned home is not the same thing as one that is switched off: it is a
+         row someone typed in (or a TV that has not been paired yet), and "Offline · Last Seen: Never"
+         reads like a fault on a screen that does not exist. The client says so plainly with this flag. */
+      hasConnected: Number.isFinite(live.hbMs),
       assignedPlaylistId: r.assigned_playlist_id,
       currentMediaId: r.current_media_id,
       ipAddress: r.ip_address,

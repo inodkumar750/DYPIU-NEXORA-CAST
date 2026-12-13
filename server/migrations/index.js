@@ -370,6 +370,32 @@ const MIGRATIONS = [
       await addIndex(conn, 'timetable_entries', 'idx_tt_dept_sem', '`department`, `semester`');
     },
   },
+  {
+    id: '018_casting_on_by_default',
+    async up(conn) {
+      /* A display exists in this product for one purpose: to be cast to. The column that says whether a
+         screen may receive a cast defaulted to OFF, and the two ways a screen is created disagreed about
+         it — pairing adoption writes casting_enabled = 1, while the admin's Screen Registration form
+         writes nothing and so leaves the default 0. A classroom built with that form therefore answered
+         "Casting is switched off for this display" forever, and the switch that would fix it is not in
+         the form the IT desk used to create the display; it lives in Smart Cast → Devices.
+
+         From here a display is castable the moment it is registered. The switch keeps its authority:
+         only rows nobody has ever switched in Smart Cast are flipped, so a deliberate "off" stays off,
+         and turning a display off still ends its live cast on the spot. */
+      await conn.query('ALTER TABLE screens MODIFY COLUMN casting_enabled TINYINT(1) NOT NULL DEFAULT 1');
+      await conn.query(
+        `UPDATE screens s
+            SET s.casting_enabled = 1
+          WHERE s.is_active = 1
+            AND s.casting_enabled = 0
+            AND NOT EXISTS (
+              SELECT 1 FROM cast_logs l
+               WHERE l.screen_id = s.id AND l.action = 'casting-toggle'
+            )`
+      );
+    },
+  },
 ];
 
 export async function runMigrations() {

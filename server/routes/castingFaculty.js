@@ -14,8 +14,10 @@ import { zonedNow } from '../utils/schedule.js';
 import { SESSION_COLS, castId, castLog, ensureDayLectures, parseCastingReport, roomKeySql, subjectLabel, zonedNowSql, zonedToday } from '../services/castCore.js';
 import { smtpReady } from '../services/castNotify.js';
 import { rateLimitMiddleware } from '../utils/rateLimit.js';
-import { classroomScreensFor, assignScreenClassroom } from '../services/castClassrooms.js';
-import { adoptPairingCode, lookUpPairingCode } from '../services/pairing.js';
+import { classroomScreensFor, assignScreenClassroom, unfiledLiveScreens, waitingScreenInRoom } from '../services/castClassrooms.js';
+// The TV is never handed a device key here: it keeps polling the pairing code, and pairingStatus
+// answers that poll with the screenId + device key of the row the code ended up bound to.
+import { adoptPairingCode, claimPairingCode, lookUpPairingCode } from '../services/pairing.js';
 import { receiverPresence, startCastToReceiver, stopCastOnReceiver } from '../services/castSignaling.js';
 import { castAppStatus, findCastApp } from '../services/castAppFiles.js';
 import { forgetPushSubscription, pushIdentity, savePushSubscription, sendTestPush } from '../services/castPush.js';
@@ -103,9 +105,12 @@ async function displayState(screenId) {
     webrtcCapable: report ? report.webrtc : null,
     lastSeen: r.last_seen || '',
     ready: Boolean(r.casting_enabled && online && ws && (!report || report.webrtc)),
-    blocker: !r.casting_enabled ? 'Casting is switched off for this display'
-      : !online ? 'Display is offline'
-      : !ws ? 'Display player is not connected for casting'
+    /* Each of these is shown on its own, in the room list and on the display card, so each one says
+       what to do about it — "Display is offline" told a teacher nothing while the television in front
+       of them was glowing and showing a pairing code. */
+    blocker: !r.casting_enabled ? 'Casting is switched off for this display — an admin turns it on in Smart Cast → Devices'
+      : !online ? 'Display is offline — open the player on the TV; if it shows a pairing code, enter that code here'
+      : !ws ? 'Display player is not connected for casting — reload the player page on the TV'
       : report && !report.webrtc ? 'This display does not support WebRTC casting'
       : '',
   };
@@ -116,12 +121,12 @@ async function displayState(screenId) {
  * state only the first one ("Selected it for you."). A teacher who paired with a display whose casting
  * switch was off chose it, saw a green message, pressed START CASTING and got a refusal from a button
  * that had looked ready - twice in one sitting, with nothing on the television. The reason belongs in
- * the green message they are already reading, together with who can change it.
+ * the green message they are already reading. (Who can change it comes along inside the blocker text,
+ * so it is not repeated here.)
  */
 function notReadyNote(display) {
   if (!display || display.ready || !display.blocker) return '';
-  const who = display.castingEnabled ? '' : ' An admin switches that on under Smart Cast → Displays.';
-  return ` It cannot take a cast yet: ${display.blocker.replace(/^./, (c) => c.toLowerCase())}.${who}`;
+  return ` It cannot take a cast yet: ${display.blocker.replace(/^./, (c) => c.toLowerCase())}.`;
 }
 
 router.get('/me/portal', asyncHandler(async (req, res) => {
@@ -438,6 +443,29 @@ router.post('/me/pair', pairLimiter, asyncHandler(async (req, res) => {
     return;
   }
 
+  /* The room may already have a display registered on paper that has never connected — the IT desk
+     typed "700 Projector" into Screen Management before anyone switched the TV on, so it sits at
+     Offline / Last Seen: Never. That row IS the television standing in the room, so hand this TV's
+     code to it instead of registering a second row for the same set. Without this step the pairing
+     makes a fresh "DYPIU-TV-9201" and the screen list ends up showing the real TV as Online under one
+     name and the classroom's own display as Offline for ever under another, which is the contradiction
+     reported from Screen Management. Nothing is created and nothing is deleted: the TV simply starts
+     reporting in as the row the room was filed with, keeping that row's id and device key. */
+  if (room) {
+    const waiting = await waitingScreenInRoom(room);
+    if (waiting && (await claimPairingCode(code, waiting.id))) {
+      await castLog({ screenId: waiting.id, actor: req.user.id, action: 'display-adopted',
+        detail: `classroom "${room}": the display pairing from the Faculty Portal was bound to the registered row "${waiting.name}" instead of registering a second screen for the same TV` });
+      let display = await displayState(waiting.id);
+      res.json({
+        success: true, screenId: waiting.id, display, classroom: room, created: false, justPaired: true,
+        message: `${display?.name || waiting.name} is paired and filed under classroom ${room}.`
+          + ' The TV picks up this name by itself in a few seconds — nothing to type on it.' + notReadyNote(display),
+      });
+      return;
+    }
+  }
+
   const { screenId, boundToTv } = await adoptPairingCode({
     pairingCode: code,
     screenName: room ? `${room} TV` : '',
@@ -514,7 +542,50 @@ router.post('/sessions', asyncHandler(async (req, res) => {
       targets.push({ display: d });
     }
     if (!targets.length) {
-      throw new HttpError(409, `Nothing in ${classroom.name} can take the cast: ${skipped.map((s) => `${s.name} (${s.reason})`).join('; ')}.`);
+      /* A classroom whose listed displays have never once reported in is a room where the paper row and
+         the television in front of the class are two different screens: the TV paired itself earlier and
+         got a row of its own (DYPIU-TV-9201, Online), while the classroom still points at a name typed
+         at a desk (700 Projector, Offline, Last Seen: Never). Refusing the cast there is useless — the
+         TV is on and waiting. So take the display that is actually connected and not filed anywhere,
+         file it under this room (that also retires the never-connected rows, see retireStaleSiblings)
+         and cast to it. It is adopted only when there is exactly one ready candidate, so a guess can
+         never put the wrong room's television on the air, and the audit entry says what was done. */
+      const [ever] = await pool.query(
+        `SELECT COUNT(*) AS n FROM cast_classroom_screens cs
+           JOIN screens s ON s.id = cs.screen_id
+          WHERE cs.classroom_id = ? AND s.last_heartbeat IS NOT NULL`,
+        [classroomId]
+      );
+      const candidates = Number(ever[0]?.n) === 0 ? await unfiledLiveScreens() : [];
+      const ready = [];
+      for (const c of candidates) {
+        const d = await displayState(c.id);
+        if (d?.ready) ready.push({ id: c.id, display: d });
+      }
+      let pick = ready;
+      if (ready.length > 1) {
+        // Two unfiled displays online at once: prefer one this teacher has cast to before.
+        const [mine] = await pool.query(
+          `SELECT DISTINCT screen_id AS sid FROM cast_sessions
+            WHERE faculty_user_id = ? AND screen_id IN (${ready.map(() => '?').join(',')})`,
+          [req.user.id, ...ready.map((r) => r.id)]
+        );
+        if (mine.length === 1) pick = ready.filter((r) => r.id === mine[0].sid);
+      }
+      if (pick.length === 1) {
+        await assignScreenClassroom(pick[0].id, classroom.name, req.user);
+        await castLog({
+          screenId: pick[0].id, actor: req.user.id, action: 'display-filed',
+          detail: `classroom "${classroom.name}": cast to "${pick[0].display.name}", the display that is actually connected to the server; the displays this room was registered with had never reported in`,
+        });
+        targets.push({ display: pick[0].display });
+      }
+      if (!targets.length) {
+        throw new HttpError(409, `Nothing in ${classroom.name} can take the cast: ${skipped.map((s) => `${s.name} (${s.reason})`).join('; ')}.`
+          + (candidates.length
+            ? ` ${classroom.name} is filed with displays that have never connected to the server, and ${candidates.length > 1 ? `${candidates.length} unfiled displays are online` : 'the unfiled online display'} could not be matched to this room with certainty.`
+            : ''));
+      }
     }
   } else {
     if (!screenId) throw new HttpError(400, 'Choose which classroom display to cast to.');

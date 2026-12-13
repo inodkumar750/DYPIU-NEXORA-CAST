@@ -42,11 +42,18 @@ router.post(
     const id = str(b.id, { field: 'Screen id', max: 50, required: true });
     if (!SCREEN_ID_RE.test(id)) throw badRequest('Screen id may only contain letters, numbers, "-" and "_" (3–50 chars).');
     const name = str(b.name, { field: 'Name', max: 255, required: true });
+    /* A display the IT desk registers here is meant to receive casts, exactly like a TV that pairs
+       itself. It used to land on the table default of "casting off" — which is what left a whole
+       classroom refusing to start with "Casting is switched off for this display", because the switch
+       that fixes it is not on this form. An explicit castingEnabled in the request still decides, and
+       the flag is deliberately NOT in the ON DUPLICATE KEY UPDATE list: re-saving a screen must not
+       quietly undo a switch someone turned off on purpose in Smart Cast → Devices. */
+    const castingEnabled = b.castingEnabled === undefined || b.castingEnabled === null ? 1 : b.castingEnabled ? 1 : 0;
     await withTx(async (conn) => {
       const playlistId = await assertPlaylistExists(conn, b.assignedPlaylistId);
       await conn.query(
-        `INSERT INTO screens (id, name, building, floor, location, device_type, assigned_playlist_id, ip_address, connection_status, is_active)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'Offline', 1)
+        `INSERT INTO screens (id, name, building, floor, location, device_type, assigned_playlist_id, ip_address, connection_status, is_active, casting_enabled)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'Offline', 1, ?)
          ON DUPLICATE KEY UPDATE name=VALUES(name), building=VALUES(building), floor=VALUES(floor),
            location=VALUES(location), assigned_playlist_id=VALUES(assigned_playlist_id)`,
         [
@@ -60,6 +67,7 @@ router.post(
           str(b.deviceType, { max: 100, fallback: 'Smart TV' }),
           playlistId,
           str(b.ipAddress, { max: 50, fallback: '0.0.0.0' }),
+          castingEnabled,
         ]
       );
     });

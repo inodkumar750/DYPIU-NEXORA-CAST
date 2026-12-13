@@ -141,7 +141,7 @@ router.post('/devices/:screenId/test', canManage, asyncHandler(async (req, res) 
     webrtcCapable: report ? report.webrtc : null, // null = never reported (e.g. legacy player)
     castingEnabled: d.castingEnabled,
     lastSeen: d.lastSeen,
-    verdict: !d.castingEnabled ? 'casting is switched off for this display'
+    verdict: !d.castingEnabled ? 'casting is switched off for this display (use the switch in this Devices list)'
       : !d.wsConnected ? 'TV player is not connected for casting (open the player page on the TV)'
       : report && !report.webrtc ? 'this TV browser does not support WebRTC casting'
       : d.connectionStatus !== 'Online' ? 'display is offline'
