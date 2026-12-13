@@ -104,6 +104,10 @@ export interface ScreenDevice {
   connectionStatus: ConnectionStatus;
   lastSeen: string;
   lastHeartbeat: string;
+  /** False when this display has never reported to the server (row typed in by hand, or a TV that has
+   *  not been paired yet). Such a row can never show a real "Offline" state — it is not the same fault
+   *  as a switched-off TV, and Screen Management says so. Absent on optimistic rows built locally. */
+  hasConnected?: boolean;
   assignedPlaylistId: string | null;
   currentMediaId: string | null;
   ipAddress: string;

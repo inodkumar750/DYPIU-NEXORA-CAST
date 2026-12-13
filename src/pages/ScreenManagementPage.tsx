@@ -623,10 +623,16 @@ export const ScreenManagementPage: React.FC<ScreenManagementPageProps> = ({
                     {scr.deviceType}
                   </td>
                   <td className="py-3 px-4 whitespace-nowrap">
-                    <StatusBadge status={scr.isActive ? scr.connectionStatus : 'Standby'} />
+                    {/* A display that has never reported in is not an offline television — the row was typed
+                        in and its TV has not been paired with this server yet, and "Offline · Never" read
+                        as a fault on a screen nobody could find. Standby still wins: an admin switched that
+                        one off on purpose. */}
+                    <StatusBadge
+                      status={!scr.isActive ? 'Standby' : scr.hasConnected === false ? 'Not connected yet' : scr.connectionStatus}
+                    />
                   </td>
                   <td className="py-3 px-4 font-mono tabular-nums text-[#645573] whitespace-nowrap">
-                    {scr.lastSeen}
+                    {scr.isActive && scr.hasConnected === false ? 'Waiting to pair' : scr.lastSeen}
                   </td>
                   <td className="py-3 px-4">
                     {(() => {
@@ -1297,10 +1303,15 @@ export const ScreenManagementPage: React.FC<ScreenManagementPageProps> = ({
               <div>
                 <p className="text-[#645573]">Connection State</p>
                 <p className="font-mono font-semibold text-[#290044] mt-0.5">
-                  IP {detailScreen.ipAddress} · Last heartbeat {detailScreen.lastHeartbeat}
+                  IP {detailScreen.ipAddress} ·{' '}
+                  {detailScreen.hasConnected === false
+                    ? 'Has never connected — pair the TV from the Faculty Portal or Screen Management'
+                    : `Last heartbeat ${detailScreen.lastHeartbeat}`}
                 </p>
               </div>
-              <StatusBadge status={detailScreen.connectionStatus} />
+              <StatusBadge
+                status={detailScreen.hasConnected === false ? 'Not connected yet' : detailScreen.connectionStatus}
+              />
             </div>
 
             <div className="grid grid-cols-2 gap-3">

@@ -25,7 +25,9 @@ export type BadgeTone =
   | 'Published'
   | 'Failed'
   | 'Invited'
-  | 'Suspended';
+  | 'Suspended'
+  /** A screen row that has never reported to the server — waiting to be paired, not broken. */
+  | 'Not connected yet';
 
 interface StatusBadgeProps {
   status: BadgeTone | string;
@@ -77,6 +79,14 @@ export const StatusBadge: React.FC<StatusBadgeProps> = ({ status, size = 'sm' })
         return {
           classes: 'bg-[#8A2A78]/10 text-[#500071] border-[#8A2A78]/25',
           icon: <CheckCircle2 className="w-3 h-3 shrink-0 text-[#8A2A78]" />,
+        };
+      /* A display that has never once reported in is not a fault: the row was typed in at a desk and the
+         TV in front of it has not been paired with this server yet. Saying "Offline" sent people to
+         check a television that was never the problem, so it gets its own neutral label. */
+      case 'Not connected yet':
+        return {
+          classes: 'bg-slate-100 text-slate-700 border-slate-300',
+          icon: <Clock className="w-3 h-3 shrink-0 text-slate-500" />,
         };
       case 'Draft':
       case 'Archived':
