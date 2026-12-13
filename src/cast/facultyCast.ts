@@ -220,7 +220,12 @@ export function createFacultyCast(opts: CastOptions): FacultyCast {
         }
         return;
       }
-      relay = startCastRelay(stream, onRelaySegment);
+      /* The recorder is told how full the outgoing queue is, so it stops producing a sharper picture
+         than this network can actually carry. bufferedAmount is exactly "bytes still sitting on this
+         laptop waiting to reach the server". */
+      relay = startCastRelay(stream, onRelaySegment, () =>
+        ws && ws.readyState === WebSocket.OPEN ? ws.bufferedAmount : 0
+      );
       if (!relay) {
         relayBlocked = true;
         opts.onNotice?.('The screen could not be recorded for the server route, so the picture can only go straight to the display.', 'error');
@@ -273,7 +278,10 @@ export function createFacultyCast(opts: CastOptions): FacultyCast {
      up) a rung of the quality ladder. Slides and code tolerate a lower bitrate and a lower frame
      rate far better than they tolerate a stall, so the ladder trades smoothness for freshness.
      Judged on the WORST display, because they all share one uplink and one encoder. */
-  const BITRATE_LADDER = [3_500_000, 2_200_000, 1_200_000, 700_000];
+  /* A lecture wall is 1920 pixels of small text, and the direct path on the campus Wi-Fi has room:
+     the top rung is set for readable letters, not for streaming video. The rungs below it are what a
+     struggling uplink gets, and the floor is still enough to read a slide from the back row. */
+  const BITRATE_LADDER = [5_000_000, 3_000_000, 1_800_000, 900_000];
   const FRAME_LADDER = [30, 24, 18, 12];
   const TUNE_MS = 4_000;
   let qualityTimer: number | null = null;
@@ -286,6 +294,10 @@ export function createFacultyCast(opts: CastOptions): FacultyCast {
     qualityTimer = null;
     lastTune.clear();
   };
+
+  /** Chrome honours it, the DOM lib has never heard of it. Reading and writing it through this view
+   *  keeps the compiler honest without pretending the whole sender is `any`. */
+  type Encodable = RTCRtpEncodingParameters & { degradationPreference?: 'maintain-resolution' };
 
   /** Pushes the current rung onto every live video sender and onto the captured track. */
   async function applyQuality() {
@@ -302,9 +314,15 @@ export function createFacultyCast(opts: CastOptions): FacultyCast {
       if (!snd) continue;
       try {
         const params = snd.getParameters();
-        const enc = params.encodings && params.encodings.length ? params.encodings[0] : null;
+        const enc: Encodable | null = params.encodings && params.encodings.length ? params.encodings[0] : null;
         if (!enc) continue;
-        if (enc.maxBitrate === cap) continue;
+        /* A slide is not a film. When the encoder cannot do both, Chrome's default is to keep the
+           frame rate and throw away resolution — which is precisely the soft, unreadable picture the
+           back row complains about, for a slide that changes once in five minutes. Asking to keep
+           resolution spends the shortfall on frames instead: the wall stays sharp and merely updates a
+           little less often. */
+        enc.degradationPreference = 'maintain-resolution';
+        if (enc.maxBitrate === cap && enc.degradationPreference === 'maintain-resolution') continue;
         enc.maxBitrate = cap;
         await snd.setParameters(params);
       } catch { /* rejected by this browser version: the encoder keeps its own defaults */ }
@@ -339,8 +357,11 @@ export function createFacultyCast(opts: CastOptions): FacultyCast {
       const limited = String(out.qualityLimitationReason || 'none');
       const starved = avail > 0 && avail < cap * 0.6;
       if (limited === 'bandwidth' || refused > 0.03 || starved) worstDown = true;
-      // Only climb when every display is comfortable, not merely the lucky one.
-      if (limited !== 'none' || refused > 0.006 || (avail > 0 && avail < cap * 1.8)) everyOneGood = false;
+      /* Only climb when every display is comfortable, not merely the lucky one — but "comfortable"
+         must not mean "so comfortable that we could never climb back". Requiring almost twice the
+         capacity of the current rung is what parked a cast on a blurry step after one bad minute: the
+         uplink recovered, never reached 2x, and the room read the rest of the lecture in soft focus. */
+      if (limited !== 'none' || refused > 0.02 || (avail > 0 && avail < cap * 1.3)) everyOneGood = false;
     }
     if (worstDown && qualityStep < BITRATE_LADDER.length - 1) {
       qualityStep += 1;
@@ -897,8 +918,13 @@ export function createFacultyCast(opts: CastOptions): FacultyCast {
         /* A path that was working and broke gets ten minutes of trying (a Wi-Fi restart, a TV
            reboot). A path that never carried a picture gets a few fresh ones and then an honest
            message — neither a hopeless single try nor minutes of pretending the class is fine. */
-        if (!p.wentLive) noLivePath(p, `No direct path to ${p.name} (TV off, asleep, or on another network?)`);
-        else recover(p, `The direct path to ${p.name} broke`);
+        if (!p.wentLive) {
+          /* The browser has just said this route is dead, so the class should not have to wait for
+             the rest of the confirm clock to find out. The server route starts now; the fresh direct
+             attempts carry on underneath it and take the picture back the moment one of them lands. */
+          startRelayFor(p);
+          noLivePath(p, `No direct path to ${p.name} (TV off, asleep, or on another network?)`);
+        } else recover(p, `The direct path to ${p.name} broke`);
       } else if (c === 'closed') {
         p.sessionClosed = true;
         p.phase = 'stopped';

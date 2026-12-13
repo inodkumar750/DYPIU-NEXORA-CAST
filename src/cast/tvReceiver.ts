@@ -196,12 +196,15 @@ export function createTvReceiver(opts: ReceiverOptions): TvReceiver {
   let directFed = false;
   /** Complaint about this TV not being able to play the relayed format is said once, not per block. */
   let relayUnsupportedSaid = false;
+  /** Runs while the server route is on the wall, keeping the picture close to now. See catchUp(). */
+  let catchTimer: number | null = null;
 
   /** First byte of a relayed frame; must match MEDIA_FRAME in server/services/castSignaling.js. */
   const RELAY_MAGIC = 0xc5;
-  /** About a minute of one-second blocks. Past this the TV is falling behind, so new blocks are
-   *  dropped rather than buffering a picture the class would see minutes late. */
-  const RELAY_MAX_PENDING = 60;
+  /** A quarter-second each, so this is about six seconds of picture. Past that the TV is demonstrably
+   *  falling behind, and blocks are shed rather than buffering a lecture the class would see six
+   *  seconds late — with the hurry-up player (catchUp) the gap is normally closed before it gets here. */
+  const RELAY_MAX_PENDING = 24;
 
   /** Is the class looking at a picture that came through the server right now? */
   const relayFeeding = () => Boolean(ms) && relayFed;
@@ -281,6 +284,7 @@ export function createTvReceiver(opts: ReceiverOptions): TvReceiver {
       URL.revokeObjectURL(relayUrl);
       relayUrl = '';
     }
+    stopCatchUp();
   }
 
   /**
@@ -367,6 +371,74 @@ export function createTvReceiver(opts: ReceiverOptions): TvReceiver {
       appending = false;
     }
   }
+
+  /* ------------------------------------------------------------------ *
+   * Staying close to now on the server route
+   * ------------------------------------------------------------------ */
+  /** How far behind "now" the class may be before the player is hurried up, and how far before it is
+   *  simply re-cut to the live edge. A slide change the teacher cannot see for a second reads as a
+   *  broken cast even though every frame is arriving. */
+  const BEHIND_HURRY = 0.6;
+  const BEHIND_JUMP = 3;
+  /** A server-routed slide show should never sit more than this far back; below it, normal speed. */
+  const BEHIND_OK = 0.25;
+
+  /**
+   * The direct path has its own jitter buffer and throws old frames away; the server route has
+   * nothing, so the player happily sits half a dozen blocks behind the laptop and the class watches
+   * last minute's slide. This watches the gap between what has arrived and what is being shown and
+   * closes it — first by playing a little fast, which is invisible for a fraction of a second, then
+   * (if a stall or a weak uplink put it way back) by jumping to the newest frame. Sound follows the
+   * same speed, which is the price; a lecture voice sped up by a quarter for a moment is easier to
+   * follow than a slide that is four seconds stale.
+   */
+  function catchUp() {
+    if (!video || !ms || !relayFed) return;
+    let behind = 0;
+    try {
+      const b = video.buffered;
+      if (!b.length) return;
+      behind = b.end(b.length - 1) - video.currentTime;
+    } catch {
+      return; // the buffer was being rebuilt under us
+    }
+    if (!(behind >= 0)) return; // NaN or a rewound buffer
+    if (behind > BEHIND_JUMP) {
+      try {
+        video.currentTime = b0(video) - 0.2;
+        video.playbackRate = 1;
+      } catch {
+        /* a seek while appending can fail; the next tick tries again */
+      }
+      return;
+    }
+    let want = 1;
+    if (behind > BEHIND_HURRY) want = 1.25;
+    else if (behind >= BEHIND_OK && video.playbackRate > 1) want = 1.05; // easing off, not snapping back
+    if (video.playbackRate !== want) {
+      try {
+        video.playbackRate = want;
+      } catch {
+        /* older webviews refuse; the picture is simply late rather than wrong */
+      }
+    }
+  }
+
+  /** The newest moment in the buffer, or NaN when there is none. */
+  function b0(v: HTMLVideoElement): number {
+    const b = v.buffered;
+    return b.length ? b.end(b.length - 1) : NaN;
+  }
+
+  const stopCatchUp = () => {
+    if (catchTimer !== null) window.clearInterval(catchTimer);
+    catchTimer = null;
+  };
+
+  const startCatchUp = () => {
+    if (catchTimer !== null) return;
+    catchTimer = window.setInterval(catchUp, 500);
+  };
 
   /**
    * A frame of recorded screen arrived from the server: [0xC5][2-byte header length][header JSON]
@@ -588,6 +660,30 @@ export function createTvReceiver(opts: ReceiverOptions): TvReceiver {
    * of the remote. And "Live" is sent only once a frame has actually been drawn, so a laptop can no
    * longer read "display reports Live" about a television that is showing nothing.
    */
+  /**
+   * Asks the browser for a short jitter buffer on the direct picture.
+   * A receiver's default is a couple of hundred milliseconds of slack, which is right for a film and
+   * wrong for a lecture: the teacher advances a slide and the wall waits a fifth of a second before it
+   * even starts to show it. 80 ms still rides out normal campus jitter but makes the advance feel
+   * like it happened on this machine. Browsers without the property simply keep their own default.
+   */
+  function wantLowLatency() {
+    if (!pc) return;
+    let receivers: RTCRtpReceiver[];
+    try {
+      receivers = pc.getReceivers();
+    } catch {
+      return;
+    }
+    for (const r of receivers) {
+      try {
+        (r as unknown as { jitterBufferTarget?: number }).jitterBufferTarget = 80;
+      } catch {
+        /* not supported here */
+      }
+    }
+  }
+
   function startPlaying(via: 'relay' | 'webrtc' | '' = '') {
     if (!video) return;
     if (via === 'relay') {
@@ -597,6 +693,11 @@ export function createTvReceiver(opts: ReceiverOptions): TvReceiver {
       video.srcObject = stream;
     }
     video.muted = !soundOn;
+    /* A picture arriving from the server has to be watched for drift; a direct one has to be asked to
+       stop buffering for later. Switching to the direct path also drops any hurry the relay had put
+       the player into, so the lecture is not sped up afterwards. */
+    if (via === 'relay') startCatchUp();
+    else video.playbackRate = 1;
     const route = via === 'relay' ? ' via the server' : '';
     const drawn = () => {
       if (!video || video.readyState < 2 || video.paused) return; // 2 = enough data to paint a frame
@@ -605,6 +706,7 @@ export function createTvReceiver(opts: ReceiverOptions): TvReceiver {
       else if (via === 'webrtc') {
         directFed = true;
         startWatch(); // a real frame is on the wall: start watching for it stopping
+        wantLowLatency();
       }
       const first = !announced;
       announced = true;
@@ -670,10 +772,14 @@ export function createTvReceiver(opts: ReceiverOptions): TvReceiver {
       const incoming = ev.streams[0] || new MediaStream([ev.track]);
       /* A track exists as soon as the offer is accepted, whether or not any video comes through it —
          so this is not proof the direct path works. The server route only starts after the direct one
-         has already had its chance and failed, so once it is open it keeps the wall for the rest of
-         this session: one element cannot show two pictures, and handing the screen to an empty track
-         would blank a room in the middle of a lecture. */
-      if (ms) {
+         has already had its chance and failed, so once it is showing something it keeps the wall for
+         the rest of this session: one element cannot show two pictures, and handing the screen to an
+         empty track would blank a room in the middle of a lecture.
+         A server player that has not painted a single frame is a different matter — there is nothing
+         here to protect, the direct path is the better route if it works, and staying loyal to a
+         player that produced nothing is how a room ends up waiting. So the direct track is refused
+         only while the relay is actually on the wall. */
+      if (ms && relayFeeding()) {
         try { incoming.getTracks().forEach((t) => t.stop()); } catch { /* already gone */ }
         emit({ status: 'receiving', detail: 'Picture coming via the server; a direct path opened but is not needed.' });
         return;

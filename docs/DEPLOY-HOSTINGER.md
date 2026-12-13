@@ -129,9 +129,15 @@ CAMPUSCAST_REQUIRE_DEVICE_KEY=0
 # first admin account password, only used when the admin row is created
 CAMPUSCAST_BOOTSTRAP_PASSWORD=<initial password, change it after the first login>
 
-# cast signalling needs a STUN server as soon as laptop and TV are NOT on the same LAN.
-# On one campus LAN you can leave this empty.
+# ICE servers for the picture path. A public STUN server is used automatically if you set nothing;
+# set your own, or 'none' to go back to LAN-only discovery (only correct when laptop and TV are on
+# the same subnet with no filtering between them).
 CAMPUSCAST_CAST_STUN_URL=stun:stun.l.google.com:19302
+# optional TURN relay (coturn on a VPS) — only needed when the campus blocks peer-to-peer outright.
+# Set all three together; leaving them empty changes nothing.
+CAMPUSCAST_CAST_TURN_URL=
+CAMPUSCAST_CAST_TURN_USER=
+CAMPUSCAST_CAST_TURN_CREDENTIAL=
 
 # lecture reminders by e-mail (leave blank to keep the in-app reminder instead)
 SMTP_HOST=  SMTP_PORT=587  SMTP_USER=  SMTP_PASS=  SMTP_FROM=  SMTP_SECURE=false
@@ -204,11 +210,18 @@ classroom a screen is filed under), and the Faculty Portal lecture list all beha
 — if a screen is switched off for casting in Screen Registration, it stays refusing the cast in the cloud.
 Do not deploy to make a flicker go away.
 
-**One new thing to plan for:** the picture itself goes laptop → TV directly, never through the server.
-That stays fast when both are on the campus Wi-Fi, even with the server abroad. If a faculty member ever
-casts from home to a campus TV, direct paths usually fail and you need a TURN relay in addition to STUN —
-that is a second service to run (coturn on the same VPS), not a setting in this app. For one campus,
-`CAMPUSCAST_CAST_STUN_URL` alone is enough.
+**One thing to plan for:** the picture prefers to go laptop → TV directly, which stays fast even with the
+server abroad. Whether that is possible is decided by the network between the two, not by this app: on a
+campus where the TVs and the laptops are on different subnets and the routing between them drops the
+peer-to-peer packets, the direct path never forms. The app then falls back on its own and sends the
+picture through the server (the portal says "Relaying through the server" when that happens), which works
+everywhere and costs about half a second.
+
+A public STUN server is on by default, which is what lets the two ends find each other across those
+subnets. If a room still ends up on the server route after this, the network between the two VLANs is
+blocking the traffic and the fix is on the network side (allow UDP between the faculty and classroom
+VLANs) or a TURN relay — coturn on a VPS, a second service to run, supplied to this app through
+`CAMPUSCAST_CAST_TURN_URL` / `_USER` / `_CREDENTIAL`. Turning it on is not required for casting to work.
 
 ## 8. After the first deploy, on the TV and the desktop app
 

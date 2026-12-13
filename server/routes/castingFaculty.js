@@ -111,6 +111,19 @@ async function displayState(screenId) {
   };
 }
 
+/**
+ * "Paired" and "ready to receive your screen" are two different facts, and both pair answers used to
+ * state only the first one ("Selected it for you."). A teacher who paired with a display whose casting
+ * switch was off chose it, saw a green message, pressed START CASTING and got a refusal from a button
+ * that had looked ready - twice in one sitting, with nothing on the television. The reason belongs in
+ * the green message they are already reading, together with who can change it.
+ */
+function notReadyNote(display) {
+  if (!display || display.ready || !display.blocker) return '';
+  const who = display.castingEnabled ? '' : ' An admin switches that on under Smart Cast → Displays.';
+  return ` It cannot take a cast yet: ${display.blocker.replace(/^./, (c) => c.toLowerCase())}.${who}`;
+}
+
 router.get('/me/portal', asyncHandler(async (req, res) => {
   const profile = await requireFaculty(req);
   const today = zonedToday();
@@ -420,7 +433,7 @@ router.post('/me/pair', pairLimiter, asyncHandler(async (req, res) => {
     }
     res.json({
       success: true, screenId: display.screenId, display, classroom: classroomName, created: false,
-      message: `${display.name} was already paired${classroomName ? ` and is filed under classroom ${classroomName}` : ''}. Selected it for you.`,
+      message: `${display.name} was already paired${classroomName ? ` and is filed under classroom ${classroomName}` : ' and is not filed under any classroom yet'}. Selected it for you.${notReadyNote(display)}`,
     });
     return;
   }
@@ -450,7 +463,7 @@ router.post('/me/pair', pairLimiter, asyncHandler(async (req, res) => {
   res.json({
     success: true, screenId, display, classroom: classroomName, created: true, justPaired: true,
     message: `${display?.name || 'The display'} is paired${classroomName ? ` and filed under classroom ${classroomName}` : ''}.`
-      + ' It appears on the TV within a few seconds.',
+      + ' It appears on the TV within a few seconds.' + notReadyNote(display),
   });
 }));
 
@@ -614,7 +627,7 @@ router.post('/sessions', asyncHandler(async (req, res) => {
     session: sessions[0], // kept for older callers that only know about one display
     sessions,
     skipped,
-    iceServers: config.castStunUrl ? [{ urls: config.castStunUrl }] : [],
+    iceServers: config.castIceServers(),
     notified: sessions[0].notified,
   });
 }));

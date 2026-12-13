@@ -62,9 +62,41 @@ export const config = {
     .map((s) => s.trim())
     .filter(Boolean),
   requireDeviceKey: process.env.CAMPUSCAST_REQUIRE_DEVICE_KEY === '1',
-  // Smart Cast: on a normal LAN no STUN/TURN is needed (hosts discover each other directly).
-  // Set CAMPUSCAST_CAST_STUN_URL (e.g. stun:stun.l.google.com:19302) only if displays sit on another subnet.
-  castStunUrl: (process.env.CAMPUSCAST_CAST_STUN_URL || process.env.CAST_STUN_URL || '').trim(),
+  // Smart Cast: the laptop (10.40.x.x) and the classroom displays (10.120.x.x) are not on the same
+  // subnet, so a direct connection cannot be made from private addresses alone — the two machines
+  // need their server-reflexive addresses to have anything routable to try. With no STUN configured
+  // the direct attempt quietly never confirms, the cast drops to the server route after a few
+  // seconds, and the class sees a soft, half-a-second-late picture. So a public STUN server is the
+  // default; it costs nothing when a direct path was already possible, and a site behind a filter
+  // that blocks it simply falls back to the server route exactly as before.
+  // Override through CAMPUSCAST_CAST_STUN_URL; set it to the word "none" on a site whose firewall
+  // blocks STUN, so the laptop does not waste time asking a server that will never answer.
+  castStunUrl: (() => {
+    const raw = (process.env.CAMPUSCAST_CAST_STUN_URL || process.env.CAST_STUN_URL || '').trim();
+    if (raw.toLowerCase() === 'none') return '';
+    return raw || 'stun:stun.l.google.com:19302';
+  })(),
+  // A TURN server is only useful where STUN is not enough (both ends behind firewalls that never
+  // accept an inbound connection). Point these at your own coturn and the laptop and TV will use it;
+  // left unset, nothing changes. This is NOT the server route above — it would be a second copy of
+  // the same video through this box, which is what the relay already does better.
+  castTurnUrl: (process.env.CAMPUSCAST_CAST_TURN_URL || process.env.CAST_TURN_URL || '').trim(),
+  castTurnUser: (process.env.CAMPUSCAST_CAST_TURN_USER || process.env.CAST_TURN_USER || '').trim(),
+  castTurnCredential: (process.env.CAMPUSCAST_CAST_TURN_CREDENTIAL || process.env.CAST_TURN_CREDENTIAL || '').trim(),
+  /** The ICE list every cast peer connection is built from. One place on purpose: a laptop and a TV
+   *  given different lists can never find each other, because neither can guess the other's address. */
+  castIceServers() {
+    const list = [];
+    if (this.castStunUrl) list.push({ urls: this.castStunUrl });
+    if (this.castTurnUrl) {
+      list.push({
+        urls: this.castTurnUrl,
+        username: this.castTurnUser || undefined,
+        credential: this.castTurnCredential || undefined,
+      });
+    }
+    return list;
+  },
   heartbeatOfflineSeconds: intEnv('CAMPUSCAST_HEARTBEAT_OFFLINE_SECONDS', 60),
   // 0 (default) = no size limit: every media file goes to the server disk in full (set the env var to re-cap).
   maxImageMb: intEnv('CAMPUSCAST_MAX_IMAGE_MB', 0),

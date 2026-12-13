@@ -204,10 +204,10 @@ router.get('/logs', canManage, asyncHandler(async (req, res) => {
   res.json({ success: true, logs: rows });
 }));
 
-/** WebRTC ICE config: LAN-only by default; set CAST_STUN_URL in the server env to add a STUN server. */
+/** WebRTC ICE config: whatever the server is configured with (a public STUN server by default,
+ *  TURN if the site supplies one). The laptop and the display must be given the same list. */
 router.get('/ice', asyncHandler(async (req, res) => {
-  const iceServers = config.castStunUrl ? [{ urls: config.castStunUrl }] : [];
-  res.json({ success: true, iceServers });
+  res.json({ success: true, iceServers: config.castIceServers() });
 }));
 
 router.use('/', timetableRouter);

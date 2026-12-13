@@ -54,26 +54,48 @@ export function relayAvailable(): boolean {
 }
 
 /**
- * Screen shares are mostly still slides with the occasional scroll, so 1.6 Mbit is plenty for a
- * classroom wall and keeps one server able to carry several rooms at once. Audio is voice: 64 kbit.
+ * A lecture wall is 1920 pixels wide and most of it is text: a slide at 1.6 Mbit is the blur the
+ * back row complains about, because the encoder smears small letters rather than spending bits on
+ * them. 3.6 Mbit is what a 1080p slide needs to stay readable, and audio is voice: 64 kbit.
+ *
+ * The number is a ceiling, not a promise. This picture travels up the laptop's uplink to the server
+ * and back down to the TV, so if that socket starts backing up the recorder is told to spend less
+ * (see the congestion watch below) — a softer picture that arrives now beats a sharp one that
+ * arrives two seconds late.
  */
-const VIDEO_BITS = 1_600_000;
+const VIDEO_BITS = 3_600_000;
+/** What the encoder is allowed to be starved down to before the picture is simply unusable. */
+const VIDEO_BITS_FLOOR = 1_200_000;
 const AUDIO_BITS = 64_000;
-/** One block per second: short enough that a TV joining late waits at most a second for the next
- *  block, long enough that the server is not busy with ten frames a second. */
-const TIMESLICE_MS = 1000;
+/**
+ * A block every quarter second. Each block has to be written, uploaded, forwarded and appended
+ * before the TV can show it, so a one-second block alone adds half a second on average to every
+ * slide change — the "I clicked and the TV showed it a second later" complaint. Four blocks a
+ * second is nothing for the server and cuts that wait to about 125 ms.
+ */
+const TIMESLICE_MS = 250;
+/** How often the congestion watch looks at the socket, and the backlog that means "this uplink is
+ *  carrying less than we are pushing into it". */
+const WATCH_MS = 3_000;
+const BACKLOG_HIGH = 1_500_000;
+const BACKLOG_LOW = 80_000;
 
 /**
  * Records `stream` and hands each block to `onSegment`. The very first block is reported as 'init'
  * (it contains the header a player needs before anything can be decoded) — which is also why a
  * display that comes back later is given a fresh start rather than the middle of the stream.
  *
+ * `backlog`, when given, reports how many bytes are waiting to leave this laptop for the server
+ * (a WebSocket's `bufferedAmount`). It is the only honest signal this route has about the uplink,
+ * and the recorder's bitrate is walked with it.
+ *
  * Returns null when this browser cannot record, or the stream has nothing live left in it (the
  * teacher already pressed the browser's own Stop sharing).
  */
 export function startCastRelay(
   stream: MediaStream,
-  onSegment: (kind: RelaySegment, bytes: Uint8Array) => void
+  onSegment: (kind: RelaySegment, bytes: Uint8Array) => void,
+  backlog?: () => number
 ): CastRelay | null {
   const MR = typeof window === 'undefined' ? undefined : window.MediaRecorder;
   if (!MR) return null;
@@ -84,11 +106,16 @@ export function startCastRelay(
   const source = new MediaStream(tracks);
 
   let rec: MediaRecorder;
+  /** Whether this browser lets us re-tune the encoder while it is running (Chrome does). */
+  let tunable = true;
+  /** The bitrate the encoder is actually working at right now. */
+  let bits = VIDEO_BITS;
   try {
     rec = new MR(source, { mimeType: mime, videoBitsPerSecond: VIDEO_BITS, audioBitsPerSecond: AUDIO_BITS });
   } catch {
     try {
       rec = new MR(source, { mimeType: mime });
+      tunable = false; // it would not take a bitrate at the start; it will not take one later either
     } catch {
       return null;
     }
@@ -111,10 +138,52 @@ export function startCastRelay(
   tracks.forEach((t) => t.addEventListener('ended', trackEnded));
   rec.onerror = () => undefined;
 
+  /* Keep up with the uplink, or slow down.
+     A sharp picture is only useful if it arrives: when blocks are produced faster than the socket
+     can drain them, the queue grows, and every block in that queue is a second of delay the class
+     pays before the slide changes. So if bytes are piling up on the way out, the encoder is asked
+     for fewer of them; once the queue is short again it climbs back. Text at 1.2 Mbit is soft but
+     readable, and it is certainly better than 3.6 Mbit arriving three seconds late. */
+  let watch: number | null = null;
+  if (tunable && backlog) {
+    watch = window.setInterval(() => {
+      if (stopped) return;
+      let queued = 0;
+      try {
+        queued = Math.max(0, Number(backlog()) || 0);
+      } catch {
+        return; // the socket is gone; the recorder stops with it
+      }
+      const want = queued > BACKLOG_HIGH
+        ? Math.max(VIDEO_BITS_FLOOR, Math.round(bits * 0.6))
+        : queued < BACKLOG_LOW
+          ? Math.min(VIDEO_BITS, Math.round(bits * 1.25))
+          : bits;
+      if (want === bits) return;
+      bits = want;
+      /* setOptions is in the spec and in Chrome, but missing from TypeScript's DOM types and from
+         some older browsers, so it is looked for rather than assumed. */
+      const retune = (rec as unknown as { setOptions?: (o: { videoBitsPerSecond: number }) => void }).setOptions;
+      if (typeof retune !== 'function') {
+        if (watch !== null) window.clearInterval(watch);
+        watch = null;
+        return;
+      }
+      try {
+        retune.call(rec, { videoBitsPerSecond: bits });
+      } catch {
+        if (watch !== null) window.clearInterval(watch);
+        watch = null; // this browser will not re-tune a running recorder
+      }
+    }, WATCH_MS);
+  }
+
   let handle: CastRelay;
   function stop() {
     if (stopped) return;
     stopped = true;
+    if (watch !== null) window.clearInterval(watch);
+    watch = null;
     tracks.forEach((t) => t.removeEventListener('ended', trackEnded));
     rec.ondataavailable = null;
     rec.onerror = null;
@@ -128,6 +197,14 @@ export function startCastRelay(
 
   try {
     rec.start(TIMESLICE_MS);
+    /* Ask for the header straight away instead of letting it sit in the recorder until the first
+       slice is due. The TV cannot open the stream without it, so every millisecond here is a
+       millisecond the room spends looking at a blank wall. */
+    try {
+      rec.requestData();
+    } catch {
+      /* not all browsers implement it; the first slice carries it anyway */
+    }
   } catch {
     stop();
     return null;

@@ -34,7 +34,9 @@ time on the same day → 409 with the clash named; only Super/IT Administrator m
   (verified against `screens.device_token`). Relays JSON {t:'signal',sessionId,data} both ways;
   pushes `cast:start`/`cast:stop` to a screen; updates cast_sessions state from receiver reports.
   Serves as a fallback poll channel too (state read via REST if socket is down). ICE config:
-  empty/STUN-less by default (LAN host candidates); `CAST_STUN_URL` env can add STUN. No TURN.
+  a public STUN server by default (`CAMPUSCAST_CAST_STUN_URL` overrides, `none` disables); optional
+  `CAMPUSCAST_CAST_TURN_URL/_USER/_CREDENTIAL` add a TURN relay. `config.castIceServers()` is the one
+  list both ends are given.
 - `server/routes/casting.js` mounted at `/api/v1/casting` (authRequired+auditMutations):
   - Admin: GET /overview, GET/PATCH /devices(/:screenId castingEnabled, +POST /:screenId/test),
     GET /sessions, POST /sessions/:id/terminate, GET /logs, GET /faculty, POST /faculty,

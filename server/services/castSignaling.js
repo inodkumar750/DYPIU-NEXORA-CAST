@@ -76,9 +76,10 @@ function clientIp(req) {
   return raw.startsWith('::ffff:') ? raw.slice(7) : raw;
 }
 
-/** Same rule as GET /casting/ice: LAN-only unless the admin sets CAST_STUN_URL. */
+/** Same rule as GET /casting/ice: whatever the server's config says, so both ends of one cast are
+ *  given the identical list. */
 function iceServers() {
-  return config.castStunUrl ? [{ urls: config.castStunUrl }] : [];
+  return config.castIceServers();
 }
 
 export function receiverPresence(screenId) {
