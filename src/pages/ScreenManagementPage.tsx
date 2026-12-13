@@ -34,6 +34,7 @@ import {
   PendingPairing,
 } from '../api/signageApi';
 import { BASE_FLOORS } from '../data/floors';
+import { sortClassrooms } from '../utils/classroomOrder';
 
 interface ScreenManagementPageProps {
   screens: ScreenDevice[];
@@ -295,7 +296,7 @@ export const ScreenManagementPage: React.FC<ScreenManagementPageProps> = ({
   // still offers "type a new classroom number", so a screen can always be registered.
   const loadClassrooms = useCallback(async () => {
     try {
-      setClassrooms(await getClassroomOptions());
+      setClassrooms(sortClassrooms(await getClassroomOptions()));
     } catch {
       setClassrooms([]);
     }

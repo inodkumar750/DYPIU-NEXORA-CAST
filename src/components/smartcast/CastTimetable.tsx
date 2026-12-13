@@ -23,6 +23,7 @@ import { createScreen, deleteScreenApi } from '../../api/signageApi';
 import { Modal } from '../ui/Modal';
 import { CastCard, CastButton, EmptyNote, ErrorNote, Field, inputClass, DAYS, dayName } from './castUi';
 import { CastImport } from './CastImport';
+import { floorLabel, floorOfRoom, roomFloorPreview, sortClassrooms, UNNUMBERED_GROUP } from '../../utils/classroomOrder';
 
 interface Props {
   pushToast: (text: string, tone?: 'info' | 'success' | 'error') => void;
@@ -221,7 +222,7 @@ export const CastTimetable: React.FC<Props> = ({ pushToast }) => {
       setEntries(t);
       setFaculty(f);
       setDisplays(d);
-      setClassrooms(rooms);
+      setClassrooms(sortClassrooms(rooms));
       setDeptFacets(facet.departments);
       setSemFacets(facet.semesters);
       setError('');
@@ -376,7 +377,7 @@ export const CastTimetable: React.FC<Props> = ({ pushToast }) => {
     try {
       const out = await addClassroom(name);
       setNewRoom('');
-      setClassrooms(await getClassrooms());
+      setClassrooms(sortClassrooms(await getClassrooms()));
       pushToast(out.existed ? `"${out.name}" was already in the classroom list.` : `Classroom "${out.name}" added.`, out.existed ? 'info' : 'success');
       return true;
     } catch (err: any) {
@@ -453,7 +454,7 @@ export const CastTimetable: React.FC<Props> = ({ pushToast }) => {
       pushToast(err?.message || 'That change did not go through.', 'error');
     } finally {
       setMoveBusy('');
-      setClassrooms(await getClassrooms());
+      setClassrooms(sortClassrooms(await getClassrooms()));
     }
   };
 
@@ -533,11 +534,11 @@ export const CastTimetable: React.FC<Props> = ({ pushToast }) => {
   const patchRoom = async (c: CastClassroom, body: { name?: string; screenId?: string; screenIds?: string[] }, ok: string) => {
     try {
       await updateClassroom(c.id, body);
-      setClassrooms(await getClassrooms());
+      setClassrooms(sortClassrooms(await getClassrooms()));
       pushToast(ok, 'success');
     } catch (err: any) {
       pushToast(err?.message || 'That change did not go through.', 'error');
-      setClassrooms(await getClassrooms());
+      setClassrooms(sortClassrooms(await getClassrooms()));
     }
   };
 
@@ -545,7 +546,7 @@ export const CastTimetable: React.FC<Props> = ({ pushToast }) => {
     try {
       await removeClassroom(c.id);
       if (cFilter === c.id) setCFilter('');
-      setClassrooms(await getClassrooms());
+      setClassrooms(sortClassrooms(await getClassrooms()));
       pushToast(`Classroom "${c.name}" removed from the list. Slots that name it keep their text.`, 'success');
     } catch (err: any) {
       pushToast(err?.message || 'Could not remove that classroom.', 'error');
@@ -919,17 +920,33 @@ export const CastTimetable: React.FC<Props> = ({ pushToast }) => {
               <Plus className="w-3.5 h-3.5" /> Add
             </CastButton>
           </div>
-          <p className="mt-1.5 mb-3 text-[12px] leading-snug text-[#8A7A98]">
-            Type the room number or name exactly as it appears on the door.
-          </p>
+          {/* The number itself says which floor the room is on, so say it back before it is filed: 355
+              landing under the 4th floor is a typo, and this is the only moment it is cheap to catch. A
+              name with no number in it (Lab B-2) gets the plain note, not a complaint. */}
+          {roomFloorPreview(newRoom) ? (
+            <p className="mt-1.5 mb-3 text-[12px] leading-snug text-[#290044]">
+              <span className="font-semibold">{roomFloorPreview(newRoom)}</span>
+              {' — the floor is read from the number, so it goes in the list under that floor. Check it against the door before pressing Add.'}
+            </p>
+          ) : (
+            <p className="mt-1.5 mb-3 text-[12px] leading-snug text-[#8A7A98]">
+              Type the room number or name exactly as it appears on the door. A number like 355 is placed
+              under the floor it carries (3rd Floor); a name with no number in it goes under “Ground Floor”.
+            </p>
+          )}
 
           {!classrooms.length ? (
             <EmptyNote>No classrooms yet. Add the rooms you teach in above, or import a timetable sheet — the rooms named in a sheet are added by themselves.</EmptyNote>
           ) : (
             <ul className="rounded-xl border border-[#E6E0EC] divide-y divide-[#F0EBF4] overflow-hidden">
-              {classrooms.map((c) => {
+              {classrooms.map((c, i) => {
                 const typed = roomEdits[c.id] ?? c.name;
                 const dirty = typed.trim() !== c.name;
+                /* The floor this room sits on, read from the number on its door, and whether the floor
+                   changes at this row — that is where a caption goes, so the list reads as floors with the
+                   rooms of each floor under it, from the lowest floor the campus uses upward. */
+                const floor = floorOfRoom(c.name);
+                const firstOnFloor = i === 0 || floorOfRoom(classrooms[i - 1].name) !== floor;
                 /* This room's own displays and the rest of the campus's, kept apart. Listing every display
                    ever paired in the open was the complaint: a classroom with three TVs saw four rows and
                    could not tell which three to tick. By default only what is filed under this number shows;
@@ -945,11 +962,21 @@ export const CastTimetable: React.FC<Props> = ({ pushToast }) => {
                 const opened = openOthers === c.id;
                 const shown = opened ? [...own, ...others] : own;
                 return (
-                  /* Two columns, not three: the classroom name and its Remove button on the top line, the
+                  <React.Fragment key={c.id}>
+                  {/* One caption per floor, drawn where the floor changes: the rooms come out grouped
+                      3rd Floor / 4th Floor / 5th Floor in number order, because the list was already put in
+                      that order when it was loaded. A room whose name carries no number is not dropped — it
+                      goes last, under "Other rooms". */}
+                  {firstOnFloor && (
+                    <li className="px-4 py-1.5 bg-[#F7F3FA] text-[11px] font-semibold uppercase tracking-wide text-[#645573]">
+                      {floorLabel(floor) || UNNUMBERED_GROUP}
+                    </li>
+                  )}
+                  {/* Two columns, not three: the classroom name and its Remove button on the top line, the
                      displays underneath across the whole width. With three equal columns the display list
                      was squeezed into a narrow strip, so the names were cut off and the tick-boxes looked
-                     empty. items-start keeps each caption on its own line above its control. */
-                  <li key={c.id} className="px-4 py-4 grid grid-cols-1 sm:grid-cols-[minmax(0,1fr)_auto] gap-x-4 gap-y-3 items-start bg-white">
+                     empty. items-start keeps each caption on its own line above its control. */}
+                  <li className="px-4 py-4 grid grid-cols-1 sm:grid-cols-[minmax(0,1fr)_auto] gap-x-4 gap-y-3 items-start bg-white">
                     <div>
                       <span className="block text-[12px] font-semibold text-[#645573] mb-1">Classroom</span>
                       <div className="flex items-center gap-2">
@@ -1154,6 +1181,7 @@ export const CastTimetable: React.FC<Props> = ({ pushToast }) => {
                       </CastButton>
                     </div>
                   </li>
+                  </React.Fragment>
                 );
               })}
             </ul>

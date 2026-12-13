@@ -29,6 +29,7 @@ import { CastControls } from '../components/smartcast/CastControls';
 import { CastButton, CastCard, CastPill, EmptyNote, ErrorNote, StepBlock, shortTime } from '../components/smartcast/castUi';
 import { ReminderSetup } from '../components/smartcast/ReminderSetup';
 import { inAppWindow } from '../cast/portalApp';
+import { sortClassrooms } from '../utils/classroomOrder';
 
 interface Props {
   pushToast: (text: string, tone?: 'info' | 'success' | 'error') => void;
@@ -494,7 +495,9 @@ export const FacultyPortalPage: React.FC<Props> = ({ pushToast }) => {
     return list;
   }, [portal, screenId, classroomId, paired]);
 
-  const roomOptions = portal?.classrooms || [];
+  /* Floors in the same order every other classroom list uses (1st, then 7th down to 2nd, unnumbered rooms
+     under Ground Floor), so a teacher hunting for room 700 looks in the same place here as in the console. */
+  const roomOptions = sortClassrooms(portal?.classrooms || []);
   /* Rooms come in two kinds now. "Today" are the ones this teacher's timetable names for today; the
      others are every classroom on the classroom list that has a display filed under it, which the
      server used to leave out — so a teacher standing in front of a paired TV could see a dropdown with

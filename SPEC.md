@@ -937,9 +937,23 @@ error box, eye toggle on the password. Error text comes from the server, one box
 account shows its own button label (`Create account and sign in`), greyed with a spinner while the
 request is in flight; a failed attempt leaves the typed address and name, clears the passwords.
 
+**Signing in with an address that has no account yet.** The likeliest first move of a new teacher: type
+the address from the ID card, press Sign In, and get "Invalid email or password." — which reads as a
+wrong password, so they hunt for the password or phone the IT desk. While `openRegistration` is open the
+server answers that one case with its own wording and a machine-readable `code:"no_account"`, and the
+login card shows an amber box naming the address with one button, **"Create the account for this
+address"**, that switches to the Create-account tab with the address already carried over (the caret
+lands on Full name). Two guards keep it honest: the server adds the code only when self-registration is
+actually open, and the card only draws the box where the tabs exist, so nobody is pointed at a form the
+server would refuse. An address that *does* have an account still gets the plain "Invalid email or
+password." with no code, and the attempt still counts against the rate limit, so this is not a free
+address checker — `/auth/login` never reveals anything `/auth/register`'s duplicate reply does not.
+
 **Edge cases**
 - The address already exists → "That e-mail address already has an account. Sign in, or use Forgot
   password…" wording that pushes to the Sign in tab; nothing is overwritten.
+- Sign in with an address nobody has created → the amber box above, not a dead end; with registration
+  closed it is the plain invalid-credentials 401 again.
 - The address matches a waiting §5g row (Faculty, `Invited`, `Pending first login`) → says the account
   is waiting for them under **Set up your account**, so the import's name is claimed instead of a second
   account standing next to it.
@@ -954,3 +968,71 @@ request is in flight; a failed attempt leaves the typed address and name, clears
   can still sign in on the other tab (separate limiter).
 - The student's own laptop has a saved session, so they will not see this screen until they press Sign
   out (or open the address in a fresh browser profile).
+
+## 5i. A classroom number sets its own floor, and every classroom list runs in floor order
+
+Asked for after room 700 was added in the Classrooms box and appeared between two unrelated numbers:
+*"while we adding classroom number and screen the classroom number should add numericaly with orders…
+the top should start from 1st floor automaticly, while adding with number it should set according."*
+
+**The rule.** In this building the floor is written into the room number: the hundreds part is the floor,
+so 300–399 sit on the 3rd floor, 400–499 on the 4th, 612 (or `A612`) on the 6th, 700 on the 7th. So
+the floor is **read from the number**, never typed and never stored — `cast_classrooms` has no floor
+column and gets none: a stored copy would disagree with the number the moment a room is renamed. One
+front-end helper owns the reading, `src/utils/classroomOrder.ts`:
+
+- `roomNumber(name)` → the digit run in the name (`700` → 700, `A612` → 612, `Room 214` → 214).
+- `floorOfRoom(name)` → `Math.floor(number / 100)`, but only when the number reaches 100. A room whose
+  number does not reach 100 (`Lab B-2`, `Seminar Hall`, `Room 7`) has no floor to read and is not
+  invented one; it is filed under the **Ground Floor** caption at the end of the list. That is a caption
+  for the unnumbered rooms only — this campus has no ground floor among its *floors* (the floor words in
+  `src/data/floors.ts` are unchanged), and a room that does carry a number is never pulled off it: a
+  `1006` reads as the 10th floor, not as ground.
+- `floorLabel(n)` → `3rd Floor`, matching the words the campus floor list already uses
+  (`src/data/floors.ts`), so a room and the screen standing in it name the same floor.
+- `sortClassrooms(list)` → **1st Floor held at the very top** (it is the floor people look for first in a
+  long list — the student asked for it "in starting"), then every other floor from the top of the
+  building **down**: 7th, 6th, 5th, 4th, 3rd, and 2nd last; room numbers ascending inside a floor (`302`
+  before `355`, and `355` before `1006`), and names with no readable number last, under Ground Floor.
+  It sorts a copy, by any object with a `name`, so all five lists share it.
+
+**Where it shows.** Every place a classroom list is drawn: the Classrooms box (Smart Cast → Timetable →
+Classrooms), the timetable slot's classroom dropdown, the All-classrooms filter on the Weekly board, the
+Screen Management "Classroom" dropdown, and the Faculty Portal's cast picker. The server's
+`ORDER BY c.name` stays as it is — a stable, floor-blind fallback — because "which floor does this number
+sit on" is how the campus reads a room, and that reading lives in the one front-end helper.
+
+**The Classrooms box makes the order visible.** The rooms are grouped under a small caption naming the
+floor (`1st Floor`, `7th Floor`, `4th Floor`, …, and `Ground Floor` for the names with no readable
+number — the student asked for that wording in place of "Other rooms"), so the list
+reads top-down the way the building does, instead of a wall of numbers the admin has to sort by eye.
+Each row's meta line gains the floor it was read from, and the add box says out loud, while the number is
+still being typed, where it will land — `355 → 3rd Floor`. A mis-typed number is caught before the Add
+press, which is the only place a wrong floor would otherwise be noticed.
+
+**Edge cases**
+- A number below 100 (`Room 7`, `Lab B-2`) → no floor invented for it, filed under `Ground Floor` at the
+  end of the list.
+- A block letter in front of the number (`A612`, `B-4`) → the digits are still read (`A612` → 6th floor);
+  `B-4` has no 3-digit number and goes under `Ground Floor`.
+- A renamed room (`355` renamed to `Lab 3`) → moves to the group its new name reads as, on the next
+  refresh; nothing has to be re-filed, because nothing was stored.
+- Rooms from a timetable import go through the same helper, so a sheet cannot push the order out.
+- A four-digit number (`1006`) → read as the 10th floor, nothing truncates it; in the descending list it
+  sits just below the pinned 1st Floor, above the 7th.
+- The floor words for a screen's own location (`settings.campusFloors`) are not touched here — adding
+  classroom 700 does not silently add a `7th Floor` to the campus location list. That list stays the
+  admin's, under **Manage campus locations**.
+
+**Acceptance checklist (this feature)** — all six checked on 2026-12-13; the student confirmed the order
+in the browser ("Now it's working correctly", "Yes now the order is correct").
+- [x] Rooms 302, 355, 400, 700 typed in that order appear as 302, 355, 400, 700, under captions
+      `7th Floor`, `4th Floor`, `3rd Floor` — 1st Floor would be above all of them if a 1xx room existed.
+- [x] The add box names the floor as the number is typed (`355 → 3rd Floor`) and says nothing for a name
+      it cannot read.
+- [x] Each row shows its floor; a room under 100 shows none and sits under `Ground Floor`.
+- [x] The slot editor's classroom dropdown, the All-classrooms filter, the Screen Management dropdown and
+      the portal's cast picker are in the same order (all four read the same sorted list).
+- [x] `Ground Floor` appears only as the caption for rooms whose name carries no readable number.
+- [x] `npm run lint` (tsc) exits 0, and the order itself was checked against the real helper
+      (`.probe/floorOrder.check.mjs`): 1st, 10th, 7th, 6th, 5th, 4th, 3rd, 2nd, Ground Floor.
