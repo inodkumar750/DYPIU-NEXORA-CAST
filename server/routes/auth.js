@@ -5,11 +5,12 @@ import {
   formatLoginTimestamp,
   hashPassword,
   MIN_PASSWORD_LENGTH,
+  parseAllowedMenus,
   signSessionToken,
   verifyPassword,
 } from '../utils/auth.js';
 import { authRequired, invalidateUserCache, requireMenu } from '../middleware/auth.js';
-import { asyncHandler, HttpError } from '../utils/http.js';
+import { asyncHandler, HttpError, newId } from '../utils/http.js';
 import { createLimiter, rateLimitMiddleware } from '../utils/rateLimit.js';
 import { getSettings, serializeUser } from '../services/serializers.js';
 import { logActivity } from '../services/audit.js';
@@ -122,15 +123,34 @@ function codeAccepted(cfg, code) {
   return code.length > 0 && sameHash(codeHash(code), cfg.codeHash);
 }
 
+/**
+ * The college's own e-mail domain, used whenever the admin has not typed one: an address outside it
+ * cannot open a Faculty account. Overridable per deployment with COLLEGE_EMAIL_DOMAIN.
+ */
+const COLLEGE_EMAIL_DOMAIN = String(process.env.COLLEGE_EMAIL_DOMAIN || 'dypiu.ac.in')
+  .trim()
+  .toLowerCase()
+  .replace(/^@+/, '');
+
 /** The admin's settings, with the code only ever present as a hash. */
 async function setupConfig() {
   const cfg = (await getSettings())?.accountSetup;
-  if (!cfg || typeof cfg !== 'object') return { enabled: false, codeHash: '', domain: '' };
+  if (!cfg || typeof cfg !== 'object') return { enabled: false, codeHash: '', domain: '', openRegistration: true };
   return {
     enabled: Boolean(cfg.enabled),
     codeHash: typeof cfg.codeHash === 'string' ? cfg.codeHash : '',
     domain: typeof cfg.domain === 'string' ? cfg.domain.trim().toLowerCase().replace(/^@+/, '') : '',
+    /* Creating an account is open unless the admin has explicitly switched it off. It defaults to open
+       on purpose: a campus with no account setup configured yet still gets a working "Create account"
+       on its login screen, which is what a teacher on a fresh desktop install needs. The domain check,
+       the password rule and the portal-only role below are what guard it — see /register. */
+    openRegistration: cfg.openRegistration === undefined ? true : Boolean(cfg.openRegistration),
   };
+}
+
+/** What an address has to be on: the admin's domain if they typed one, otherwise the college's own. */
+function effectiveDomain(cfg) {
+  return cfg.domain || COLLEGE_EMAIL_DOMAIN;
 }
 
 /** Merged into the settings blob here, so saving the settings page can never wipe it by accident. */
@@ -167,7 +187,16 @@ router.get(
     const cfg = await setupConfig();
     res.json({
       success: true,
-      data: { enabled: cfg.enabled, requiresCode: Boolean(cfg.codeHash), domain: cfg.domain },
+      data: {
+        enabled: cfg.enabled,
+        requiresCode: Boolean(cfg.codeHash),
+        domain: cfg.domain,
+        // The login screen draws "Create account" on this, and only on this, so it never offers a
+        // form the server is going to refuse. `registrationDomain` is the address a new account has
+        // to be on, even when the admin never typed one.
+        registration: cfg.openRegistration,
+        registrationDomain: effectiveDomain(cfg),
+      },
     });
   })
 );
@@ -269,6 +298,115 @@ router.post(
   })
 );
 
+/* ── A brand-new person opens their own account ─────────────────────────────────────────────
+   The claim above needs a name the admin's import already made. This is the other case — a teacher
+   who has never been in the system at all, opening the desktop app for the first time: they type
+   their name, their own college address and a password, and they are signed in.
+
+   What it can and cannot do, and what that is worth. There is no mail server in this product, so
+   nothing here can prove that the person typing name@dypiu.ac.in owns that address: the college
+   asked for exactly that trade (any college address, no code, no approval wait), and it is written
+   into SPEC.md §5h rather than hidden. What limits the damage: the role is fixed to Faculty and the
+   menus to that role's own default (the portal, and requireMenu keeps every console route away from
+   it), the status is Active so the account is visible in User Management the moment it exists and
+   can be suspended there, the address has to be on the college's own domain, the password has to
+   reach MIN_PASSWORD_LENGTH, the endpoint is limited per IP, every creation is written to the audit
+   log, and one checkbox in User Management closes the whole thing. Role, status and menus are never
+   read from the request body. */
+
+router.post(
+  '/register',
+  rateLimitMiddleware({ windowMs: 15 * 60 * 1000, max: 12 }),
+  asyncHandler(async (req, res) => {
+    const name = String(req.body?.name || '').trim().replace(/\s+/g, ' ').slice(0, 120);
+    const email = String(req.body?.email || '').trim().toLowerCase();
+    const password = String(req.body?.password || '');
+    const confirm = String(req.body?.confirmPassword || '');
+
+    const cfg = await setupConfig();
+    if (!cfg.openRegistration) {
+      throw new HttpError(403, 'New accounts are not being created on this campus. Ask your IT desk to open it.');
+    }
+    if (name.length < 2) throw new HttpError(400, 'Type your full name, as the university records it.');
+    if (!EMAIL_RE.test(email) || email.length > 150) {
+      throw new HttpError(400, 'Type your college e-mail address, like name@dypiu.ac.in.');
+    }
+    const domain = effectiveDomain(cfg);
+    if (!inDomain(email, domain)) {
+      throw new HttpError(400, `Use your college e-mail address — it has to end in @${domain}.`);
+    }
+    if (password.length < MIN_PASSWORD_LENGTH || password.length > 200) {
+      throw new HttpError(400, `Choose a password of at least ${MIN_PASSWORD_LENGTH} characters.`);
+    }
+    if (confirm !== password) throw new HttpError(400, 'The two passwords do not match — type the same one twice.');
+
+    /* A name the timetable import made, with this address on it and no owner yet: claiming it (the
+       screen above) is the right route, because it keeps the department and timetable rows that
+       already point at that account. Creating a second account beside it would leave the teacher's
+       lectures attached to the one they did not sign in to. */
+    const [waiting] = await pool.query(
+      `SELECT id FROM users WHERE LOWER(email) = ? AND role = 'Faculty' AND status = 'Invited' LIMIT 1`,
+      [email]
+    );
+    if (waiting.length > 0) {
+      throw new HttpError(
+        409,
+        'An account on this address is already waiting for you. Use "Set up your account" below, so you do not end up with two.'
+      );
+    }
+    const [taken] = await pool.query('SELECT id FROM users WHERE LOWER(email) = ? LIMIT 1', [email]);
+    if (taken.length > 0) {
+      throw new HttpError(409, 'That e-mail address already has an account. Sign in with it, or ask your IT desk for a new password.');
+    }
+
+    const id = newId('usr');
+    // Same shape as a new account from User Management (routes/users.js), with the role fixed here:
+    // department stays empty (the schema default) rather than inventing one nobody confirmed.
+    const row = {
+      id,
+      name,
+      email,
+      department: '',
+      role: 'Faculty',
+      allowed_menus: JSON.stringify(parseAllowedMenus(null, 'Faculty')),
+      status: 'Active',
+      // Written because this step signs the person in, and because it is the marker that says "this
+      // account has an owner" — see the note in /setup/claim.
+      last_login: formatLoginTimestamp(),
+      avatar_url: null,
+    };
+    try {
+      await pool.query(
+        `INSERT INTO users (id, name, email, password_hash, department, role, allowed_menus, status, last_login)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        [
+          row.id,
+          row.name,
+          row.email,
+          await hashPassword(password),
+          row.department,
+          row.role,
+          row.allowed_menus,
+          row.status,
+          row.last_login,
+        ]
+      );
+    } catch (err) {
+      // Two people submitting the same new address in the same second: the unique index on email is
+      // the real guard, so answer with what it says instead of a stack trace.
+      if (err?.code === 'ER_DUP_ENTRY') {
+        throw new HttpError(409, 'That e-mail address already has an account. Sign in with it, or ask your IT desk for a new password.');
+      }
+      throw err;
+    }
+
+    const user = serializeUser(row);
+    const token = signSessionToken({ userId: user.id, email: user.email });
+    logActivity('auth', 'New faculty account created by its owner', user.email, user.name);
+    res.json({ success: true, token, user, message: 'Your account is ready.' });
+  })
+);
+
 /* ── The same thing from the admin side (User Management) ──────────────────────────────── */
 
 router.get(
@@ -286,6 +424,10 @@ router.get(
       data: {
         enabled: cfg.enabled,
         domain: cfg.domain,
+        // Whether the login screen offers "Create account" (SPEC.md §5h), and which address a new
+        // account has to be on — the typed domain, or the college's own when nobody typed one.
+        openRegistration: cfg.openRegistration,
+        registrationDomain: effectiveDomain(cfg),
         // True when a code is already saved: the panel says so instead of showing the code (it is
         // stored as a hash, so it cannot be read back — the admin keeps their own copy).
         configured: Boolean(cfg.codeHash),
@@ -304,15 +446,22 @@ router.put(
     const enabled = Boolean(req.body?.enabled);
     const code = String(req.body?.code || '').trim();
     const domain = String(req.body?.domain || '').trim().toLowerCase().replace(/^@+/, '');
+    const existing = await setupConfig();
+    /* The two switches are independent: "let a waiting name claim its account" (this one) and "let a
+       brand-new person create an account" (openRegistration, see /register). A save that does not
+       mention openRegistration leaves it as it is, so the panel's other actions cannot flip it by
+       accident. Turning the claim screen off must not run the code/domain checks — those only mean
+       something to the claim screen. */
+    const openRegistration =
+      req.body?.openRegistration === undefined ? existing.openRegistration : Boolean(req.body.openRegistration);
     if (!enabled) {
-      await saveSetupConfig({ enabled: false });
-      return res.json({ success: true, data: { enabled: false } });
+      await saveSetupConfig({ enabled: false, openRegistration });
+      return res.json({ success: true, data: { enabled: false, openRegistration } });
     }
     // A code already saved cannot be read back (it is a hash), so an admin who only wants to change
     // the domain or flip the switch off and on again must not be forced to invent a new one: an
     // empty box keeps it. Removing it takes the explicit flag, and setup then needs no code at all —
     // any address on the allowed domain can finish setup by itself (see codeAccepted).
-    const existing = await setupConfig();
     const clearCode = Boolean(req.body?.clearCode);
     if (code.length > 0 && (code.length < 6 || code.length > 60)) {
       throw new HttpError(400, 'The setup code has to be between 6 and 60 characters.');
@@ -327,11 +476,17 @@ router.put(
       enabled: true,
       codeHash: clearCode ? '' : code.length > 0 ? codeHash(code) : existing.codeHash,
       domain: cleanDomain,
+      openRegistration,
     });
     logActivity('settings', 'Faculty account setup turned on', cleanDomain, req.user?.name);
     res.json({
       success: true,
-      data: { enabled: true, domain: cleanDomain, requiresCode: !clearCode && (code.length > 0 || Boolean(existing.codeHash)) },
+      data: {
+        enabled: true,
+        domain: cleanDomain,
+        openRegistration,
+        requiresCode: !clearCode && (code.length > 0 || Boolean(existing.codeHash)),
+      },
     });
   })
 );

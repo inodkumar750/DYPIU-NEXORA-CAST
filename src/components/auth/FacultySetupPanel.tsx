@@ -34,6 +34,9 @@ const INPUT =
 export const FacultySetupPanel: React.FC = () => {
   const [state, setState] = useState<SetupAdminState | null>(null);
   const [enabled, setEnabled] = useState(false);
+  // The second, independent switch: a person with no account at all making their own. Open until the
+  // admin closes it, so a fresh campus works without anyone configuring anything.
+  const [openRegistration, setOpenRegistration] = useState(true);
   const [code, setCode] = useState('');
   const [domain, setDomain] = useState('');
   const [saving, setSaving] = useState(false);
@@ -47,6 +50,7 @@ export const FacultySetupPanel: React.FC = () => {
     setState(data);
     setEnabled(data.enabled);
     setDomain(data.domain || '');
+    setOpenRegistration(data.openRegistration === undefined ? true : Boolean(data.openRegistration));
   }, []);
 
   useEffect(() => {
@@ -57,7 +61,12 @@ export const FacultySetupPanel: React.FC = () => {
     setSaving(true);
     setError('');
     setNote('');
-    const res = await saveSetupAdminApi({ enabled, code: code.trim(), domain: domain.trim() });
+    const res = await saveSetupAdminApi({
+      enabled,
+      code: code.trim(),
+      domain: domain.trim(),
+      openRegistration,
+    });
     setSaving(false);
     if (!res.success) {
       setError(res.error || 'Could not save the setup settings.');
@@ -65,11 +74,17 @@ export const FacultySetupPanel: React.FC = () => {
     }
     setCode('');
     setNote(
-      !enabled
-        ? 'Saved. The login screen no longer offers account setup.'
-        : res.data?.requiresCode
-        ? 'Saved. Tell the code to your faculty once — it works for every account still waiting, and it is not their password.'
-        : 'Saved. Setup is open without a code: a teacher only needs an address on the allowed domain. Put a code in this box to close it again.'
+      `${
+        !enabled
+          ? 'Saved. The login screen no longer offers account setup.'
+          : res.data?.requiresCode
+          ? 'Saved. Tell the code to your faculty once — it works for every account still waiting, and it is not their password.'
+          : 'Saved. Setup is open without a code: a teacher only needs an address on the allowed domain. Put a code in this box to close it again.'
+      } ${
+        openRegistration
+          ? 'A teacher with no account at all can still make their own on the login screen.'
+          : 'Nobody can make their own account now — create theirs here or in the user list.'
+      }`
     );
     refresh();
   };
@@ -154,6 +169,30 @@ export const FacultySetupPanel: React.FC = () => {
         <span className="text-xs leading-relaxed text-[#290044]">
           <span className="font-semibold">Let faculty set up their own accounts.</span> Off means the
           login screen shows nothing of the kind and the server refuses these requests outright.
+        </span>
+      </label>
+
+      <label className="flex items-start gap-2.5 cursor-pointer select-none">
+        <input
+          type="checkbox"
+          checked={openRegistration}
+          onChange={(e) => {
+            setOpenRegistration(e.target.checked);
+            setNote('');
+          }}
+          className="mt-0.5 w-4 h-4 accent-[#500071] cursor-pointer"
+        />
+        <span className="text-xs leading-relaxed text-[#290044]">
+          <span className="font-semibold">Let a teacher who has no account make one.</span> The login
+          screen then offers{' '}
+          <span className="font-semibold">“Create account”</span>: full name, their own{' '}
+          <span className="font-semibold">{state?.registrationDomain || 'dypiu.ac.in'}</span> address,
+          their own password — and the portal opens. Every such account is{' '}
+          <span className="font-semibold">Faculty</span> and portal only (no console, no user list), it
+          appears in the user list at once where you can suspend it, and it is written in the activity
+          log. There is no mail server here, so nothing proves the address is theirs: this one box is
+          what opens and closes it. Off means the login screen shows only Sign in and the server refuses
+          the request.
         </span>
       </label>
 

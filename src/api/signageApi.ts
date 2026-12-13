@@ -524,6 +524,11 @@ export interface SetupStatus {
   enabled: boolean;
   requiresCode: boolean;
   domain: string;
+  /** Open when a person who has never had an account may create one (SPEC.md §5h). Absent on an
+      older server, and absent means the login screen offers nothing it cannot finish. */
+  registration?: boolean;
+  /** The address a new account has to end in — shown in the form so nobody guesses. */
+  registrationDomain?: string;
 }
 
 export async function getSetupStatusApi(): Promise<SetupStatus | null> {
@@ -552,6 +557,25 @@ export async function setupLookupApi(
   }
 }
 
+/* ───────────── A NEW PERSON CREATES THEIR OWN ACCOUNT ─────────────
+   The teacher has never been in the system, so there is no waiting name to claim: they set their own
+   college address and their own password, and the server hands back a session — the same shape as a
+   sign-in, so the portal opens straight away. The role (Faculty, portal only) is fixed on the server
+   and cannot be sent from here. */
+
+export async function registerApi(payload: {
+  name: string;
+  email: string;
+  password: string;
+  confirmPassword: string;
+}): Promise<{ success: boolean; token?: string; user?: UserAccount; error?: string }> {
+  try {
+    return await request('/auth/register', { method: 'POST', body: payload });
+  } catch (err: any) {
+    return { success: false, error: err?.message || 'Could not create the account.' };
+  }
+}
+
 export async function setupClaimApi(payload: {
   ref: string;
   code: string;
@@ -575,6 +599,11 @@ export interface SetupAdminState {
   waiting: number;
   /** …of those, the ones a teacher can claim on the login screen right now. */
   ready: number;
+  /** Whether a person with no account at all may create their own (SPEC.md §5h). Absent on an older
+      server, and absent means leave it as the server has it. */
+  openRegistration?: boolean;
+  /** The address a new account has to end in, once the built-in default is taken into account. */
+  registrationDomain?: string;
 }
 
 export async function getSetupAdminApi(): Promise<SetupAdminState | null> {
@@ -592,9 +621,11 @@ export async function saveSetupAdminApi(payload: {
   domain?: string;
   /** Take the saved code away, so setup needs nothing but an address on the allowed domain. */
   clearCode?: boolean;
+  /** Let a person with no account at all create their own. Leave it out to leave the switch as it is. */
+  openRegistration?: boolean;
 }): Promise<{
   success: boolean;
-  data?: { enabled: boolean; domain?: string; requiresCode?: boolean };
+  data?: { enabled: boolean; domain?: string; requiresCode?: boolean; openRegistration?: boolean };
   error?: string;
 }> {
   try {

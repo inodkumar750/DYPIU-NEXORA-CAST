@@ -882,3 +882,75 @@ attempt on a code that IT adopted between the two clicks (returns the existing s
 7. The CMS **Screens → Pair a TV** route still works and now also leaves casting switched on.
 8. The three-step guide on the TV matches the guide on the portal, and neither mentions the CMS to a
    faculty user.
+
+## 5h. A brand-new person creates their own account the first time they open the portal
+
+**The problem.** A person who has never used NEXORA installs the desktop app and opens it. The app only
+opens `https://studious-seagreen-leopard-55.hostingersite.com/?portal=1`, and with no saved session the
+server-backed login screen appears — so "it must ask for login" is already true. What is missing is the
+other half: there is nowhere to *create* an account. The only self-service path (§5g) can **claim** a
+name the admin's timetable import already made; it cannot create one, and on this campus it is switched
+off (`GET /auth/setup/status` answers `enabled:false`), so the login screen offers one button — Sign In —
+and a new teacher is stuck until IT types a password for them.
+
+**The answer (the college's choice: "any `@dypiu.ac.in` address, no code").** The login screen in the
+portal window offers both paths from the start: **Sign in** and **Create account**. Creating one takes a
+name, a college e-mail address and a password typed twice; the server checks the address really is on the
+college's own e-mail domain, creates a **Faculty, portal-only, Active** account, and signs them straight
+in — no second sign-in, no approval wait. §5g (claim a waiting name) stays exactly as it is; a name the
+import made is still claimed, never duplicated.
+
+**Where the switch lives.** One config blob as today: `university_settings.settings_json.accountSetup`
+gains `openRegistration`. `enabled` still controls the §5g claim screen only. **`openRegistration`
+defaults to true when the key is absent**, so this works the moment the code is deployed without anyone
+remembering to switch it on, and the admin card in User Management ("Faculty account setup") gets a
+second checkbox to turn it off. `GET /auth/setup/status` grows `{ …, registration, domain }` where
+`domain` is the *effective* domain: what the admin typed, or else the built-in `COLLEGE_EMAIL_DOMAIN`
+(`dypiu.ac.in`, overridable by the environment). The login page draws the Create-account path only when
+`registration` is true, so it never offers a form the server will refuse.
+
+**Server — `POST /api/v1/auth/register` (public, its own limiter 12 tries / 15 min / IP).**
+Checks, in this order, each with its own wording: `registration` open → name 2–120 chars → address
+matches `EMAIL_RE` and `inDomain()` the effective domain → password `MIN_PASSWORD_LENGTH`…200 → the two
+passwords match → the address is not already taken. Then it reuses the account shape the admin form
+already writes (`server/routes/users.js`): `newId('usr')`, `role='Faculty'`,
+`allowed_menus = JSON.stringify(parseAllowedMenus(undefined, 'Faculty'))` = `["faculty"]` (nothing else
+— `src/utils/rbac.ts` turns that single menu into the portal window, never the console),
+`status='Active'`, `department` left to the account default, `last_login = formatLoginTimestamp()` (this
+step signs the person in, and the value is also the marker that says "this account has an owner").
+Reply is the same shape as `/auth/login`: `{ success, token, user }`, plus a `logActivity('auth', …)`
+line and `invalidateUserCache`. The unique index on `email` is the real duplicate guard (`ER_DUP_ENTRY`
+→ the 409 wording, not a stack trace). No role, menu or status is ever taken from the request body.
+
+**Honest risk, written down.** There is no mail server in this system, so nothing proves the person
+typing `someone@dypiu.ac.in` owns it. Anyone on the internet who can type an address on that domain can
+give themselves a Faculty portal account and reach START CASTING. What keeps the damage small: the
+account is portal-only (no media, no screens, no users, no settings), it is visible in User Management
+where the admin can suspend it, the domain and password rules are checked on the server, the endpoint is
+rate limited and audited, and one checkbox closes it. This is a deliberate trade the college asked for
+its ten teachers, not an oversight.
+
+**Login page states.** Tab row above the fields (`Sign in` | `Create account`), underline style, portal
+window only and only when the server says registration is open; the console's plain login keeps its
+single form. Both tabs keep the existing look: `#EBF1FC / rounded-xl` fields, `#0F172A` submit, rose
+error box, eye toggle on the password. Error text comes from the server, one box, never a toast. Create
+account shows its own button label (`Create account and sign in`), greyed with a spinner while the
+request is in flight; a failed attempt leaves the typed address and name, clears the passwords.
+
+**Edge cases**
+- The address already exists → "That e-mail address already has an account. Sign in, or use Forgot
+  password…" wording that pushes to the Sign in tab; nothing is overwritten.
+- The address matches a waiting §5g row (Faculty, `Invited`, `Pending first login`) → says the account
+  is waiting for them under **Set up your account**, so the import's name is claimed instead of a second
+  account standing next to it.
+- An address on a look-alike domain (`dypiu.ac.in.evil.test`, `@dypiul.ac.in`) → refused; `inDomain`
+  only accepts the domain itself or a sub-domain of it.
+- Two people submit the same new address in the same second → the unique index decides, the loser gets
+  the duplicate message.
+- Password shorter than `MIN_PASSWORD_LENGTH` / the two fields differ → the message names which field.
+- No network / server down → the same "Cannot connect to NEXORA backend server." line the sign-in form
+  already uses; the person stays on the form and can retry.
+- Rate limit hit → the server's "try again in N minute(s)" wording, and a real person who is locked out
+  can still sign in on the other tab (separate limiter).
+- The student's own laptop has a saved session, so they will not see this screen until they press Sign
+  out (or open the address in a fresh browser profile).

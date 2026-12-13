@@ -3,6 +3,7 @@ import { AtSign, Eye, EyeOff, Lock, Tv, UserPlus } from 'lucide-react';
 import { UserAccount } from '../types/signage';
 import { getSetupStatusApi, loginApi, type SetupStatus } from '../api/signageApi';
 import { AccountSetup } from '../components/auth/AccountSetup';
+import { CreateAccount } from '../components/auth/CreateAccount';
 
 interface LoginPageProps {
   onLoginSuccess: (token: string, user: UserAccount) => void;
@@ -26,6 +27,10 @@ export const LoginPage: React.FC<LoginPageProps> = ({
   // sheet cannot always be handed over. 'setup' is that hand-over: the teacher sets their own address
   // and password, and is signed in by the same step.
   const [setupMode, setSetupMode] = useState(false);
+  // A teacher arriving for the first time has no account at all — not even a waiting name to claim.
+  // In the portal window (the desktop app opens straight onto this screen) they make their own account
+  // here, and are signed in by the same step. The console keeps a plain sign-in form.
+  const [createMode, setCreateMode] = useState(false);
   /* Asked of the server before the link is shown. Account setup is the admin's switch, and it may or
      may not want a code: a teacher who clicks into a form the server is going to refuse only learns
      that the portal is broken. Until the answer arrives there is no link at all. */
@@ -64,6 +69,10 @@ export const LoginPage: React.FC<LoginPageProps> = ({
     }
   };
 
+  // The tab row only appears where it is both wanted and allowed: the portal window, and the server
+  // saying new accounts may be created. An older server says neither, so it says nothing.
+  const showTabs = portalMode && !setupMode && Boolean(setupStatus?.registration);
+
   return (
     <div className="min-h-screen grid grid-cols-1 lg:grid-cols-2 bg-white">
       {/* Left Brand Panel — Deep Navy + DYPIU Logo + NEXORA Title */}
@@ -98,16 +107,49 @@ export const LoginPage: React.FC<LoginPageProps> = ({
               className="w-12 h-12 mb-2 object-contain select-none"
             />
             <h2 className="text-3xl font-bold text-[#0F172A] tracking-tight">
-              {setupMode ? 'Set Up Account' : 'Sign In'}
+              {setupMode ? 'Set Up Account' : createMode ? 'Create Account' : 'Sign In'}
             </h2>
             <p className="mt-1 text-xs text-[#64748B]">
               {setupMode
                 ? setupStatus?.requiresCode
                   ? 'Your own e-mail address and password, with the code from your IT desk'
                   : 'Pick your name, then choose your own college e-mail address and password'
-                : portalMode ? 'Today&apos;s classes and Smart Cast' : 'NEXORA Campus Signage Console'}
+                : createMode
+                  ? 'Your own college e-mail address and password, then the portal opens'
+                  : portalMode ? "Today's classes and Smart Cast" : 'NEXORA Campus Signage Console'}
             </p>
           </div>
+
+          {showTabs && (
+            <div className="grid grid-cols-2 gap-2 p-1 rounded-xl bg-[#EBF1FC]" role="tablist" aria-label="Signing in">
+              <button
+                type="button"
+                role="tab"
+                aria-selected={!createMode}
+                onClick={() => { setCreateMode(false); setError(''); }}
+                className={`py-2 rounded-lg text-sm font-semibold transition-colors cursor-pointer ${
+                  !createMode
+                    ? 'bg-white text-[#0F172A] shadow-sm'
+                    : 'text-[#64748B] hover:text-[#0F172A]'
+                }`}
+              >
+                Sign in
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={createMode}
+                onClick={() => { setCreateMode(true); setError(''); }}
+                className={`py-2 rounded-lg text-sm font-semibold transition-colors cursor-pointer ${
+                  createMode
+                    ? 'bg-white text-[#0F172A] shadow-sm'
+                    : 'text-[#64748B] hover:text-[#0F172A]'
+                }`}
+              >
+                Create account
+              </button>
+            </div>
+          )}
 
           {setupMode ? (
             <AccountSetup
@@ -115,6 +157,11 @@ export const LoginPage: React.FC<LoginPageProps> = ({
               domain={setupStatus?.domain || ''}
               onDone={onLoginSuccess}
               onBack={() => { setSetupMode(false); setError(''); }}
+            />
+          ) : createMode ? (
+            <CreateAccount
+              domain={setupStatus?.registrationDomain || ''}
+              onDone={onLoginSuccess}
             />
           ) : (
           <form onSubmit={handleSubmit} className="space-y-4">
@@ -190,13 +237,15 @@ export const LoginPage: React.FC<LoginPageProps> = ({
           {!setupMode && setupStatus?.enabled && (
             <button
               type="button"
-              onClick={() => { setSetupMode(true); setError(''); }}
+              onClick={() => { setSetupMode(true); setCreateMode(false); setError(''); }}
               className="w-full inline-flex items-center justify-center gap-1.5 pt-3 border-t border-[#E2E8F0] text-xs font-semibold text-[#131E3A] hover:text-[#F59E0B] transition-colors cursor-pointer"
             >
               <UserPlus className="w-3.5 h-3.5" />
-              {setupStatus.requiresCode
-                ? 'No password yet? Set up your account with the code from your IT desk'
-                : 'No password yet? Set up your account with your college e-mail address'}
+              {createMode
+                ? 'Account already made for you by the IT desk? Set it up with your name'
+                : setupStatus.requiresCode
+                  ? 'No password yet? Set up your account with the code from your IT desk'
+                  : 'No password yet? Set up your account with your college e-mail address'}
             </button>
           )}
 
