@@ -31,6 +31,11 @@ export const LoginPage: React.FC<LoginPageProps> = ({
   // In the portal window (the desktop app opens straight onto this screen) they make their own account
   // here, and are signed in by the same step. The console keeps a plain sign-in form.
   const [createMode, setCreateMode] = useState(false);
+  /* The address a failed Sign in proved has no account yet (the server says so with code
+     'no_account'). It holds the e-mail so the box can name it and hand it to the Create account form
+     — a teacher who just typed it should not have to type it again. Empty means nothing to show. */
+  const [noAccountFor, setNoAccountFor] = useState('');
+  const [prefillEmail, setPrefillEmail] = useState('');
   /* Asked of the server before the link is shown. Account setup is the admin's switch, and it may or
      may not want a code: a teacher who clicks into a form the server is going to refuse only learns
      that the portal is broken. Until the answer arrives there is no link at all. */
@@ -58,6 +63,7 @@ export const LoginPage: React.FC<LoginPageProps> = ({
     try {
       const res = await loginApi(email.trim(), password);
       if (!res.success || !res.token || !res.user) {
+        setNoAccountFor(res.noAccount ? email.trim() : '');
         setError(res.error || 'Unable to sign in. Check your credentials.');
         setLoading(false);
         return;
@@ -67,6 +73,14 @@ export const LoginPage: React.FC<LoginPageProps> = ({
       setError('Cannot connect to NEXORA backend server (port 5000).');
       setLoading(false);
     }
+  };
+
+  /** Leaves the sign-in form for the create-account form with the address already typed in. */
+  const startCreatingAccount = () => {
+    setPrefillEmail(noAccountFor || email.trim());
+    setNoAccountFor('');
+    setCreateMode(true);
+    setError('');
   };
 
   // The tab row only appears where it is both wanted and allowed: the portal window, and the server
@@ -126,7 +140,7 @@ export const LoginPage: React.FC<LoginPageProps> = ({
                 type="button"
                 role="tab"
                 aria-selected={!createMode}
-                onClick={() => { setCreateMode(false); setError(''); }}
+                onClick={() => { setCreateMode(false); setNoAccountFor(''); setError(''); }}
                 className={`py-2 rounded-lg text-sm font-semibold transition-colors cursor-pointer ${
                   !createMode
                     ? 'bg-white text-[#0F172A] shadow-sm'
@@ -139,7 +153,7 @@ export const LoginPage: React.FC<LoginPageProps> = ({
                 type="button"
                 role="tab"
                 aria-selected={createMode}
-                onClick={() => { setCreateMode(true); setError(''); }}
+                onClick={() => { setCreateMode(true); setPrefillEmail(email.trim()); setNoAccountFor(''); setError(''); }}
                 className={`py-2 rounded-lg text-sm font-semibold transition-colors cursor-pointer ${
                   createMode
                     ? 'bg-white text-[#0F172A] shadow-sm'
@@ -161,6 +175,7 @@ export const LoginPage: React.FC<LoginPageProps> = ({
           ) : createMode ? (
             <CreateAccount
               domain={setupStatus?.registrationDomain || ''}
+              initialEmail={prefillEmail}
               onDone={onLoginSuccess}
             />
           ) : (
@@ -179,6 +194,7 @@ export const LoginPage: React.FC<LoginPageProps> = ({
                   onChange={(e) => {
                     setEmail(e.target.value);
                     setError('');
+                    setNoAccountFor('');
                   }}
                   placeholder="name@dypiu.ac.in"
                   className="w-full pl-10 pr-4 py-3 text-sm bg-[#EBF1FC] border border-transparent rounded-xl text-[#0F172A] placeholder-[#64748B] focus:outline-none focus:border-[#131E3A] focus:bg-white transition-colors"
@@ -214,10 +230,34 @@ export const LoginPage: React.FC<LoginPageProps> = ({
               </div>
             </div>
 
-            {error && (
-              <div className="p-3 rounded-xl bg-rose-50 border border-rose-200 text-xs text-rose-700 font-medium">
-                {error}
+            {/* A first-time teacher's usual route into this screen: they type the address from their
+                ID card, press Sign In, and there is no account yet — because they have not made one.
+                "Invalid email or password" reads as a wrong password and they hunt for it, so say what
+                is actually missing and put the way to fix it under their hand, with the address already
+                carried over. The server only reports this while self-registration is open; the tabs
+                check is the second half, so nothing here offers a form the server would refuse. */}
+            {noAccountFor && showTabs ? (
+              <div className="p-3 rounded-xl bg-amber-50 border border-amber-200 space-y-2.5">
+                <p className="text-xs leading-relaxed text-[#78350F]">
+                  No NEXORA account uses{' '}
+                  <span className="font-semibold">{noAccountFor}</span> yet. Create your account first
+                  with this address and a password of your own — after that you can sign in with it
+                  here, every day.
+                </p>
+                <button
+                  type="button"
+                  onClick={startCreatingAccount}
+                  className="w-full py-2.5 px-3 rounded-lg bg-white border border-amber-300 text-xs font-semibold text-[#78350F] hover:bg-amber-100 transition-colors cursor-pointer"
+                >
+                  Create the account for this address
+                </button>
               </div>
+            ) : (
+              error && (
+                <div className="p-3 rounded-xl bg-rose-50 border border-rose-200 text-xs text-rose-700 font-medium">
+                  {error}
+                </div>
+              )
             )}
 
             <button

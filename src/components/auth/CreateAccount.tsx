@@ -6,6 +6,8 @@ import { registerApi } from '../../api/signageApi';
 interface CreateAccountProps {
   /** The address a new account has to be on, as the server states it ('dypiu.ac.in'). */
   domain: string;
+  /** The address they had just typed into Sign In, carried over so it is not retyped. */
+  initialEmail?: string;
   /** Called with the session the server handed back, so the portal opens without a second sign-in. */
   onDone: (token: string, user: UserAccount) => void;
 }
@@ -19,9 +21,9 @@ interface CreateAccountProps {
  *
  * Same fields, colours and error box as the sign-in form: this is the same card, not a new page.
  */
-export const CreateAccount: React.FC<CreateAccountProps> = ({ domain, onDone }) => {
+export const CreateAccount: React.FC<CreateAccountProps> = ({ domain, initialEmail = '', onDone }) => {
   const [name, setName] = useState('');
-  const [email, setEmail] = useState('');
+  const [email, setEmail] = useState(initialEmail);
   const [password, setPassword] = useState('');
   const [confirm, setConfirm] = useState('');
   const [showPassword, setShowPassword] = useState(false);

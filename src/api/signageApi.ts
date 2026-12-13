@@ -54,9 +54,13 @@ export function getDeviceKey(): string {
 
 export class ApiError extends Error {
   status: number;
-  constructor(message: string, status: number) {
+  /** The server's machine-readable reason, when it sent one (e.g. 'no_account' on /auth/login).
+      The text alone is not something to branch on — it is written for a person and can be reworded. */
+  code?: string;
+  constructor(message: string, status: number, code?: string) {
     super(message);
     this.status = status;
+    if (code) this.code = code;
   }
 }
 
@@ -110,7 +114,7 @@ async function request<T = any>(path: string, opts: RequestOptions = {}): Promis
     } else if (opts.notify) {
       window.dispatchEvent(new CustomEvent('campuscast:api-error', { detail: message }));
     }
-    throw new ApiError(message, res.status);
+    throw new ApiError(message, res.status, typeof json?.code === 'string' ? json.code : undefined);
   }
   return json as T;
 }
@@ -504,11 +508,23 @@ export async function removeUserAvatarApi(
 export async function loginApi(
   email: string,
   password: string
-): Promise<{ success: boolean; token?: string; user?: UserAccount; error?: string }> {
+): Promise<{
+  success: boolean;
+  token?: string;
+  user?: UserAccount;
+  error?: string;
+  /** True when the server says this address has no account yet and self-registration is open, so
+      the login card can offer "Create it first" instead of a dead end. */
+  noAccount?: boolean;
+}> {
   try {
     return await request('/auth/login', { method: 'POST', body: { email, password } });
   } catch (err: any) {
-    return { success: false, error: err?.message || 'Sign-in failed.' };
+    return {
+      success: false,
+      error: err?.message || 'Sign-in failed.',
+      noAccount: err instanceof ApiError && err.code === 'no_account',
+    };
   }
 }
 

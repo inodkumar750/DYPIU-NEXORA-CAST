@@ -46,6 +46,24 @@ router.post(
     if (!userRow || !ok) {
       perAccount.hit(accountKey);
       perIp.hit(req.ip);
+      /* A teacher on a fresh install types the address from their ID card and presses Sign in before
+         anybody has made an account for it, and "Invalid email or password" sends them to the IT desk
+         for something they can fix themselves. When self-registration is open, say what is missing and
+         point at the form — but only while the door is actually open, otherwise the honest answer is
+         "ask your IT desk". The rate limit above still counts this attempt, so this does not turn
+         login into a free address checker; and /register already answers 409 for an address that
+         exists, so nothing new is discoverable here. */
+      if (!userRow) {
+        const cfg = await setupConfig();
+        if (cfg.openRegistration) {
+          return res.status(401).json({
+            success: false,
+            error: `No account uses that e-mail address yet. Create your account first — after it is made you can sign in with it.`,
+            code: 'no_account',
+            domain: effectiveDomain(cfg),
+          });
+        }
+      }
       throw new HttpError(401, 'Invalid email or password.');
     }
     if (userRow.status === 'Suspended') {
