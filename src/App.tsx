@@ -153,15 +153,15 @@ export default function App() {
   //  - ?portal=1 -> the start URL of the Nexora desktop app and the faculty desktop icon;
   //  - an account allowed nothing but "Faculty Portal" -> gets the portal on any URL, so a teacher
   //    can never land in the signage console by typing the address.
-  // An admin who is allowed more than that can step out to the console (see FacultyPortalHeader).
-  const [portalExited, setPortalExited] = useState(false);
+  // The portal window carries no way into the console at all, not even for an account that is allowed
+  // one - a shortcut left on a staff PC shows only the portal. Whoever is really allowed the console
+  // reaches it the ordinary way, by opening the plain address without ?portal=1.
   const portalRequested = React.useMemo<boolean>(() => {
-    if (portalExited) return false;
     if (isPortalUrl) return true;
     if (!authUser) return false;
     const menus = getEffectiveMenus(authUser.role, authUser.allowedMenus);
     return menus.length === 1 && menus[0] === 'faculty';
-  }, [authUser, portalExited]);
+  }, [authUser]);
   // ...and only when this account may actually use it: someone whose menus do not include the Faculty
   // Portal (an admin opening ?portal=1 out of curiosity) gets the console they really have, instead
   // of a blank page. The login screen uses portalRequested, which is known before there is a user.
@@ -1070,21 +1070,7 @@ export default function App() {
       <div className="min-h-screen flex flex-col bg-[#FAF8FC] text-[#1A1025]">
         <FacultyPortalHeader
           user={authUser}
-          onLogout={() => {
-            setPortalExited(false);
-            handleLogout('You have signed out cleanly.');
-          }}
-          onOpenAdminConsole={
-            allowedMenus.length > 1
-              ? () => {
-                  setPortalExited(true);
-                  if (typeof window !== 'undefined' && window.location.search) {
-                    window.history.replaceState({}, '', window.location.pathname);
-                  }
-                  setActiveRoute(allowedMenus.find((m) => m !== 'faculty') || 'dashboard');
-                }
-              : undefined
-          }
+          onLogout={() => handleLogout('You have signed out cleanly.')}
         />
         <main className="flex-1 p-4 sm:p-6 max-w-[1180px] w-full mx-auto">
           <FacultyPortalPage pushToast={pushToast} />

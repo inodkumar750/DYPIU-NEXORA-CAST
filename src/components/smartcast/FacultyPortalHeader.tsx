@@ -1,23 +1,23 @@
 import React from 'react';
-import { LayoutDashboard, LogOut } from 'lucide-react';
+import { LogOut } from 'lucide-react';
 import { UserAccount } from '../../types/signage';
 
 interface FacultyPortalHeaderProps {
   user: UserAccount;
   onLogout: () => void;
-  /** Shown only when this account is allowed more than the Faculty Portal (an admin testing it). */
-  onOpenAdminConsole?: () => void;
 }
 
 /**
  * The header of the Faculty Portal window (?portal=1, and the window the Nexora desktop app opens).
  * A teacher has one job here - see today's classes and cast to the room - so this bar carries their
- * name, the sign out, and nothing else. The admin sidebar belongs to the console, not to this window.
+ * name, the sign out, and nothing else. The admin sidebar belongs to the console, not to this window:
+ * there is deliberately no link or button that steps from one into the other, on this account or any
+ * other. Console access is decided by the role the server gives, and it is reached by opening the
+ * plain address, never from a shortcut that sits on a staff desktop.
  */
 export const FacultyPortalHeader: React.FC<FacultyPortalHeaderProps> = ({
   user,
   onLogout,
-  onOpenAdminConsole,
 }) => {
   const initials = (user.name || user.email || '?')
     .split(/\s+/)
@@ -65,17 +65,6 @@ export const FacultyPortalHeader: React.FC<FacultyPortalHeaderProps> = ({
             <span className="block text-[11px] text-white/60">{user.role}</span>
           </span>
 
-          {onOpenAdminConsole && (
-            <button
-              type="button"
-              onClick={onOpenAdminConsole}
-              title="This account is also allowed the signage console"
-              className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg text-xs font-semibold bg-white/10 hover:bg-white/20 text-white transition-colors cursor-pointer"
-            >
-              <LayoutDashboard className="w-3.5 h-3.5" />
-              <span className="hidden md:inline">Admin console</span>
-            </button>
-          )}
           <button
             type="button"
             onClick={onLogout}
