@@ -38,6 +38,7 @@ import org.json.JSONObject
 import java.io.ByteArrayInputStream
 import java.io.File
 import java.io.FileOutputStream
+import java.net.InetAddress
 import java.net.HttpURLConnection
 import java.net.URL
 import java.util.concurrent.Executors
@@ -60,6 +61,9 @@ class MainActivity : AppCompatActivity() {
     private var currentLoadedUrl: String = ""
     private var lastBaseServerUrl: String = ""
     private var hasLoadError = false
+    // The host a DNS self-check is already running for, so a page that fails every 5 s does not queue a
+    // new lookup each time. Cleared when the check decides the address was fine after all.
+    private var healCheckFor = ""
     private var otaInProgress = false
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
     private val bridge = OsBridge(this)
@@ -109,6 +113,43 @@ class MainActivity : AppCompatActivity() {
 
         fun withScheme(url: String): String =
             if (url.isEmpty() || url.startsWith("http://") || url.startsWith("https://")) url else "http://$url"
+
+        /**
+         * Makes a server address usable as it was meant to be read, repairing the damage a remote-made
+         * typo leaves behind.
+         *
+         * A host typed in on a TV remote is one keystroke away from being wrong, and a wrong host is not
+         * a visible mistake on a television: the box just sits there saying "Cannot reach …" forever, and
+         * nobody can fix it without a keyboard. This build already knows the right address, so it is used
+         * to repair the two shapes the damage has taken here:
+         *
+         *  - a dot typed in the middle of the domain. The public host is `…hostingersite.com`; a stray
+         *    period turned it into `…hostinger.site.com`, which is not a domain anybody owns. One typo,
+         *    and the TV looked like it had lost the network.
+         *  - an address pasted with the API path still on the end (`https://host/api/v1`), which the
+         *    player then prefixes again.
+         *
+         * Only the host part is touched, and only for the host this build was stamped with, so a campus
+         * that runs its own machine keeps exactly what it was given.
+         */
+        fun normalizeServerUrl(raw: String): String {
+            var url = raw.trim().trimEnd('/', ' ').trim()
+            if (url.isEmpty()) return url
+            val defaultHost = Uri.parse(DEFAULT_SERVER_URL).host ?: ""
+            if (defaultHost.isNotEmpty()) {
+                val host = Uri.parse(withScheme(url)).host ?: ""
+                // hostinger.site.com → hostingersite.com, but only where the rest already matches the
+                // server this APK was built for: a different campus's domain is left alone.
+                if (host.endsWith(".hostinger.site.com") &&
+                    host.replace(".hostinger.site.com", ".hostingersite.com") == defaultHost
+                ) {
+                    url = url.replace(".hostinger.site.com", ".hostingersite.com")
+                }
+            }
+            // Drop an API path left on the end; the app appends its own paths to the bare host.
+            url = url.replace(Regex("/(api(/v1)?|tv|kiosk)/?$", RegexOption.IGNORE_CASE), "")
+            return url.trimEnd('/').trim()
+        }
 
         /**
          * API origin for a configured server URL. The CMS dev server (port 3000) maps to the API on port 5000;
@@ -166,7 +207,13 @@ class MainActivity : AppCompatActivity() {
         registerNetworkReconnect()
 
         val prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        val savedServer = prefs.getString(KEY_SERVER_URL, DEFAULT_SERVER_URL) ?: DEFAULT_SERVER_URL
+        // What is stored is repaired before anything reads it, so a TV whose address was mistyped on the
+        // remote is corrected on its next start rather than waiting for someone with a keyboard.
+        val storedServer = prefs.getString(KEY_SERVER_URL, DEFAULT_SERVER_URL) ?: DEFAULT_SERVER_URL
+        val savedServer = normalizeServerUrl(storedServer)
+        if (savedServer.isNotEmpty() && savedServer != storedServer) {
+            prefs.edit().putString(KEY_SERVER_URL, savedServer).apply()
+        }
         val savedScreen = prefs.getString(KEY_SCREEN_ID, DEFAULT_SCREEN_ID) ?: DEFAULT_SCREEN_ID
         val autoBoot = prefs.getBoolean(KEY_AUTO_BOOT, true)
         val isConfigured = prefs.getBoolean(KEY_CONFIGURED, false)
@@ -188,7 +235,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         btnLaunch.setOnClickListener {
-            val server = etServerUrl.text.toString().trim().trimEnd('/')
+            val server = normalizeServerUrl(etServerUrl.text.toString())
             val screenId = etScreenId.text.toString().trim()
             val deviceKey = etDeviceKey.text.toString().trim()
             // The Screen ID is optional in both modes: with none saved the TV opens the player without
@@ -421,17 +468,17 @@ class MainActivity : AppCompatActivity() {
                 if (request?.isForMainFrame == true) {
                     hasLoadError = true
                     showConnectionError("Cannot reach $currentLoadedUrl — retrying in 5s...")
+                    // Retrying forever is the right answer to a campus whose server is briefly down, and
+                    // the wrong answer to an address that was mistyped on the remote: that page never
+                    // comes back. Ask the network which one this is, and fix it if we can.
+                    healUnreachableServer()
                 }
             }
         }
     }
 
     private fun loadKioskPlayer(serverBaseUrl: String, screenId: String) {
-        val normalized = if (serverBaseUrl.startsWith("http://") || serverBaseUrl.startsWith("https://")) {
-            serverBaseUrl
-        } else {
-            "http://$serverBaseUrl"
-        }
+        val normalized = withScheme(normalizeServerUrl(serverBaseUrl))
         lastBaseServerUrl = normalized
         val deviceKey = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).getString(KEY_DEVICE_KEY, "") ?: ""
 
@@ -651,7 +698,7 @@ class MainActivity : AppCompatActivity() {
 
     // ── Calls from the OS screen (through OsBridge) ──
     fun saveServerAndReload(url: String) {
-        getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit().putString(KEY_SERVER_URL, url.trim().trimEnd('/')).apply()
+        getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit().putString(KEY_SERVER_URL, normalizeServerUrl(url)).apply()
         runOnUiThread { reloadOs() }
     }
 
@@ -671,6 +718,63 @@ class MainActivity : AppCompatActivity() {
         errorOverlay.visibility = View.VISIBLE
         handler.removeCallbacks(retryRunnable)
         handler.postDelayed(retryRunnable, 5000)
+    }
+
+    /**
+     * Decides whether the address this TV is saved on is simply wrong, and swaps in the address stamped
+     * into the build when it is.
+     *
+     * The test is whether the name resolves at all. A server that is switched off or a Wi-Fi that has
+     * dropped still resolves, because the name is registered and only the machine is missing — those TV
+     * are right to keep waiting on the address they were given. A name nobody owns resolves nowhere, and
+     * no amount of waiting will change that: the only fix is a different address, and a television has no
+     * keyboard. So when the saved name is unknown to DNS while the build's own name is known, the saved
+     * name was mistyped, and this build knows better.
+     *
+     * Deliberate setups are not touched. A campus machine written as an address (`http://10.74.44.246:5000`)
+     * never needs DNS, so it is always treated as known; a campus with its own domain that really is
+     * offline keeps its own setting, because the build's public host would be a different campus.
+     */
+    private fun healUnreachableServer() {
+        val prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val saved = normalizeServerUrl(prefs.getString(KEY_SERVER_URL, DEFAULT_SERVER_URL) ?: DEFAULT_SERVER_URL)
+        val savedHost = Uri.parse(withScheme(saved)).host ?: return
+        val defaultHost = Uri.parse(DEFAULT_SERVER_URL).host ?: return
+        if (savedHost == defaultHost || healCheckFor == savedHost) return
+        healCheckFor = savedHost
+        otaExecutor.execute {
+            val mistyped = try {
+                InetAddress.getAllByName(savedHost).isEmpty()
+            } catch (_: Exception) {
+                true
+            }
+            val defaultAnswers = try {
+                InetAddress.getAllByName(defaultHost).isNotEmpty()
+            } catch (_: Exception) {
+                false
+            }
+            if (!mistyped || !defaultAnswers) {
+                // Either the campus is really down (keep waiting on it) or this build's own host cannot
+                // be reached either (swapping would not help). Let the next failure ask again.
+                healCheckFor = ""
+                return@execute
+            }
+            prefs.edit()
+                .putString(KEY_SERVER_URL, DEFAULT_SERVER_URL)
+                .putBoolean(KEY_CONFIGURED, true)
+                .apply()
+            handler.post {
+                android.widget.Toast.makeText(
+                    this,
+                    "The saved server address ($savedHost) does not exist. Now using $defaultHost.",
+                    android.widget.Toast.LENGTH_LONG
+                ).show()
+                loadKioskPlayer(
+                    DEFAULT_SERVER_URL,
+                    prefs.getString(KEY_SCREEN_ID, DEFAULT_SCREEN_ID) ?: DEFAULT_SCREEN_ID
+                )
+            }
+        }
     }
 
     private fun openSetupOverlay() {

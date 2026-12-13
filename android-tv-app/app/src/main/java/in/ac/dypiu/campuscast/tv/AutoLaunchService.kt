@@ -182,7 +182,9 @@ class AutoLaunchService : Service() {
             val isConfigured = prefs.getBoolean(MainActivity.KEY_CONFIGURED, false)
             if (!autoBoot || !isConfigured) return
 
-            val serverUrl = prefs.getString(MainActivity.KEY_SERVER_URL, MainActivity.DEFAULT_SERVER_URL) ?: return
+            val serverUrl = MainActivity.normalizeServerUrl(
+                prefs.getString(MainActivity.KEY_SERVER_URL, MainActivity.DEFAULT_SERVER_URL) ?: return
+            )
             val screenId = prefs.getString(MainActivity.KEY_SCREEN_ID, MainActivity.DEFAULT_SCREEN_ID) ?: return
 
             if (serverUrl.isEmpty() || screenId.isEmpty()) return

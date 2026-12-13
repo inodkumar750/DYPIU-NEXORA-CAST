@@ -11,8 +11,8 @@ android {
         applicationId = "in.ac.dypiu.campuscast.tv"
         minSdk = 21
         targetSdk = 34
-        versionCode = 15
-        versionName = "1.1.8"
+        versionCode = 16
+        versionName = "1.1.9"
 
         // Which campus server a fresh TV starts on, and whether it wants the DYPIU OS home screen.
         // Change them per site without editing any source:
