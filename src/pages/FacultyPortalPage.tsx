@@ -42,6 +42,7 @@ const IDLE: CastState = {
   hasVideo: false, hasAudio: false, receiver: '', ice: '',
   // The sound switch belongs to the room, not to one lecture: it starts where the teacher wants it.
   soundOn: true,
+  soundLevel: 1,
 };
 
 /** "Sunday" for a server-date 'YYYY-MM-DD' — used to say plainly why today's list is empty. */
@@ -971,8 +972,9 @@ export const FacultyPortalPage: React.FC<Props> = ({ pushToast }) => {
                 The sound is taken from this laptop: the browser copies whatever the laptop plays, so the
                 laptop has to keep playing it for the displays to hear anything. Once the cast is running,
                 the <em>Sound</em> switch on the cast card decides who actually plays it — on the displays,
-                or here on the laptop with the room quiet. Displays that join later, or whose player
-                restarts during the class, pick up wherever that switch stands.
+                or here on the laptop with the room quiet — and the slider under it sets how loud those
+                displays are. Displays that join later, or whose player restarts during the class, pick up
+                wherever those two controls stand.
               </p>
             </StepBlock>
           </div>

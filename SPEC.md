@@ -1071,23 +1071,33 @@ the browser for a screen wake lock (released on STOP and on dispose, re-asked wh
 Chrome drops it on hide and never hands it back), and on every return to the foreground every display that
 is not `Live` is pushed to try again immediately instead of waiting for a throttled timer.
 
-## 2. The Sound switch
+## 2. The Sound switch and the volume slider
 
 A wall-mounted television is not going to be touched mid-lecture, so the choice belongs to the teacher and
 is made on **Your cast right now**: `Sound on the TV(s)` / `Sound on my laptop`, a real
-`role="switch"` button with the volume icon and a one-line explanation of each position.
+`role="switch"` button with the volume icon and a one-line explanation of each position. Asked for again on
+2026-12-13 — *"i need here for tv sound controller to make increase and decrease sound from here only"* —
+the same card got a slider under that switch, so loudness is also decided at the desk.
 
-- **Where it lives:** in the cast engine (`state.soundOn`), not in the card's own React state — the engine
-  has to carry the same choice to a display that joins late, to one whose player restarts mid-class, and to
-  one that reconnects over a brand-new path. It is remembered per session on the server (`sessionSounds`)
-  and replayed to a receiver that rejoins after a reboot, so a television that comes back at half-time finds
-  the sound where he left it.
-- **How it travels:** `{ t: 'sound', sessionId, on }` over `/ws/cast`, authorised exactly like the join it
-  belongs to, relayed to that screen's receiver socket. The receiver's own `wantedSound` is what a new
-  `startPlaying` starts from, so the switch survives a player restart on the television itself.
+- **Where it lives:** in the cast engine (`state.soundOn`, `state.soundLevel`), not in the card's own React
+  state — the engine has to carry the same choice to a display that joins late, to one whose player restarts
+  mid-class, and to one that reconnects over a brand-new path. Both are remembered per session on the server
+  (`sessionSounds` holds `{ on, level }`) and replayed to a receiver that rejoins after a reboot, so a
+  television that comes back at half-time finds the sound where he left it, at the loudness he left it.
+- **How it travels:** `{ t: 'sound', sessionId, on, level }` over `/ws/cast`, authorised exactly like the
+  join it belongs to, relayed to that screen's receiver socket. The two halves ride in one message on
+  purpose: a teacher who flips the switch and moves the slider in the same second must never leave a
+  display with the new volume and the old switch. The receiver's own `wantedSound` and `wantedVolume` are
+  what a new `startPlaying` starts from, so both survive a player restart on the television itself.
 - **On:** the display unmutes. A TV that refuses without a press says so on its own screen and on the card,
   instead of pretending.
 - **Off:** the display mutes and the sound stays on the laptop; the television stays quiet, remote untouched.
+- **The slider:** 0–100 % in steps of 5, with the number printed next to it, and greyed out while the sound
+  is on the laptop (there is nothing over there to turn down). `engine.setVolume()` clamps the value, the
+  server clamps it again, and the receiver clamps a third time, so no tab can put 15 or −3 on a television.
+  It writes `video.volume`, which is the loudest the *browser* may allow; the television's own speaker
+  setting sits on top of it and no browser can reach that, so the card says so rather than over-promising.
+  Slider at zero means silence, not a stopped picture — the lesson keeps running.
 - The picture never depends on it: if a player refuses an unmuted start, it retries muted and keeps showing
   the lesson rather than losing the screen over the noise.
 
@@ -1102,4 +1112,11 @@ is made on **Your cast right now**: `Sound on the TV(s)` / `Sound on my laptop`,
 - [ ] `Sound on the TV(s)` is the default; switching to `Sound on my laptop` silences the display within a
       second, and switching back restores it.
 - [ ] A TV that restarts mid-cast comes back with the sound on the side the switch was left at.
+- [ ] Dragging the slider changes the loudness on the display within a second, both ways, and the percentage
+      beside it matches what was set.
+- [ ] The slider is greyed and does nothing while the sound is on the laptop; it wakes up when the switch
+      goes back to the TV(s), still showing the last number.
+- [ ] A display that joins after the slider was moved, or whose player restarts mid-lecture, comes up at
+      that number — not at full volume.
+- [ ] At 0 % the television is silent and the picture keeps moving.
 - [ ] `npm run lint` (tsc) exits 0.

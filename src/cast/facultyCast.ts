@@ -62,6 +62,8 @@ export interface CastState {
   ice: string;
   /** Where the teacher's "Sound on the TV" switch stands. Off means the room hears the laptop. */
   soundOn: boolean;
+  /** How loud the displays play the lesson, 0 to 1 — his slider, not the television's own setting. */
+  soundLevel: number;
 }
 
 export interface CastOptions {
@@ -81,6 +83,7 @@ const base: CastState = {
   receiver: '',
   ice: '',
   soundOn: true,
+  soundLevel: 1,
 };
 
 /* Screen-share constraints. Width only, on purpose: asking for 1920x1080 names an aspect ratio,
@@ -98,6 +101,9 @@ export interface FacultyCast {
   /** The teacher's "Sound on the TV" switch: on sends the lesson's sound to the classroom's
    *  televisions, off leaves it on his own laptop. Works before and during a cast. */
   setSound(on: boolean): void;
+  /** The teacher's TV volume slider (0 to 1). Applies to every display in the room, before or during
+   *  a cast, and is remembered for displays that join later or whose player restarts mid-class. */
+  setVolume(level: number): void;
   /** Point a <video> at the captured screen so the presenter can see (and full-screen) it. */
   attachPreview(el: HTMLVideoElement | null): void;
   /** Which ICE servers this browser would use — shown so the LAN setup is not a mystery. */
@@ -160,10 +166,16 @@ export function createFacultyCast(opts: CastOptions): FacultyCast {
   /** Where the teacher's "Sound on the TV" switch stands for this lecture. It survives a display's
    *  player restarting, so the room is not left without noise because a television rebooted. */
   let soundOn = true;
+  /** Where his TV-volume slider stands, 0 to 1. Like the switch above, it belongs to the lecture. */
+  let soundLevel = 1;
+
+  /* Both halves of the sound travel as one message, so a display can never get the new volume and the
+     old switch (or the other way round) when the teacher moves both in the same second. */
+  const soundMsg = (sessionId: string) => ({ t: 'sound', sessionId, on: soundOn, level: soundLevel });
 
   const emit = (patch: Partial<CastState> = {}) => {
-    // soundOn is the engine's own, so a `emit({ ...base, … })` (a fresh cast) keeps his choice.
-    state = { ...state, ...patch, soundOn };
+    // soundOn/soundLevel are the engine's own, so a `emit({ ...base, … })` (a fresh cast) keeps his choices.
+    state = { ...state, ...patch, soundOn, soundLevel };
     opts.onState(state);
   };
 
@@ -584,7 +596,7 @@ export function createFacultyCast(opts: CastOptions): FacultyCast {
     }
     /* A brand-new path is a brand-new receiver on the television, which starts from its own defaults.
        The teacher's sound choice belongs to the lecture, so it goes with the new path. */
-    send({ t: 'sound', sessionId: p.sessionId, on: soundOn });
+    send(soundMsg(p.sessionId));
     buildPeer(p);
     p.phase = 'reconnecting';
     p.detail = `new path (try ${p.noLiveTries + 1})`;
@@ -725,7 +737,7 @@ export function createFacultyCast(opts: CastOptions): FacultyCast {
            hears what the teacher chose, not what a restarted television guesses. */
         for (const p of peers) {
           sock.send(JSON.stringify({ t: 'join', sessionId: p.sessionId }));
-          sock.send(JSON.stringify({ t: 'sound', sessionId: p.sessionId, on: soundOn }));
+          sock.send(JSON.stringify(soundMsg(p.sessionId)));
         }
         resolve();
       };
@@ -1062,8 +1074,14 @@ export function createFacultyCast(opts: CastOptions): FacultyCast {
     p.phase = 'connecting';
     p.detail = 'reopened';
     aggregate();
-    if (!ws || ws.readyState !== WebSocket.OPEN) await socket();
-    else send({ t: 'join', sessionId: p.sessionId });
+    if (!ws || ws.readyState !== WebSocket.OPEN) await socket(); // its onopen carries join + sound for every peer
+    else {
+      send({ t: 'join', sessionId: p.sessionId });
+      /* A reopened session is a brand-new one as far as the server is concerned, so it has nothing
+         remembered about this lecture: without this the display would come back on its own defaults
+         and the room would lose the sound the teacher had already set. */
+      send(soundMsg(p.sessionId));
+    }
     buildPeer(p);
     stream = s;
     const offer = await negotiate(p);
@@ -1299,7 +1317,20 @@ export function createFacultyCast(opts: CastOptions): FacultyCast {
      */
     setSound(on) {
       soundOn = Boolean(on);
-      for (const p of peers) send({ t: 'sound', sessionId: p.sessionId, on: soundOn });
+      for (const p of peers) send(soundMsg(p.sessionId));
+      emit({});
+    },
+
+    /**
+     * The room's loudness, from his slider. This is the level each display's player plays at; the
+     * television's own speaker setting still sits on top of it, which is the one thing a browser is
+     * not allowed to reach, so the card says so rather than promising a full remote control.
+     */
+    setVolume(level) {
+      const asked = Number(level);
+      // A slider is human, so it is clamped instead of trusted: 1.5 or -3 become 1 and 0.
+      soundLevel = Number.isFinite(asked) ? Math.min(1, Math.max(0, asked)) : 1;
+      for (const p of peers) send(soundMsg(p.sessionId));
       emit({});
     },
 

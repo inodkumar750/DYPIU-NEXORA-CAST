@@ -374,8 +374,9 @@ async function relaySignal(ws, msg) {
   }
 }
 
-/** The teacher's "Sound on the TV" switch, remembered per session so a TV whose player restarts in
- *  the middle of a lecture comes back with the sound where the teacher left it. */
+/** The teacher's sound switch and his TV volume, remembered per session so a TV whose player restarts
+ *  in the middle of a lecture comes back with the sound where he left it — both halves together, so a
+ *  display never comes back with his volume and the default switch. */
 const sessionSounds = new Map();
 
 /**
@@ -391,8 +392,15 @@ async function relaySound(ws, msg) {
   if (ws.__castRole !== 'faculty' || ws.__castUser !== m.facultyUserId) return; // not your session
   m.lastActivity = Date.now();
   const on = msg.on !== false; // no value means "sound on", which is the receiver's default anyway
-  sessionSounds.set(String(msg.sessionId), on);
-  send(receiverSockets.get(m.screenId), { t: 'sound', sessionId: msg.sessionId, on });
+  /* A slider is drawn by a human and sent by a browser, so the number is clamped here as well: one
+     buggy tab must not be able to hand a classroom a volume of 15 (or a negative one). A message
+     without a level — a sender from before the slider — keeps whatever level this lecture already has. */
+  const asked = Number(msg.level);
+  const level = Number.isFinite(asked) ? Math.min(1, Math.max(0, asked)) : null;
+  const held = sessionSounds.get(String(msg.sessionId));
+  const next = { on, level: level === null ? (held && held.level !== undefined ? held.level : 1) : level };
+  sessionSounds.set(String(msg.sessionId), next);
+  send(receiverSockets.get(m.screenId), { t: 'sound', sessionId: msg.sessionId, on: next.on, level: next.level });
 }
 
 function facultySocketFor(userId, msg) {
@@ -482,7 +490,8 @@ async function authConnection(ws, url, req) {
       send(ws, { t: 'cast:start', iceServers: iceServers(), session: { id: row.id, sessionId: row.id, facultyUserId: row.faculty_user_id, lectureId: row.lecture_id } });
       /* The teacher's sound switch was set for this lecture, not for this player: a TV that restarted
          its player mid-class comes back with the sound exactly where he left it. */
-      if (sessionSounds.has(String(row.id))) send(ws, { t: 'sound', sessionId: row.id, on: sessionSounds.get(String(row.id)) });
+      const heldSound = sessionSounds.get(String(row.id));
+      if (heldSound) send(ws, { t: 'sound', sessionId: row.id, on: heldSound.on, level: heldSound.level });
     } else replayPendingCue(ws.__castScreen);
   } else {
     send(ws, { t: 'reject' });

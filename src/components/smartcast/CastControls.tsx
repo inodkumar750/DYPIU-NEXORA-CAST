@@ -112,6 +112,8 @@ export const CastControls: React.FC<Props> = ({ state, engine, busy, onStop, onR
   /* The engine holds the switch (not this component), because it also has to tell displays that join
      after this card was drawn, and a display whose player restarted mid-lecture. */
   const soundOn = state.soundOn;
+  const soundLevel = state.soundLevel;
+  const percent = Math.round(soundLevel * 100);
 
   return (
     <CastCard
@@ -205,6 +207,35 @@ export const CastControls: React.FC<Props> = ({ state, engine, busy, onStop, onR
                 />
               </span>
             </button>
+            {/* How loud those displays are. Greyed while the sound is on the laptop, because there is
+                nothing over there to turn down. The value is sent on every move; a display that joins
+                mid-lecture, or whose player restarts, is set to this number by the server. */}
+            <div className={soundOn ? '' : 'opacity-50'}>
+              <div className="flex items-center gap-2">
+                <VolumeX className="w-3.5 h-3.5 shrink-0 text-[#645573]" aria-hidden="true" />
+                <input
+                  type="range"
+                  min={0}
+                  max={100}
+                  step={5}
+                  value={percent}
+                  disabled={!soundOn}
+                  onChange={(e) => engine.setVolume(Number(e.target.value) / 100)}
+                  aria-label="Volume on the TV(s)"
+                  aria-valuetext={`${percent} percent`}
+                  className="flex-1 min-w-0 h-1.5 accent-[#500071] cursor-pointer rounded focus:outline-none focus-visible:ring-2 focus-visible:ring-[#8A2A78] disabled:cursor-not-allowed"
+                />
+                <Volume2 className="w-3.5 h-3.5 shrink-0 text-[#645573]" aria-hidden="true" />
+                <span className="w-10 shrink-0 text-right text-[11px] font-semibold text-[#290044] tabular-nums">
+                  {percent}%
+                </span>
+              </div>
+              <p className="mt-1.5 text-[11px] text-[#8A7A98] leading-snug">
+                {soundOn
+                  ? 'Loudness of the displays themselves. The TV’s own speaker setting still adds on top — a browser cannot reach that.'
+                  : 'Turn the sound onto the TV(s) to set their volume.'}
+              </p>
+            </div>
             {state.hasAudio
               ? <p className="text-[11px] text-[#8A7A98] leading-snug">Turning this on also un-mutes any display that was waiting to be allowed to play.</p>
               : <p className="text-[11px] text-[#8A7A98] leading-snug">This share carries no audio, so there is nothing to send yet — start the cast with “Share tab audio as well” ticked to use this switch.</p>}

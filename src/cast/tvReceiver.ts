@@ -163,6 +163,8 @@ export function createTvReceiver(opts: ReceiverOptions): TvReceiver {
   /** Where the teacher's "Sound on the TV" switch stands for this room. It belongs to the television,
    *  not to one lecture: a player that restarts mid-class comes back with the sound where he left it. */
   let wantedSound = true;
+  /** Where the teacher's TV-volume slider stands, 0 to 1, for the whole class. */
+  let wantedVolume = 1;
   /** The listener that lets one press of the remote open the sound, while one is still needed. */
   let wakeGesture: (() => void) | null = null;
   /** How many times the cast socket has been reopened in a row — drives the reconnect spacing. */
@@ -358,6 +360,7 @@ export function createTvReceiver(opts: ReceiverOptions): TvReceiver {
     if (video) {
       video.src = relayUrl;
       video.muted = !soundOn;
+      video.volume = wantedVolume; // a rebuilt player starts at his slider, not at full blast
     }
     startPlaying('relay');
     return true;
@@ -699,6 +702,7 @@ export function createTvReceiver(opts: ReceiverOptions): TvReceiver {
       video.srcObject = stream;
     }
     video.muted = !soundOn;
+    video.volume = wantedVolume; // every player, on either route, starts at his slider
     /* A picture arriving from the server has to be watched for drift; a direct one has to be asked to
        stop buffering for later. Switching to the direct path also drops any hurry the relay had put
        the player into, so the lecture is not sped up afterwards. */
@@ -778,7 +782,23 @@ export function createTvReceiver(opts: ReceiverOptions): TvReceiver {
    * be refused by a player that has never seen a real press, and then this TV says so instead of
    * claiming sound the room cannot hear.
    */
-  function applySound(on: boolean) {
+  /**
+   * His volume slider, carried here together with the sound switch.
+   *
+   * This is the loudness of this display's own player. The television's own speaker level (its menu, or
+   * its own remote) still sits on top of it and no browser is allowed to reach that, so this is the
+   * half a teacher can genuinely run from his laptop. Slider at the end means silence, not a stop: the
+   * picture keeps moving, which is what he means when he drags it down mid-sentence.
+   */
+  function applyVolume(level: number) {
+    const asked = Number(level);
+    wantedVolume = Number.isFinite(asked) ? Math.min(1, Math.max(0, asked)) : 1;
+    if (!video) return; // no player yet; startPlaying puts it on the first one
+    video.volume = wantedVolume;
+  }
+
+  function applySound(on: boolean, level?: number) {
+    if (level !== undefined && level !== null) applyVolume(Number(level));
     wantedSound = on; // remembered for the rest of this class, and for a player that restarts mid-lecture
     if (!video || (!stream && !ms)) return; // nothing on screen yet; the next startPlaying uses it
     if (!on) {
@@ -1075,7 +1095,7 @@ export function createTvReceiver(opts: ReceiverOptions): TvReceiver {
         return;
       }
       if (msg.t === 'sound' && String(msg.sessionId || '') === state.sessionId) {
-        applySound(msg.on !== false);
+        applySound(msg.on !== false, msg.level);
         return;
       }
       if (msg.t === 'signal' && String(msg.sessionId || '') === state.sessionId) {
