@@ -1120,3 +1120,149 @@ the same card got a slider under that switch, so loudness is also decided at the
       that number — not at full volume.
 - [ ] At 0 % the television is silent and the picture keeps moving.
 - [ ] `npm run lint` (tsc) exits 0.
+
+---
+
+# 5k. The number on the door and the television in the room find each other by themselves
+
+Asked for as: *"but now here still it showing offline for 700 classroom and for DYPIU-TV-9201 online, the TV
+cast is happening in this not in 700, why — I set it for 700 na"*, with Screen Management showing
+`700-PROJ · 700 Projector · Classroom 700 · Not connected yet`, `BOARDROOM-PROJ · Not connected yet` and
+`DYPIU-TV-9201 · Online · Not grouped`. And standing from earlier in the same thread: *"you only fix na, again
+and again I can't type manually, it should fetch automatically na"* and *"we don't want to use the remote of
+the TVs, so once the TV and projector is on it should be ready for cast automatically"*.
+
+## 1. Why the room number stayed Offline while the cast answered on a serial number
+
+Two rows, one television. The admin registered a set for the room at his desk (`700-PROJ`, spot "Classroom
+700"); that row is only paper, and a row is Online only when a device bound to *that exact screen id* checks
+in. The television in the room, switched on later, was not bound to it — it paired itself and was given its
+own row (`DYPIU-TV-9201`), which is why that one is Online and the admin's row says "Not connected yet"
+forever. Three separate gaps then kept it that way:
+
+1. The paper row was registered with the room only in its **spot**, and grouped under **nothing** (the
+   screenshot's "Not grouped" wording is about grouping). Nothing in the classroom code could see it: room
+   700 looked *empty*, not waiting.
+2. `POST /api/faculty/casting/sessions` refused an empty classroom on the spot, before reaching the
+   adoption code that exists for exactly this situation.
+3. The periodic heal (`healRoomDisplays`, 90 s after boot and every 10 min) refuses when there is more than
+   one room waiting — and there were two (700 and boardroom) with one loose display, so it correctly
+   declined to guess.
+
+## 2. What the server does now, with nobody touching a TV remote
+
+- **A paper row is found by its number, not by its grouping** — `paperScreensNamingRoom(name)` in
+  `server/services/castClassrooms.js` looks at every active row that has never connected and belongs to no
+  classroom, and keeps the ones whose name, spot or building carries the room's number. `roomKeys()` tries
+  the whole name and each meaningful word, so classroom "700" claims "700-PROJ", "700 Projector" and
+  "Classroom 700"; classroom "Room 700" claims them too. Filler words (room, classroom, lab, floor,
+  projector, tv, screen…) and single letters are ignored, and a purely numeric key never matches inside a
+  longer number: **700 does not claim 1700, and 204 does not claim Room 1204** (both checked).
+- **`waitingScreenInRoom()` falls back to those rows**, so a television pairing from the Faculty Portal with
+  classroom 700 is bound to the admin's own row instead of being handed a fresh `DYPIU-TV-####` one
+  (`claimPairingCode` + `assignScreenClassroom`). One row for one television, the admin's name survives.
+- **A hand-off files the paper rows it can see**: `retireStaleSiblings()` calls
+  `filePaperRowsNamingRoom()` before it looks for waiting siblings, so in one step the live television takes
+  over the name, building, floor and spot the admin typed, and the never-connected row is renamed
+  `"700 Projector (kept, never connected)"` and left out of the group. **Nothing is deleted, and the live
+  display keeps its id and therefore its device key** — the television on the wall is never disturbed.
+- **The teacher's classroom pick is the disambiguator.** A cast to a classroom with no display filed under
+  it is no longer refused: the route now runs the same repair it had for a room whose rows never answered —
+  take the displays that are Online and grouped nowhere, and only when there is exactly **one** ready
+  candidate file it under this room (`display-filed` in the audit trail) and put it on air. Two loose
+  televisions and no other evidence still means an honest 409 rather than a guessed room, and the wording
+  now tells him which of the two cases he is in.
+- A display whose own name carries no room number cannot be matched to a room by heartbeat alone, so no
+  background job pretends otherwise; the moment he chooses 700 in the Faculty Portal, that is the evidence.
+
+For his data this means: pick **700** in the Faculty Portal and press START once → DYPIU-TV-9201 is renamed
+"700 Projector" (Online, in room 700), the old paper row is renamed "…(kept, never connected)", and
+`cast_classrooms.screen_id` (what a timetable lecture resolves to) points at the working display. No remote,
+no typing on the TV, nothing removed from Screen Management.
+
+## 3. Acceptance checklist (this fix)
+
+- [ ] A classroom whose displays have never connected, plus exactly one Online ungrouped display: pressing
+      START on that classroom puts it on air, the audit trail shows `display-filed`, and the TV keeps playing
+      without being touched again.
+- [ ] A classroom with no display grouped at all takes the same path instead of answering "no display has
+      been filed under it yet" before trying.
+- [ ] After that cast, Screen Management shows one Online row carrying the admin's name for the room, and the
+      old row still listed, renamed "(kept, never connected)" — no row disappeared.
+- [ ] Pairing a TV from the portal while classroom 700 has a never-connected row named "700-PROJ" binds that
+      row (no new `DYPIU-TV-####` row appears).
+- [x] Room 700 does not claim a row named "1700 Corridor"; 204 does not claim "Room 1204"; nothing claims a
+      row by a lone "b" or "the". (Checked by running `roomKeys`/`namesRoom` over 14 name pairs.)
+- [ ] Two Online ungrouped displays and one empty classroom → a 409 that says plainly which display is
+      ungrouped and what to do, and files nothing.
+- [ ] A display already grouped under another room is never moved by this path.
+- [ ] `node --check` clean on both touched server files; `npm run lint` (tsc) exits 0.
+
+## 5l. A television finds its own group — nobody ticks a display by hand
+
+Reported from the Classrooms editor, classroom 700: the paper row sat in **IN THIS CLASSROOM** at Offline
+while `DYPIU-TV-9201` — the same physical set, Online, casting fine — sat under **NOT FILED UNDER A
+CLASSROOM YET** until he ticked it himself. And he had done it before: *"why we select chose that again and
+again for all, it should take group in automatically."*
+
+**Why it keeps happening.** A display's identity is its `screens.id` (the device key is derived from it,
+`deviceKeyFor` in `server/utils/auth.js`). Clearing the TV's app data, reinstalling the APK or factory
+resetting the set makes it pair again **from scratch**, which mints a brand-new `DYPIU-TV-####` row. The
+room's old row survives at "Never connected". So the same television appears twice and the new half is
+filed nowhere — every single time the TV is reset, in every room, with nothing the admin did wrong.
+
+**What the server does now.** Grouping happens on its own wherever the server can be *certain*, and the
+editor settles the rest without a tick:
+
+- `healRoomDisplays()` (on boot, then every 10 minutes) no longer needs "exactly one short room and
+  exactly one loose display" for the whole campus. It now walks the short rooms and files a loose display
+  whenever **its own name or spot carries that room's number** (`roomKeys`/`namesRoom` — "700 TV",
+  "Classroom 700"), which is a label rather than a guess, so five rooms can be repaired in one pass.
+  A plain name like `DYPIU-TV-9201` carries no number and is still filed only when exactly one room is
+  short and exactly one display is loose. Rooms already having a display that answers are left alone, and
+  a display is never claimed by two rooms in one pass.
+- `POST /api/casting/classrooms/:id/adopt` (admin, `requireMenu('smartcast')`) is the editor's way of
+  ending the guessing. The room whose card he has open **is** the room he is standing in — the one fact
+  the background job cannot know. It moves a display only when that room has nobody who has ever answered
+  the server *and* exactly one unfiled display is left once the room-number label is applied; a ready
+  display (casting on, player connected, WebRTC reported) is preferred, and only if none is ready is a
+  merely-online one considered. It answers `{ adopted, waiting }`, so "not yet" is never dressed up as a
+  failure, and calling it twice changes nothing.
+- The editor (`CastTimetable.tsx`) calls it the moment he opens a room's hidden **other displays** section
+  — the click that used to end in a hand-tick — once per room, then reloads the list and toasts the name
+  that moved. A room that already has a display which reported in is not asked at all.
+- Saving the group (`PATCH /classrooms/:id` with `screenIds`) now runs the same hand-off
+  (`retireStaleSiblings` + `refreshRoomMirror`) for the display that actually answers. Before this, a
+  manual tick put the TV in the room and left the paper row beside it at Offline — the exact half-done
+  state in the screenshot.
+- A cast (`POST /sessions`) prefers, among several loose displays, one **this teacher has cast to before**,
+  and then one **labelled for this room**. `displayState` now carries `location` for that last check.
+- `retireStaleSiblings` will no longer rename a live television after a row that was mistyped into the
+  wrong room: a stale row whose own name carries *another* room's number is filed under that room instead
+  (`classroom-screens` in the audit trail). Only a row that names no room anywhere is renamed
+  "(kept, never connected)". **Nothing is deleted on any of these paths.**
+
+**Edge cases thought about:** a room whose number is a substring of another's (700 vs 1700) must not claim
+the other's row, so `namesRoom` matches whole words and, for digit-only keys, refuses a match where the
+extra character is a digit; filler words ("room", "the", "no") are never a key. A room written "Lab B204"
+does **not** pull in a display named "204 TV" — that is deliberate: a campus can have both Lab B204 and
+Room 204, and the digit alone cannot tell them apart, so that one pair is settled by the editor or by a
+cast, not by a guess.
+
+## 3. Acceptance checklist (this fix)
+
+- [ ] Clear the TV's app data (or reinstall the APK) so it pairs again → a fresh `DYPIU-TV-####` row
+      appears unfiled; within ten minutes, or the moment he opens that room's other-display list, it is
+      back under the room with no tick, and the toast names it.
+- [ ] Opening classroom 700's hidden section, with 700 having only never-connected rows and exactly one
+      online unfiled display: that display moves into **IN THIS CLASSROOM** by itself.
+- [ ] The same click with two unfiled displays and neither labelled for 700: nothing moves, and the note
+      says how many are loose instead of filing a wrong one.
+- [ ] A room that already has a working display is never given a second one by this path.
+- [ ] After any of it, the old paper row is still listed, renamed "(kept, never connected)" — no row
+      disappears from Screen Management.
+- [ ] A stale row in the wrong room (e.g. "355 Projector" sitting inside 700) goes back under 355 instead
+      of renaming 700's live television.
+- [x] `node --check` clean on `castClassrooms.js`, `castingTimetable.js`, `castingFaculty.js`;
+      `npm run lint` (tsc --noEmit) exits 0.
+- [x] `roomKeys`/`namesRoom` checked over 11 name pairs, including 700/1700, 204/1204, "Lab B204".

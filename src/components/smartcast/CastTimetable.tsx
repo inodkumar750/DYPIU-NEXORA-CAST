@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Building2, ChevronDown, ChevronUp, FileUp, Plus, RefreshCw, Trash2, X } from 'lucide-react';
 import {
   CastClassroom,
@@ -7,6 +7,7 @@ import {
   TimetableEntry,
   TimetableFacet,
   addClassroom,
+  adoptClassroomDisplay,
   createTimetableEntry,
   cancelTimetableEntry,
   getCastDevices,
@@ -530,6 +531,37 @@ export const CastTimetable: React.FC<Props> = ({ pushToast }) => {
   /** A display already filed under another room, in words: one TV answers to one classroom number. */
   const roomHolding = (screenId: string, exceptId: string) =>
     classrooms.find((o) => o.id !== exceptId && (o.screens || []).some((s) => s.id === screenId));
+
+  /* "Not filed under a classroom yet" is not a state he should have to repair by ticking: a television
+     that pairs itself again (its app data cleared, the APK reinstalled) gets a brand-new row and lands
+     there, while the room keeps showing the old paper row at Offline. So the moment he opens the hidden
+     section of a room — the click that used to end in a hand-tick — the server is asked to file the
+     loose display there, and it only does so when it can be certain (see adoptClassroomDisplay). Once
+     per room, because after the first answer the room has a live display and nothing would move. */
+  const askedRoom = useRef<Set<string>>(new Set());
+
+  useEffect(() => {
+    const id = openOthers;
+    if (!id) return;
+    const room = classrooms.find((c) => c.id === id);
+    if (!room || askedRoom.current.has(id)) return;
+    // A room with a display that has actually answered is already wired up; a loose TV belongs elsewhere.
+    if ((room.screens || []).some((s) => hasReportedIn(s.id))) return;
+    askedRoom.current.add(id);
+    void (async () => {
+      try {
+        const out = await adoptClassroomDisplay(id);
+        setClassrooms(sortClassrooms(await getClassrooms()));
+        if (out?.adopted) {
+          pushToast(`${out.adopted.name} is filed under ${room.name} automatically — nothing to tick. Its old row was kept and renamed, nothing was deleted.`, 'success');
+        } else if (out?.waiting) {
+          pushToast(`${out.waiting} display(s) are online and filed under no classroom, so none could be chosen for ${room.name} without guessing. Move one in below.`, 'info');
+        }
+      } catch {
+        // The list is unchanged; the manual tick below still works exactly as it did.
+      }
+    })();
+  }, [openOthers, classrooms, pushToast]);
 
   const patchRoom = async (c: CastClassroom, body: { name?: string; screenId?: string; screenIds?: string[] }, ok: string) => {
     try {

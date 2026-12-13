@@ -11,7 +11,9 @@ import { pool } from '../db.js';
 import { config } from '../config.js';
 import { HttpError } from '../utils/http.js';
 import { parseHeartbeatMs } from '../utils/heartbeat.js';
-import { castId, castLog, roomKey } from './castCore.js';
+import { castId, castLog, parseCastingReport, roomKey } from './castCore.js';
+import { receiverPresence } from './castSignaling.js';
+import { normaliseRole, roleFromText } from './screenRoles.js';
 
 const NAME_MAX = 120;
 
@@ -120,6 +122,22 @@ export async function setClassroomScreens(id, screenIds, actor = {}) {
     await pool.query('INSERT INTO cast_classroom_screens (classroom_id, screen_id) VALUES (?,?)', [id, s.id]);
   }
   await pool.query('UPDATE cast_classrooms SET screen_id = ? WHERE id = ?', [screens.length ? screens[0].id : null, id]);
+  /* The group editor saves a whole list at once, so the hand-off Screen Management does for a single
+     display has to happen here too: ticking the television that actually answers the server into a
+     room that still holds a never-connected row for the same set retires that row (renamed, never
+     deleted) instead of leaving the room to show Offline next to the working display. */
+  const [live] = await pool.query(
+    `SELECT s.id, s.name
+       FROM cast_classroom_screens cs
+       JOIN screens s ON s.id = cs.screen_id AND s.is_active = 1
+      WHERE cs.classroom_id = ? AND s.last_heartbeat IS NOT NULL
+      ORDER BY s.name LIMIT 1`,
+    [id]
+  );
+  if (live.length) {
+    await retireStaleSiblings(id, live[0], actor);
+    await refreshRoomMirror(id);
+  }
   await castLog({
     actor: actor.id,
     action: 'classroom-screens',
@@ -215,6 +233,11 @@ export async function classroomOptions() {
 async function retireStaleSiblings(roomId, screen, actor = {}) {
   const [mine] = await pool.query('SELECT last_heartbeat FROM screens WHERE id = ? LIMIT 1', [screen.id]);
   if (!mine.length || !mine[0].last_heartbeat) return null;
+  const [roomName] = await pool.query('SELECT name FROM cast_classrooms WHERE id = ? LIMIT 1', [roomId]);
+  const roomLabel = roomName?.[0]?.name || '';
+  // Rows registered for this room's number but never grouped under it join the room now, so they are
+  // handed over and retired in this one step rather than left as a second Offline row.
+  if (roomLabel) await filePaperRowsNamingRoom(roomId, roomLabel, screen.id);
   const [stale] = await pool.query(
     `SELECT s.id, s.name, s.building, s.floor, s.location
        FROM cast_classroom_screens cs
@@ -224,15 +247,37 @@ async function retireStaleSiblings(roomId, screen, actor = {}) {
     [roomId, screen.id]
   );
   if (!stale.length) return null;
-  const [roomName] = await pool.query('SELECT name FROM cast_classrooms WHERE id = ? LIMIT 1', [roomId]);
+  /* Which of these waiting rows actually belongs to this room is decided by the number on it, not by
+     the group it happens to sit in: a row mistyped into the wrong room (a "355 Projector" filed under
+     700) must not become the live television's new name. Such a row is filed under the number IT
+     names instead, which is where it was meant to go. */
+  const keys = roomKeys(roomLabel);
+  const rooms = (await pool.query('SELECT id, name FROM cast_classrooms'))[0];
+  let renamed = 0;
+  let sentHome = 0;
   for (const s of stale) {
-    // The live display inherits the admin's naming once, and only while it still has the generic
-    // name the pairing gave it — a TV somebody has since renamed by hand stays under its own name.
-    const [current] = await pool.query('SELECT name, location FROM screens WHERE id = ? LIMIT 1', [screen.id]);
-    const generic = current.length && (/^DYPIU-TV-\d+$/.test(current[0].name) || current[0].name === current[0].location || /TV$/.test(current[0].name));
-    if (generic) {
-      await pool.query('UPDATE screens SET name = ?, building = ?, floor = ?, location = ? WHERE id = ?',
-        [s.name, s.building, s.floor, s.location, screen.id]);
+    const own = keys.some((key) => [s.name, s.location, s.building].some((field) => namesRoom(field, key)));
+    // The live display inherits the admin's naming once, and only from a row for this room's own
+    // number, and only while it still has the generic name the pairing gave it — a TV somebody has
+    // since renamed by hand stays under its own name.
+    if (own && !renamed) {
+      const [current] = await pool.query('SELECT name, location FROM screens WHERE id = ? LIMIT 1', [screen.id]);
+      const generic = current.length && (/^DYPIU-TV-\d+$/.test(current[0].name) || current[0].name === current[0].location || /TV$/.test(current[0].name));
+      if (generic) {
+        await pool.query('UPDATE screens SET name = ?, building = ?, floor = ?, location = ? WHERE id = ?',
+          [s.name, s.building, s.floor, s.location, screen.id]);
+        renamed++;
+      }
+    }
+    if (!own) {
+      const homes = rooms.filter((c) => c.id !== roomId
+        && roomKeys(c.name).some((key) => [s.name, s.location, s.building].some((field) => namesRoom(field, key))));
+      // One unambiguous room carries this row's number: move the row there and leave its name alone.
+      if (homes.length === 1) {
+        await assignScreenClassroom(s.id, homes[0].name, actor);
+        sentHome++;
+        continue;
+      }
     }
     await pool.query('DELETE FROM cast_classroom_screens WHERE classroom_id = ? AND screen_id = ?', [roomId, s.id]);
     await pool.query('UPDATE screens SET name = ? WHERE id = ?',
@@ -242,29 +287,141 @@ async function retireStaleSiblings(roomId, screen, actor = {}) {
   await castLog({
     actor: actor.id,
     action: 'display-handoff',
-    detail: `classroom "${roomName?.[0]?.name || '?'}": "${screen.name}" is the display that actually connects, so the ${stale.length === 1 ? 'waiting row' : `${stale.length} waiting rows`} ${stale.map((s) => `"${s.name}"`).join(', ')} ${stale.length === 1 ? 'was' : 'were'} renamed and left out of the room (nothing deleted)`,
+    detail: `classroom "${roomName?.[0]?.name || '?'}": "${screen.name}" is the display that actually connects, so the ${stale.length === 1 ? 'waiting row' : `${stale.length} waiting rows`} ${stale.map((s) => `"${s.name}"`).join(', ')} ${stale.length === 1 ? 'was' : 'were'} left out of the room${sentHome ? ` — ${sentHome} ${sentHome === 1 ? 'row names' : 'rows name'} another room number and ${sentHome === 1 ? 'was' : 'were'} filed there instead` : ''} (nothing deleted)`,
   });
   return { retired: stale.map((s) => s.id) };
+}
+
+/**
+ * Displays registered on paper for this room number that nobody has filed under any classroom.
+ *
+ * Screen Management has a spot field and a classroom field, and an admin who registers a set in a
+ * hurry fills one and not the other: the row ends up named "700 Projector", standing at "Classroom
+ * 700", grouped nowhere. Nothing in the classroom list can then see it — the room looks empty, a
+ * cast to the number is refused, and the television that pairs itself later gets a second row.
+ * These rows are found by their number, not by their grouping, which is exactly the mistake.
+ *
+ * The number has to appear as its own word ("700 Projector", "Room 700", "700-PROJ"), and a purely
+ * numeric room number must not match inside a longer number, so room 700 never claims room 1700.
+ */
+const ROOM_NOISE = new Set(['room', 'rooms', 'classroom', 'classrooms', 'lab', 'labs', 'hall', 'block', 'floor',
+  'the', 'and', 'no', 'number', 'projector', 'display', 'tv', 'screen', 'cast', 'smart']);
+
+/**
+ * The forms a room's name can appear in on a display row: the whole thing ("labb204"), and each of
+ * its meaningful words on its own ("204"), because an admin types the number in one place and the
+ * word in the other — "Classroom 700" and "700 Projector" are the same room. Filler words and single
+ * letters are left out, so a room never claims a row for the sake of a stray "b" or "the".
+ */
+export function roomKeys(raw) {
+  const keys = new Set();
+  const whole = keyOf(raw);
+  if (whole.length > 1) keys.add(whole);
+  for (const word of String(raw || '').toLowerCase().split(/[^a-z0-9]+/)) {
+    if (word.length < 2 || ROOM_NOISE.has(word)) continue;
+    keys.add(word);
+  }
+  return [...keys];
+}
+
+export function namesRoom(field, key) {
+  const raw = String(field || '');
+  if (!raw || !key) return false;
+  if (raw.toLowerCase().split(/[^a-z0-9]+/).includes(key)) return true;
+  // "Room700" and "Classroom 700" said without the space still mean the same room; a digit glued to
+  // either side of the match means it is a different, longer number.
+  const compact = raw.toLowerCase().replace(/[^a-z0-9]/g, '');
+  let at = compact.indexOf(key);
+  while (at >= 0) {
+    const before = compact[at - 1] || '';
+    const after = compact[at + key.length] || '';
+    const digits = /^\d/.test(key);
+    if (!(digits && /\d/.test(before)) && !(digits && /\d/.test(after))) return true;
+    at = compact.indexOf(key, at + 1);
+  }
+  return false;
+}
+
+/** Every never-connected, ungrouped row whose name or spot carries this room's number. */
+async function paperScreensNamingRoom(name, exceptId = '') {
+  const raw = String(name || '').trim();
+  if (!raw) return [];
+  const [rows] = await pool.query(
+    `SELECT s.id, s.name, s.building, s.floor, s.location
+       FROM screens s
+      WHERE s.is_active = 1 AND s.last_heartbeat IS NULL
+        AND NOT EXISTS (SELECT 1 FROM cast_classroom_screens cs WHERE cs.screen_id = s.id)
+        AND NOT EXISTS (SELECT 1 FROM cast_classrooms c WHERE c.screen_id = s.id)
+      ORDER BY s.name`
+  );
+  const keys = roomKeys(raw);
+  if (!keys.length) return [];
+  return rows.filter((r) => {
+    if (r.id === exceptId) return false;
+    const fields = [r.name, r.location, r.building, `${r.name} ${r.location}`];
+    return keys.some((key) => fields.some((field) => namesRoom(field, key)));
+  });
 }
 
 /**
  * A display the admin registered for a room that is still waiting for its first connection. The
  * Faculty Portal checks here before registering a newly paired TV: binding the TV's code to that row
  * (claimPairingCode) means one row for one television, and the admin's name and classroom survive.
+ * A row registered for the room but never grouped under it counts too — that is the row on the door.
  */
-export async function waitingScreenInRoom(name) {
+export async function waitingScreenInRoom(name, role = '') {
   const raw = String(name || '').trim();
   if (!raw) return null;
+  const wanted = normaliseRole(role);
   const [rows] = await pool.query(
-    `SELECT s.id, s.name
+    `SELECT s.id, s.name, s.role
        FROM cast_classrooms c
        JOIN cast_classroom_screens cs ON cs.classroom_id = c.id
        JOIN screens s ON s.id = cs.screen_id AND s.is_active = 1
       WHERE c.room_key = ? AND s.last_heartbeat IS NULL
-      ORDER BY s.name LIMIT 1`,
+      ORDER BY s.name`,
     [keyOf(raw)]
   );
-  return rows[0] || null;
+  /* The room can hold three waiting rows — the projector and the two televisions IT typed in. When the
+     teacher says which one he is standing in front of, that is the row his television takes over. When he
+     says nothing, a row already carrying a role is passed over in favour of an unlabelled one, because
+     binding the row called "700 Projector" to what turns out to be the left television mislabels the room
+     for everybody who reads the list afterwards.
+     And when he names a role that no waiting row wears, nothing is handed over at all: pairing then
+     registers a fresh display carrying that role, rather than renaming somebody else's projector. A row
+     IT labelled by hand carries its role in its name even when the column is still blank, so the name is
+     read as well and the teacher choosing "Projector" lands on the right row either way. */
+  const roleOf = (row) => normaliseRole(row.role) || roleFromText(row.name, row.location);
+  const paper = await Promise.all((await paperScreensNamingRoom(raw))
+    .map(async (r) => ({ ...r, role: await screenRole(r.id) })));
+  const candidates = [...rows, ...paper];
+  if (wanted) return candidates.find((r) => roleOf(r) === wanted) || candidates.find((r) => !roleOf(r)) || null;
+  return candidates.find((r) => !roleOf(r)) || candidates[0] || null;
+}
+
+/** The role stored on a display row ('' when it carries none). */
+async function screenRole(screenId) {
+  const [rows] = await pool.query('SELECT role FROM screens WHERE id=? LIMIT 1', [screenId]);
+  return rows[0]?.role ? normaliseRole(rows[0].role) : '';
+}
+
+/**
+ * Pull the paper rows that carry this room's number into the room, so the hand-off in
+ * retireStaleSiblings can see them: the live television takes over the name the admin typed, and the
+ * waiting row is renamed and left out of the group instead of sitting in the list at Offline for
+ * ever next to the working one. Only ever-connected rows are pulled in, and they are never deleted.
+ */
+async function filePaperRowsNamingRoom(roomId, roomName, exceptId = '') {
+  const paper = await paperScreensNamingRoom(roomName, exceptId);
+  for (const row of paper) {
+    await pool.query(
+      `INSERT INTO cast_classroom_screens (classroom_id, screen_id)
+       SELECT ?, ? FROM DUAL
+       WHERE NOT EXISTS (SELECT 1 FROM cast_classroom_screens WHERE classroom_id = ? AND screen_id = ?)`,
+      [roomId, row.id, roomId, row.id]
+    );
+  }
+  return paper;
 }
 
 /**
@@ -314,10 +471,18 @@ async function roomsWithNoLiveDisplay() {
  * sitting next to "DYPIU-TV-9201 · Online": put the display that actually answers the server into the
  * room it is standing in, which also retires the paper row (renamed, never deleted).
  *
- * Done one certain match at a time. If more than one room is short a display, or more than one display
- * is loose, nothing is guessed — a display filed in the wrong room is worse than the state it started
- * in, and the cast route will still offer the same repair the moment a teacher picks a room.
- * Returns the repairs made, for the startup log.
+ * Done one certain match at a time, and only along two honest lines:
+ *
+ *   1. a loose row whose own name or spot carries a room's number ("575 TV", "Classroom 575") is a
+ *      label, not a guess, so it is filed in that room — even when several rooms are short and several
+ *      displays are loose, and even when this pass fixes rooms one after another;
+ *   2. a plain name that carries nothing ("DYPIU-TV-9201") is only filed when exactly one room is short
+ *      of a display and exactly one display is loose, so the pairing is forced.
+ *
+ * Anything else is left alone: a display filed in the wrong room is worse than the state it started in.
+ * The classroom editor can settle the leftovers, because the room whose card the admin has opened is the
+ * room he is standing in (adoptDisplayIntoRoom), and the cast route offers the same repair the moment a
+ * teacher picks a room. Returns the repairs made, for the startup log.
  */
 export async function healRoomDisplays() {
   const done = [];
@@ -325,19 +490,88 @@ export async function healRoomDisplays() {
     const needs = await roomsWithNoLiveDisplay();
     if (!needs.length) break;
     const candidates = await unfiledLiveScreens();
-    if (needs.length !== 1 || candidates.length !== 1) {
-      if (done.length === 0 && needs.length) {
-        console.log(`📺 ${needs.length} classroom(s) have only never-connected displays and ${candidates.length} unfiled display(s) online — not guessing which belongs where.`);
+    if (!candidates.length) break;
+    const ids = candidates.map((c) => c.id);
+    const [rows] = await pool.query(
+      `SELECT id, name, building, floor, location FROM screens WHERE id IN (${ids.map(() => '?').join(',')})`,
+      ids
+    );
+    let moved = false;
+    for (const room of needs) {
+      const keys = roomKeys(room.name);
+      const named = rows.filter((r) => keys.some((key) => [r.name, r.location, r.building].some((field) => namesRoom(field, key))));
+      const pick = named.length === 1 ? named[0] : (needs.length === 1 && rows.length === 1 ? rows[0] : null);
+      if (!pick) continue;
+      await assignScreenClassroom(pick.id, room.name, { id: null });
+      // It belongs to a room now, so the next room in this pass must not claim the same television.
+      for (let i = rows.length - 1; i >= 0; i--) if (rows[i].id === pick.id) rows.splice(i, 1);
+      console.log(`📺 ${room.name}: "${pick.name}" is the display that answers the server, so it is filed in that room (the room's never-connected row was kept and renamed, nothing deleted).`);
+      done.push({ classroom: room.name, screenId: pick.id, name: pick.name });
+      moved = true;
+    }
+    if (!moved) {
+      if (done.length === 0) {
+        console.log(`📺 ${needs.length} classroom(s) have only never-connected displays and ${rows.length} unfiled display(s) online — not guessing which belongs where.`);
       }
       break;
     }
-    const room = needs[0];
-    const live = candidates[0];
-    await assignScreenClassroom(live.id, room.name, { id: null });
-    console.log(`📺 ${room.name}: "${live.name}" is the display that answers the server, so it is filed in that room (the room's never-connected row was kept and renamed, nothing deleted).`);
-    done.push({ classroom: room.name, screenId: live.id, name: live.name });
   }
   return done;
+}
+
+/**
+ * Put the loose television into the classroom the admin has open, so he never ticks a display by hand.
+ *
+ * The periodic repair above refuses to guess, and rightly so: with two short rooms and one loose TV it
+ * cannot know which room the set stands in. The editor ends the guessing, because the room whose card
+ * he has opened IS the room he is standing in. Two conditions keep it honest:
+ *
+ *   1. the room must have no display that has ever answered the server — if one has, the room's own TV
+ *      is already in place and a loose one belongs to some other room;
+ *   2. exactly one online, casting-ready display must be filed nowhere. If several are loose, only a
+ *      row whose own name or spot carries this room's number is taken; otherwise nothing is moved.
+ *
+ * Nothing is deleted. The room's never-connected row keeps its place in the list, renamed and left out
+ * of the group (retireStaleSiblings), and the television keeps its id and device key, so the set in the
+ * room goes on working without anyone touching a remote.
+ */
+export async function adoptDisplayIntoRoom(classroomId, actor = {}) {
+  const [room] = await pool.query('SELECT id, name FROM cast_classrooms WHERE id = ? LIMIT 1', [Number(classroomId)]);
+  if (!room.length) return null;
+  const [answered] = await pool.query(
+    `SELECT COUNT(*) AS n
+       FROM cast_classroom_screens cs
+       JOIN screens s ON s.id = cs.screen_id AND s.is_active = 1
+      WHERE cs.classroom_id = ? AND s.last_heartbeat IS NOT NULL`,
+    [room.id]
+  );
+  if (Number(answered[0]?.n) > 0) return null;
+  const candidates = await unfiledLiveScreens();
+  if (!candidates.length) return { adopted: null, waiting: 0 };
+  const ids = candidates.map((c) => c.id);
+  const [rows] = await pool.query(
+    `SELECT id, name, building, floor, location, casting_enabled AS castingEnabled, casting_report AS castingReport
+       FROM screens WHERE id IN (${ids.map(() => '?').join(',')})`,
+    ids
+  );
+  // Ready means what the Faculty Portal means by it: casting switched on, the player connected to the
+  // server over the websocket, and WebRTC support reported. A ready display is the one worth filing, so
+  // it is looked for first; only when none of the loose displays is ready are they considered at all,
+  // because grouping them is still the truth about where they stand, and the list says plainly which
+  // of them cannot take a cast yet.
+  const ready = rows.filter((r) => {
+    const report = parseCastingReport(r.castingReport);
+    return Number(r.castingEnabled) && receiverPresence(r.id) && (!report || report.webrtc);
+  });
+  let pick = ready.length ? ready : rows;
+  if (pick.length > 1) {
+    const keys = roomKeys(room.name);
+    const named = pick.filter((r) => keys.some((key) => [r.name, r.location, r.building].some((f) => namesRoom(f, key))));
+    if (named.length === 1) pick = named;
+  }
+  if (pick.length !== 1) return { adopted: null, waiting: pick.length };
+  await assignScreenClassroom(pick[0].id, room.name, actor);
+  return { adopted: { id: pick[0].id, name: pick[0].name } };
 }
 
 /** Point the legacy single-display column at the room's current first member (or at nothing). */

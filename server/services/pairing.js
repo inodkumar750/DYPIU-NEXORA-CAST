@@ -2,6 +2,7 @@ import crypto from 'crypto';
 import { pool } from '../db.js';
 import { deviceKeyFor } from '../utils/auth.js';
 import { HttpError } from '../utils/http.js';
+import { normaliseRole } from './screenRoles.js';
 
 const ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
 
@@ -53,7 +54,10 @@ export async function startPairingForScreen({ screenId, ip = '', userAgent = '' 
         'INSERT INTO pairing_requests (code, expires_at, ip_address, user_agent, screen_id) VALUES (?, DATE_ADD(NOW(), INTERVAL 10 MINUTE), ?, ?, ?)',
         [code, String(ip || '').slice(0, 45) || null, String(userAgent || '').slice(0, 255) || null, screenId]
       );
-      return { code, expiresInSeconds: 600, screenId };
+      /* The display is told what it is at the same moment it is handed the code, so the corner of the
+         screen can read "Classroom 700 · Left TV" instead of a serial number nobody recognises from the
+         doorway. A display the server knows nothing about simply keeps showing its id. */
+      return { code, expiresInSeconds: 600, screenId, display: await displayLabel(screenId) };
     } catch (err) {
       if (err.code !== 'ER_DUP_ENTRY') throw err;
     }
@@ -96,7 +100,7 @@ export async function lookUpPairingCode(code) {
  * `casting_enabled` at its table default of 0 — which is why a freshly adopted display registered fine
  * and then answered "Casting is switched off for this display" forever. Casting is switched on here.
  */
-export async function adoptPairingCode({ pairingCode, screenName, building, floor, location, deviceType = 'Android TV 4K' }) {
+export async function adoptPairingCode({ pairingCode, screenName, building, floor, location, deviceType = 'Android TV 4K', role = '' }) {
   let screenId = null;
   for (let i = 0; i < 20 && !screenId; i++) {
     const candidate = `DYPIU-TV-${Math.floor(1000 + Math.random() * 9000)}`;
@@ -106,12 +110,40 @@ export async function adoptPairingCode({ pairingCode, screenName, building, floo
   if (!screenId) throw new HttpError(409, 'Could not allocate a free screen id. Try again.');
 
   await pool.query(
-    `INSERT INTO screens (id, name, building, floor, location, device_type, connection_status, last_seen, ip_address, pairing_code, is_active, casting_enabled)
-     VALUES (?, ?, ?, ?, ?, ?, 'Offline', 'Never', '0.0.0.0', ?, 1, 1)`,
-    [screenId, screenName, building, floor, location, deviceType, pairingCode]
+    `INSERT INTO screens (id, name, building, floor, location, device_type, role, connection_status, last_seen, ip_address, pairing_code, is_active, casting_enabled)
+     VALUES (?, ?, ?, ?, ?, ?, ?, 'Offline', 'Never', '0.0.0.0', ?, 1, 1)`,
+    [screenId, screenName, building, floor, location, deviceType, normaliseRole(role), pairingCode]
   );
   const boundToTv = await claimPairingCode(pairingCode, screenId);
   return { screenId, deviceKey: deviceKeyFor(screenId), boundToTv };
+}
+
+/**
+ * What a display should say about itself: its name, the room number it is filed under and which
+ * screen in that room it is. The pairing answer and every heartbeat carry this, so a television in
+ * the middle of a lecture can read "Classroom 700 · Left TV" instead of a campus-wide serial number
+ * that identifies nothing on the wall.
+ */
+export async function displayLabel(screenId) {
+  const [rows] = await pool.query(
+    `SELECT s.name, s.location, s.role,
+            COALESCE(
+              (SELECT c.name FROM cast_classroom_screens cs
+                 JOIN cast_classrooms c ON c.id = cs.classroom_id
+                WHERE cs.screen_id = s.id ORDER BY cs.created_at LIMIT 1),
+              '') AS classroom
+       FROM screens s WHERE s.id = ? LIMIT 1`,
+    [screenId]
+  );
+  const row = rows[0];
+  if (!row) return null;
+  return {
+    screenId,
+    name: row.name || '',
+    classroom: row.classroom || '',
+    role: row.role || '',
+    location: row.location || '',
+  };
 }
 
 /** TV side: poll until an admin has claimed the code. */
@@ -121,7 +153,10 @@ export async function pairingStatus(code) {
   if (!rows[0].screen_id) return { state: 'waiting' };
   const screenId = rows[0].screen_id;
   await pool.query('DELETE FROM pairing_requests WHERE code=?', [code]);
-  return { state: 'paired', screenId, deviceKey: deviceKeyFor(screenId) };
+  /* Along with the key, the television is told what it is: the room number on the door and which screen
+     in that room it is. This poll is the first answer a freshly paired TV ever receives, so it is where
+     "Classroom 700 · Left TV" first appears on the screen instead of DYPIU-TV-9201. */
+  return { state: 'paired', screenId, deviceKey: deviceKeyFor(screenId), display: await displayLabel(screenId) };
 }
 
 /** Admin side: TVs on the network that are showing a pairing code and waiting to be adopted. */

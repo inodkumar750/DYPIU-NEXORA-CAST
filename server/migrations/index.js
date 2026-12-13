@@ -396,6 +396,24 @@ const MIGRATIONS = [
       );
     },
   },
+  {
+    /* Which display in the room this one is. The room editor has always had three role cards (Projector,
+       L-TV, R-TV) and the TV in front of the class shows only a campus-wide number, so nobody could tell
+       the projector from the left television. The role was never stored: the cards drew a paper screen of
+       their own (700-LTV), and a television that paired for real could not light one. From here the role
+       lives on the display itself, so the pairing, the room editor and the screen on the wall all agree. */
+    id: '019_screen_role',
+    up: async (conn) => {
+      await addColumn(conn, 'screens', 'role', "VARCHAR(16) NOT NULL DEFAULT '' AFTER device_type");
+      /* What the old cards left behind: rows they named "<room> Projector" and the like are given the
+         role they were always meant to carry, so a room that was set up by hand before this keeps its
+         layout instead of going blank. A projector registered as a projector is the projector. */
+      await conn.query(`UPDATE screens SET role = 'Projector' WHERE role = '' AND name LIKE '% Projector'`);
+      await conn.query(`UPDATE screens SET role = 'L-TV' WHERE role = '' AND name LIKE '% L-TV'`);
+      await conn.query(`UPDATE screens SET role = 'R-TV' WHERE role = '' AND name LIKE '% R-TV'`);
+      await conn.query(`UPDATE screens SET role = 'Projector' WHERE role = '' AND device_type = 'Projector'`);
+    },
+  },
 ];
 
 export async function runMigrations() {

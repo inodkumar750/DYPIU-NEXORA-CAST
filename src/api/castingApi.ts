@@ -405,6 +405,19 @@ export const updateClassroom = (id: string, body: { name?: string; screenId?: st
 export const removeClassroom = (id: string) =>
   call<{ removed: true }>(`/classrooms/${encodeURIComponent(id)}`, { method: 'DELETE' });
 
+/**
+ * Ask the server to file the loose television in this room, instead of the admin ticking it in.
+ *
+ * The room whose card he has opened is the room he is standing in, which is the one fact the periodic
+ * repair cannot know and refuses to guess. So the server only moves a display when it can be certain:
+ * the room has no display that has ever answered, and exactly one online, casting-ready display belongs
+ * to no room (or exactly one whose own name carries this room's number). Otherwise nothing moves and
+ * `adopted` comes back null — which is an honest "not yet", not a failure.
+ */
+export const adoptClassroomDisplay = (id: string) =>
+  call<{ adopted: { id: string; name: string } | null; waiting: number }>(
+    `/classrooms/${encodeURIComponent(id)}/adopt`, { method: 'POST' });
+
 /* ─────────────── Admin: bulk timetable import (manual form above unchanged) ─────────────── */
 
 /** One sheet row as the server read it. `status` decides the colour, `reason` says why. */

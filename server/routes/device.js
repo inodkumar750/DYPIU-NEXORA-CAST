@@ -502,7 +502,19 @@ router.post(
   asyncHandler(async (req, res) => {
     const { screenId } = req.params;
     const b = req.body || {};
-    const [rows] = await pool.query('SELECT id, is_active, current_media_id FROM screens WHERE id=?', [screenId]);
+    /* The row also carries what the display should say about itself — the room it is filed under and
+       which screen in that room it is. Read here rather than in a second query: the heartbeat is the one
+       request every player makes every few seconds, and the answer already goes back to it anyway. */
+    const [rows] = await pool.query(
+      `SELECT id, is_active, current_media_id, name, location, role,
+              COALESCE(
+                (SELECT c.name FROM cast_classroom_screens cs
+                   JOIN cast_classrooms c ON c.id = cs.classroom_id
+                  WHERE cs.screen_id = s.id ORDER BY cs.created_at LIMIT 1),
+                '') AS classroom
+         FROM screens s WHERE s.id=?`,
+      [screenId]
+    );
     if (rows.length === 0) throw notFound('Screen not registered');
 
     const num = (v) => (Number.isFinite(Number(v)) && v !== null && v !== '' ? Math.min(100, Math.max(0, Math.round(Number(v)))) : null);
@@ -536,7 +548,15 @@ router.post(
     }
     await ackCommands(screenId, b.ackCommands);
     const commands = active ? await takePending(screenId) : [];
-    res.json({ success: true, timestamp: now, ack: 'heartbeat_received', commands });
+    const row = rows[0];
+    res.json({
+      success: true, timestamp: now, ack: 'heartbeat_received', commands,
+      /* So a television in the middle of a lecture can read "Classroom 700 · Left TV" on its own corner:
+         a campus-wide serial number identifies nothing to the teacher standing under it, and a room that
+         holds three screens cannot be pointed at by number alone. It rides the response the player
+         already makes every few seconds, so a rename in the room editor shows on the TV shortly after. */
+      display: { screenId, name: row.name || '', classroom: row.classroom || '', role: row.role || '', location: row.location || '' },
+    });
   })
 );
 

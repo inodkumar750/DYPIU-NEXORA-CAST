@@ -14,10 +14,11 @@ import { zonedNow } from '../utils/schedule.js';
 import { SESSION_COLS, castId, castLog, ensureDayLectures, parseCastingReport, roomKeySql, subjectLabel, zonedNowSql, zonedToday } from '../services/castCore.js';
 import { smtpReady } from '../services/castNotify.js';
 import { rateLimitMiddleware } from '../utils/rateLimit.js';
-import { classroomScreensFor, assignScreenClassroom, unfiledLiveScreens, waitingScreenInRoom } from '../services/castClassrooms.js';
+import { classroomScreensFor, assignScreenClassroom, namesRoom, roomKeys, unfiledLiveScreens, waitingScreenInRoom } from '../services/castClassrooms.js';
 // The TV is never handed a device key here: it keeps polling the pairing code, and pairingStatus
 // answers that poll with the screenId + device key of the row the code ended up bound to.
 import { adoptPairingCode, claimPairingCode, lookUpPairingCode } from '../services/pairing.js';
+import { normaliseRole, roleDeviceType, roleFromText, roleScreenName } from '../services/screenRoles.js';
 import { receiverPresence, startCastToReceiver, stopCastOnReceiver } from '../services/castSignaling.js';
 import { castAppStatus, findCastApp } from '../services/castAppFiles.js';
 import { forgetPushSubscription, pushIdentity, savePushSubscription, sendTestPush } from '../services/castPush.js';
@@ -82,7 +83,7 @@ async function requireFaculty(req) {
 /** Display + receiver state for a screen, computed the same way everywhere. */
 async function displayState(screenId) {
   const [rows] = await pool.query(
-    `SELECT s.id, s.name, s.building, s.floor, s.location, s.connection_status, s.last_seen, s.casting_enabled, s.casting_report,
+    `SELECT s.id, s.name, s.building, s.floor, s.location, s.role, s.connection_status, s.last_seen, s.casting_enabled, s.casting_report,
             (SELECT c.name FROM cast_classroom_screens cs2 JOIN cast_classrooms c ON c.id = cs2.classroom_id WHERE cs2.screen_id = s.id ORDER BY c.name LIMIT 1) AS classroom
        FROM screens s WHERE s.id = ? AND s.is_active = 1 LIMIT 1`,
     [screenId]
@@ -99,6 +100,13 @@ async function displayState(screenId) {
     classroom: r.classroom || '',
     building: r.building || '',
     floor: r.floor || '',
+    // Where the set stands ("Classroom 700") — the room number written on the row itself, which is how a
+    // display paired without a room chosen can still be recognised as belonging to one later.
+    location: r.location || '',
+    /* Which screen in that room this one is: 'Projector', 'L-TV', 'R-TV' or '' for "nobody has said".
+       The room editor's three cards light from this, and the television prints it, so the same word
+       appears on the door-side list, in the editor and on the screen in the room. */
+    role: r.role || '',
     online,
     wsConnected: ws,
     castingEnabled: Boolean(r.casting_enabled),
@@ -127,6 +135,58 @@ async function displayState(screenId) {
 function notReadyNote(display) {
   if (!display || display.ready || !display.blocker) return '';
   return ` It cannot take a cast yet: ${display.blocker.replace(/^./, (c) => c.toLowerCase())}.`;
+}
+
+/**
+ * The name a display wears purely because nobody said what it is.
+ *
+ * Pairing makes two kinds of name itself: the serial number it allocates (DYPIU-TV-9201) and "<room> TV"
+ * for a display adopted for a room that had no role chosen. Neither tells a teacher anything from across
+ * the room, so both may be replaced by "700 Left TV". A name the IT desk typed in Screen Management is
+ * theirs, and is never overwritten here.
+ */
+function isGenericScreenName(name, room) {
+  const raw = String(name || '').trim();
+  if (!raw) return true;
+  if (/^DYPIU-TV-\d+$/i.test(raw)) return true;
+  if (!room) return false;
+  const lowered = raw.toLowerCase();
+  const wanted = room.trim().toLowerCase();
+  return lowered === `${wanted} tv` || lowered === `classroom ${wanted}` || lowered === `room ${wanted}`;
+}
+
+/**
+ * Record which screen in the room this display is, and call it that.
+ *
+ * The role used to exist only inside the browser: the room editor's Projector / L-TV / R-TV cards drew a
+ * paper row named "700 L-TV", and the television pairing for real could never light one. It is a column
+ * on the screen now, written at pairing time, so the card in the editor, the card in Screen Management
+ * and the corner of the television itself all say the same thing.
+ *
+ * A role that is already on the row is corrected rather than left alone: the teacher holding the pairing
+ * code is standing in front of this particular set, and "this is the left television" from him is better
+ * information than whatever was guessed when the row was made. Nothing is created or deleted — the id
+ * and the device key stay exactly as they are, so the TV in the room keeps working untouched.
+ */
+async function applyRoleToScreen(screenId, role, room, actor = {}) {
+  const wanted = normaliseRole(role);
+  if (!wanted) return false;
+  const [rows] = await pool.query('SELECT id, name, role, device_type FROM screens WHERE id = ? LIMIT 1', [screenId]);
+  if (!rows.length) return false;
+  const row = rows[0];
+  const current = normaliseRole(row.role);
+  const label = roleScreenName(room, wanted);
+  const rename = Boolean(label) && isGenericScreenName(row.name, room) && row.name !== label;
+  /* A paired display's device type is whatever the pairing wrote ('Android TV 4K'), which says nothing
+     about the set either. An admin's own wording — "Smart TV 55 inch" — is left as typed. */
+  const deviceType = ['android tv 4k', ''].includes(String(row.device_type || '').trim().toLowerCase())
+    ? roleDeviceType(wanted) : '';
+  if (!rename && current === wanted && !deviceType) return false;
+  await pool.query('UPDATE screens SET role = ?, name = COALESCE(?, name), device_type = COALESCE(?, device_type) WHERE id = ?',
+    [wanted, rename ? label : null, deviceType || null, screenId]);
+  await castLog({ actor: actor.id, action: 'display-role',
+    detail: `display ${screenId} is the ${wanted} in classroom ${room || 'its room'}${rename ? ` and is now called "${label}"` : ''}` });
+  return true;
 }
 
 router.get('/me/portal', asyncHandler(async (req, res) => {
@@ -409,19 +469,36 @@ router.post('/me/pair', pairLimiter, asyncHandler(async (req, res) => {
     throw new HttpError(404, 'No display is showing that code right now. Look at the TV and type the six characters it shows now — the code changes every 10 minutes.');
   }
 
-  /* The room this teacher is teaching in today: the class happening now, else the next one. Filing the
-     new display under it is what makes it show up as a classroom in the picker instead of as a loose
-     display the teacher has to recognise by name. With no lecture left today it stays unfiled. */
-  const now = zonedNow(config.timezone);
-  const [roomRows] = await pool.query(
-    `SELECT COALESCE(NULLIF(cc.name,''), NULLIF(l.room_label,'')) AS room
-       FROM lectures l ${CLASSROOM_JOIN}
-      WHERE l.faculty_user_id = ? AND l.lecture_date = ? AND l.status IN ('Scheduled','Ongoing')
-        AND l.end_at >= ?
-      ORDER BY l.start_at LIMIT 1`,
-    [req.user.id, zonedToday(), `${now.date} ${now.time}:00`]
-  );
-  const room = roomRows[0]?.room || '';
+  /* Which of the room's screens this one is, when the teacher said: Projector, the left television, the
+     right television. He said it because a bare classroom number identifies nothing once the campus has
+     many televisions, and the room editor's three cards must light for the set he is holding the code
+     for. An unreadable answer is treated as "not said" rather than as an error — the pairing itself is
+     the important part, and the role can be chosen later in the room editor. */
+  const role = normaliseRole(req.body?.role ?? '');
+
+  /* The room this display stands in. The portal's own classroom picker is the best answer there is — he
+     chose it, and a TV paired for classroom 700 must be filed under 700 whatever else is on his
+     timetable today. Only a classroom that is actually registered counts (the picker offers those), so a
+     stray value cannot invent a room number for the campus. Failing that it is the class he is teaching
+     in today: the one happening now, else the next one. With neither, the display stays unfiled. */
+  const asked = String(req.body?.classroom ?? '').trim().slice(0, 64);
+  let room = '';
+  if (asked) {
+    const [picked] = await pool.query('SELECT name FROM cast_classrooms WHERE name = ? LIMIT 1', [asked]);
+    if (picked?.length) room = picked[0].name;
+  }
+  if (!room) {
+    const now = zonedNow(config.timezone);
+    const [roomRows] = await pool.query(
+      `SELECT COALESCE(NULLIF(cc.name,''), NULLIF(l.room_label,'')) AS room
+         FROM lectures l ${CLASSROOM_JOIN}
+        WHERE l.faculty_user_id = ? AND l.lecture_date = ? AND l.status IN ('Scheduled','Ongoing')
+          AND l.end_at >= ?
+        ORDER BY l.start_at LIMIT 1`,
+      [req.user.id, zonedToday(), `${now.date} ${now.time}:00`]
+    );
+    room = roomRows[0]?.room || '';
+  }
 
   if (found.state === 'claimed') {
     let display = await displayState(found.screenId);
@@ -434,8 +511,12 @@ router.post('/me/pair', pairLimiter, asyncHandler(async (req, res) => {
     if (!classroomName && room) {
       const filed = await assignScreenClassroom(display.screenId, room, req.user);
       classroomName = filed?.classroom?.name || '';
-      display = (await displayState(display.screenId)) || display;
     }
+    /* The display was already registered, but nobody had said which screen in the room it is. Saying it
+       now is what lights the card in the room editor and prints the words on the television, so an
+       already-paired TV is not left wearing a serial number for the rest of its life. */
+    await applyRoleToScreen(display.screenId, role, classroomName || room, req.user);
+    display = (await displayState(display.screenId)) || display;
     res.json({
       success: true, screenId: display.screenId, display, classroom: classroomName, created: false,
       message: `${display.name} was already paired${classroomName ? ` and is filed under classroom ${classroomName}` : ' and is not filed under any classroom yet'}. Selected it for you.${notReadyNote(display)}`,
@@ -452,8 +533,20 @@ router.post('/me/pair', pairLimiter, asyncHandler(async (req, res) => {
      reported from Screen Management. Nothing is created and nothing is deleted: the TV simply starts
      reporting in as the row the room was filed with, keeping that row's id and device key. */
   if (room) {
-    const waiting = await waitingScreenInRoom(room);
+    /* With three waiting rows in the room — the projector and the two televisions IT typed in — the role
+       is what decides which one this television takes over. Without it an unlabelled row is preferred,
+       so a left-hand television is never bound to the row called "700 Projector". */
+    const waiting = await waitingScreenInRoom(room, role);
     if (waiting && (await claimPairingCode(code, waiting.id))) {
+      /* The registered row may have been added to Screen Management with the room written in its spot
+         and nothing in its classroom field, in which case it is paired to this television now but
+         belongs to no group yet. Filing it is idempotent — one that is already in the room simply
+         keeps its place — and it is what makes a cast to the room number reach this TV. */
+      await assignScreenClassroom(waiting.id, room, req.user);
+      /* The row the room was filed with may have been typed as a bare "700 TV"; the role the teacher
+         just chose is written on it (and into its name, if the name was ours to change), which is what
+         lights the matching card in the room editor. */
+      await applyRoleToScreen(waiting.id, role, room, req.user);
       await castLog({ screenId: waiting.id, actor: req.user.id, action: 'display-adopted',
         detail: `classroom "${room}": the display pairing from the Faculty Portal was bound to the registered row "${waiting.name}" instead of registering a second screen for the same TV` });
       let display = await displayState(waiting.id);
@@ -466,9 +559,14 @@ router.post('/me/pair', pairLimiter, asyncHandler(async (req, res) => {
     }
   }
 
+  /* Named for the room and the screen in it, so the row reads "700 L-TV" instead of "700 TV" and the
+     television itself can be pointed at from across the room. With no role chosen it stays the plainer
+     "<room> TV", which the room editor can improve later. */
   const { screenId, boundToTv } = await adoptPairingCode({
     pairingCode: code,
-    screenName: room ? `${room} TV` : '',
+    screenName: roleScreenName(room, role) || (room ? `${room} TV` : ''),
+    role,
+    deviceType: roleDeviceType(role),
     building: room ? 'Classroom displays' : 'Unassigned building',
     /* Nothing here knows what floor the TV stands on, so record nothing. This used to write
        'Ground Floor' for every paired display, and a campus that has no ground floor ended up with
@@ -532,8 +630,13 @@ router.post('/sessions', asyncHandler(async (req, res) => {
     if (!room.length) throw new HttpError(404, 'That classroom is not in the classroom list.');
     classroom = room[0];
     const members = await classroomScreensFor(classroomId);
+    /* An empty room is not refused on the spot. A room number typed on the door, a display registered
+       in Screen Management and never grouped, and a television that paired itself under its own name
+       all leave this list empty while the room has a working set standing in it — the same state as a
+       room filed with rows that never answered. Both are repaired below, and the message below is the
+       one an honest failure gets. */
     if (!members.length) {
-      throw new HttpError(400, `No display has been filed under ${classroom.name} yet. An admin adds them under Smart Cast → Classrooms → Screens in this classroom.`);
+      skipped.push({ screenId: '', name: `${classroom.name} has no display filed under it`, reason: 'an admin groups them under Smart Cast → Classrooms' });
     }
     for (const m of members) {
       const d = await displayState(m.id);
@@ -572,18 +675,31 @@ router.post('/sessions', asyncHandler(async (req, res) => {
         );
         if (mine.length === 1) pick = ready.filter((r) => r.id === mine[0].sid);
       }
+      if (pick.length > 1) {
+        /* A loose row carrying this room's own number ("700 TV", "Classroom 700") is a label, not a guess:
+           the portal writes that name when the teacher pairs with the room already chosen, and an admin
+           types the same number on a row registered for the room. Two loose televisions, one of them
+           labelled for this room, is therefore a decision rather than a coin toss. */
+        const keys = roomKeys(classroom.name);
+        const named = pick.filter((r) => keys.some((key) => [r.display.name, r.display.location, r.display.building]
+          .some((field) => namesRoom(field, key))));
+        if (named.length === 1) pick = named;
+      }
       if (pick.length === 1) {
         await assignScreenClassroom(pick[0].id, classroom.name, req.user);
         await castLog({
           screenId: pick[0].id, actor: req.user.id, action: 'display-filed',
-          detail: `classroom "${classroom.name}": cast to "${pick[0].display.name}", the display that is actually connected to the server; the displays this room was registered with had never reported in`,
+          detail: `classroom "${classroom.name}": cast to "${pick[0].display.name}", the display that is actually connected to the server;`
+          + (members.length
+            ? ' the displays this room was registered with had never reported in'
+            : ' no display had been grouped under this room number, so this one is filed under it now'),
         });
         targets.push({ display: pick[0].display });
       }
       if (!targets.length) {
         throw new HttpError(409, `Nothing in ${classroom.name} can take the cast: ${skipped.map((s) => `${s.name} (${s.reason})`).join('; ')}.`
           + (candidates.length
-            ? ` ${classroom.name} is filed with displays that have never connected to the server, and ${candidates.length > 1 ? `${candidates.length} unfiled displays are online` : 'the unfiled online display'} could not be matched to this room with certainty.`
+            ? ` ${classroom.name} has no display that has ever reported to the server, and ${candidates.length > 1 ? `${candidates.length} displays are online but ungrouped` : 'the one online ungrouped display'} — it cannot be matched to this room without guessing which room it stands in. Group it under ${classroom.name} in Screen Management, or switch the TV on in the room and pair it from the Faculty Portal there.`
             : ''));
       }
     }

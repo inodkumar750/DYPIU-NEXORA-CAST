@@ -14,7 +14,7 @@ import { asyncHandler, HttpError } from '../utils/http.js';
 import { requireMenu } from '../middleware/auth.js';
 import { cancelSlot, castId, castLog, findTimeClash, ensureDayLectures, syncSlotLectures, zonedToday, zonedNowSql } from '../services/castCore.js';
 import { analyse, commitImport, normalizeSemester, templateCsv } from '../services/castImport.js';
-import { addClassroom, listClassrooms, registerClassroom, removeClassroom, updateClassroom } from '../services/castClassrooms.js';
+import { addClassroom, adoptDisplayIntoRoom, listClassrooms, registerClassroom, removeClassroom, updateClassroom } from '../services/castClassrooms.js';
 
 const router = Router();
 
@@ -134,6 +134,16 @@ router.patch('/classrooms/:id', canManage, asyncHandler(async (req, res) => {
 
 router.delete('/classrooms/:id', canManage, asyncHandler(async (req, res) => {
   res.json({ success: true, ...(await removeClassroom(req.params.id, req.user)) });
+}));
+
+/* "Filed under no classroom yet" is a state nobody should have to fix by ticking: the television that
+   answers the server is found and put in the room the admin has open, when there is only one of them
+   and the room has no display that has ever answered. Asking for it here is honest because the room he
+   is looking at is the room the set stands in — the one thing the periodic repair will not guess.
+   Asking twice is harmless: after the first call the room has a live display and nothing moves. */
+router.post('/classrooms/:id/adopt', canManage, asyncHandler(async (req, res) => {
+  const out = await adoptDisplayIntoRoom(req.params.id, req.user);
+  res.json({ success: true, adopted: out?.adopted || null, waiting: out?.waiting || 0 });
 }));
 
 router.get('/timetable', canManage, asyncHandler(async (req, res) => {
