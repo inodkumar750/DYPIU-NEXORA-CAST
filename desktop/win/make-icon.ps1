@@ -23,12 +23,19 @@
 
       powershell -ExecutionPolicy Bypass -File desktop\win\make-icon.ps1
       powershell -ExecutionPolicy Bypass -File desktop\win\make-icon.ps1 -Web public
+      powershell -ExecutionPolicy Bypass -File desktop\win\make-icon.ps1 -Android android-tv-app\app,cast-receiver-app\app
+
+    To change the picture every one of these wears: replace assets\logo-black.png with the new
+    artwork (square, at least 1024px) and run the three lines above. Nothing else has to be touched.
 #>
 param(
     [string]$OutFile = "",
     [string]$Mark = "",
     # Folder to also write the website's icons into (favicon + the two app-icon sizes).
-    [string]$Web = ""
+    [string]$Web = "",
+    # Android app folders (the ones holding src\main\res) to draw launcher icons and the TV tile into.
+    # May be given more than once; a relative one is taken from the project folder.
+    [string[]]$Android = @()
 )
 
 $ErrorActionPreference = "Stop"
@@ -137,14 +144,24 @@ function Step-Down([int]$targetLong) {
     return $cur
 }
 
-function Draw-Icon([int]$size, [string]$path, [double]$fill) {
+function Draw-Icon([int]$size, [string]$file, [double]$fill, $back = $null, [switch]$Circle) {
     # $fill = how much of the tile the artwork may take. On a black tile it can be nearly all of it,
     # because the artwork's own background is the same black, so there is no seam to see.
+    # $back is the tile behind it: the black the artwork was supplied with unless told otherwise, and
+    # Color\Transparent for a layer the launcher is going to paint its own background behind.
+    # -Circle cuts the square away, because some launchers ask for a round icon as a second file.
+    if ($null -eq $back) { $back = $Black }
     $bmp = New-Object System.Drawing.Bitmap($size, $size, [System.Drawing.Imaging.PixelFormat]::Format32bppArgb)
     $g = [System.Drawing.Graphics]::FromImage($bmp)
     try {
         Set-Sharp $g
-        $g.Clear($Black)
+        $g.Clear($back)
+        if ($Circle) {
+            $ring = New-Object System.Drawing.Drawing2D.GraphicsPath
+            $ring.AddEllipse(0, 0, $size, $size)
+            $g.SetClip($ring, [System.Drawing.Drawing2D.CombineMode]::Replace)
+            $ring.Dispose()
+        }
         # The artwork keeps its own proportions (it is wider than tall): fitted by its longer side and
         # centred, the black above and below being the same black as the tile.
         $long = [int][Math]::Max(1, [Math]::Round($size * $fill))
@@ -166,7 +183,35 @@ function Draw-Icon([int]$size, [string]$path, [double]$fill) {
     } finally {
         $g.Dispose()
     }
-    $bmp.Save($path, [System.Drawing.Imaging.ImageFormat]::Png)
+    $bmp.Save($file, [System.Drawing.Imaging.ImageFormat]::Png)
+    $bmp.Dispose()
+}
+
+# A launcher tile on a television is a wide strip, not a square, so it is drawn on its own: the mark
+# at the height of the strip, centred, with black room at both ends for whatever the launcher writes
+# beside it. The old one was the square artwork shoved into a wide box.
+function Draw-Banner([string]$file, [int]$w, [int]$h, [double]$fill) {
+    $bmp = New-Object System.Drawing.Bitmap($w, $h, [System.Drawing.Imaging.PixelFormat]::Format32bppArgb)
+    $g = [System.Drawing.Graphics]::FromImage($bmp)
+    try {
+        Set-Sharp $g
+        $g.Clear($Black)
+        $long = [int][Math]::Max(1, [Math]::Round($h * $fill))
+        if ($Ink[2] -ge $Ink[3]) {
+            $dw = $long
+            $dh = [int][Math]::Max(1, [Math]::Round($long * ($Ink[3] / [double]$Ink[2])))
+        } else {
+            $dh = $long
+            $dw = [int][Math]::Max(1, [Math]::Round($long * ($Ink[2] / [double]$Ink[3])))
+        }
+        $step = Step-Down $long
+        try {
+            $g.DrawImage($step, [int][Math]::Round(($w - $dw) / 2.0), [int][Math]::Round(($h - $dh) / 2.0), $dw, $dh)
+        } finally {
+            if (-not [object]::ReferenceEquals($step, $Master)) { $step.Dispose() }
+        }
+    } finally { $g.Dispose() }
+    $bmp.Save($file, [System.Drawing.Imaging.ImageFormat]::Png)
     $bmp.Dispose()
 }
 
@@ -238,5 +283,84 @@ if ($Web) {
         $target = Join-Path $Web $name
         Draw-Icon $size $target (Fill-For $size)
         Write-Host ("  web  -> " + $target + "  (" + (Get-Item $target).Length + " bytes)")
+    }
+}
+
+# --- the Android apps' copies ---------------------------------------------------
+#
+# A phone, a tablet and a television ask for three different shapes, and one picture cannot be all
+# three. The apps used to carry a single 654x844 portrait of the university logo, name and tagline,
+# for both the launcher icon and the television's tile: a launcher draws that at 48 to 192 pixels
+# square, so the whole name became a smear of grey and the picture was cut off wherever the launcher
+# decided to round it. What goes in now, all of it from the same master as the desktop icon:
+#   - one square tile per screen density (mipmap-mdpi .. xxxhdpi), the mark alone, because a person
+#     is meant to recognise this app by the mark, not read a sentence off it;
+#   - the round tile the launchers that ask for one ask for;
+#   - an adaptive icon for Android 8 and later, where the launcher cuts the tile into a circle, a
+#     squircle or a teardrop of its own choosing and paints the background itself, so the artwork is
+#     handed over as a transparent layer that keeps to the middle of the sheet;
+#   - a wide strip for the television's home screen, which is not square and never was.
+if ($Android) {
+    # The launcher sizes, in dp, that each density bucket draws. 48dp is the smallest tile it shows.
+    $densities = [ordered]@{ mdpi = 48; hdpi = 72; xhdpi = 96; xxhdpi = 144; xxxhdpi = 192 }
+    # Passed with -File, "-Android a,b" arrives as ONE string: the comma is PowerShell's own array
+    # syntax and only splits when the script is dot-sourced. Split it here so the line at the top of
+    # this file is the line that works.
+    $appDirs = @()
+    foreach ($given in $Android) { foreach ($one in ($given -split ",")) { if ($one.Trim()) { $appDirs += $one.Trim() } } }
+    foreach ($appDir in $appDirs) {
+        if (-not [System.IO.Path]::IsPathRooted($appDir)) {
+            $appDir = Join-Path (Split-Path -Parent (Split-Path -Parent $root)) $appDir
+        }
+        $res = Join-Path $appDir "src\main\res"
+        if (-not (Test-Path $res)) { throw "That is not an Android app (no src\main\res): $appDir" }
+        # The mark sits inside the tile rather than edge to edge: a launcher that cuts corners takes
+        # the outer ring of every square, and the arcs are the thinnest part of this artwork.
+        foreach ($d in $densities.Keys) {
+            $dir = Join-Path $res ("mipmap-" + $d)
+            New-Item -ItemType Directory -Force -Path $dir | Out-Null
+            Draw-Icon $densities[$d] (Join-Path $dir "ic_launcher.png") 0.72
+            Draw-Icon $densities[$d] (Join-Path $dir "ic_launcher_round.png") 0.70 -Circle
+        }
+        # Android 8+ draws the layers itself. The sheet is 108dp wide and the mask keeps the middle
+        # 66dp of it, so the artwork is fitted to 46% of the sheet: measured off the drawn file, its
+        # outermost pixel then sits about 30dp from the centre against the 33dp a circle mask keeps,
+        # and no launcher shape - circle, squircle, teardrop - can reach an arc. The mark still fills
+        # most of the visible circle; fitted any larger and the thin arcs are the part that goes.
+        # Checked by counting the drawn layer's own pixels against each shape rather than by eye: a
+        # circle or a squircle hides none of it, even on a launcher that zooms the layer. Only the
+        # Pixel launcher's teardrop takes anything - the tip of one arc, about 3% of the mark - because
+        # its point reaches inside the 66dp zone Google calls safe, which no artwork inside that zone
+        # escapes. These two apps run on televisions, where the launcher wears the wide strip below
+        # instead of a tile, so that tip is the whole cost of the shape.
+        $any = Join-Path $res "mipmap-anydpi-v26"
+        $nodpi = Join-Path $res "drawable-nodpi"
+        New-Item -ItemType Directory -Force -Path $any, $nodpi | Out-Null
+        Draw-Icon 432 (Join-Path $nodpi "ic_launcher_foreground.png") 0.46 -back ([System.Drawing.Color]::Transparent)
+        Draw-Banner (Join-Path $nodpi "tv_banner.png") 1280 720 0.60
+        $sheet = @'
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Drawn by desktop\win\make-icon.ps1 -Android. The two layers are pictures it drew from the same
+     artwork as the desktop icon; the background is a colour, so the launcher may tint or animate it. -->
+<adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
+    <background android:drawable="@color/ic_launcher_background" />
+    <foreground android:drawable="@drawable/ic_launcher_foreground" />
+</adaptive-icon>
+'@
+        Set-Content -Path (Join-Path $any "ic_launcher.xml") -Value $sheet -Encoding ASCII
+        Set-Content -Path (Join-Path $any "ic_launcher_round.xml") -Value $sheet -Encoding ASCII
+        Set-Content -Path (Join-Path $res "values\ic_launcher_background.xml") -Encoding ASCII -Value @'
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="ic_launcher_background">#FF000000</color>
+</resources>
+'@
+        # The portrait picture that used to do all four jobs. Left in place it stays the one Android
+        # picks for anything the new files do not name, which is how an icon change half happens.
+        foreach ($stale in @("drawable\ic_launcher.png", "drawable\tv_banner.png")) {
+            $gone = Join-Path $res $stale
+            if (Test-Path $gone) { Remove-Item $gone -Force }
+        }
+        Write-Host ("  android -> " + $appDir + "  (" + $densities.Count + " tiles, round tiles, adaptive layers, TV strip)")
     }
 }
