@@ -302,10 +302,14 @@ export function createFacultyCast(opts: CastOptions): FacultyCast {
      Judged on the WORST display, because they all share one uplink and one encoder. */
   /* A lecture wall is 1920 pixels of small text, and the direct path on the campus Wi-Fi has room:
      the top rung is set for readable letters, not for streaming video. The rungs below it are what a
-     struggling uplink gets, and the floor is still enough to read a slide from the back row. */
-  const BITRATE_LADDER = [5_000_000, 3_000_000, 1_800_000, 900_000];
-  const FRAME_LADDER = [30, 24, 18, 12];
-  const TUNE_MS = 4_000;
+     struggling uplink gets. The bottom rung is deliberately not very low: below it the picture would
+     have to be soft or slow, and a wall that is slow is a wall the teacher cannot teach from. */
+  const BITRATE_LADDER = [5_000_000, 3_000_000, 1_800_000, 1_100_000];
+  /* The floor used to be 12 frames a second. A mouse pointer at 12 fps is not "a bit choppy", it is
+     the three-second delay the teacher blames the cast on — so the rungs now stop at 20, and the
+     shortfall is taken out of pixels instead (see degradationPreference in applyQuality). */
+  const FRAME_LADDER = [30, 24, 20, 20];
+  const TUNE_MS = 2_500;
   let qualityTimer: number | null = null;
   let qualityStep = 0;
   /** Per display: the last stats reading, so each check can measure what happened since then. */
@@ -319,7 +323,9 @@ export function createFacultyCast(opts: CastOptions): FacultyCast {
 
   /** Chrome honours it, the DOM lib has never heard of it. Reading and writing it through this view
    *  keeps the compiler honest without pretending the whole sender is `any`. */
-  type Encodable = RTCRtpEncodingParameters & { degradationPreference?: 'maintain-resolution' };
+  type Encodable = RTCRtpEncodingParameters & {
+    degradationPreference?: 'maintain-resolution' | 'maintain-framerate' | 'balanced';
+  };
 
   /** Pushes the current rung onto every live video sender and onto the captured track. */
   async function applyQuality() {
@@ -338,13 +344,15 @@ export function createFacultyCast(opts: CastOptions): FacultyCast {
         const params = snd.getParameters();
         const enc: Encodable | null = params.encodings && params.encodings.length ? params.encodings[0] : null;
         if (!enc) continue;
-        /* A slide is not a film. When the encoder cannot do both, Chrome's default is to keep the
-           frame rate and throw away resolution — which is precisely the soft, unreadable picture the
-           back row complains about, for a slide that changes once in five minutes. Asking to keep
-           resolution spends the shortfall on frames instead: the wall stays sharp and merely updates a
-           little less often. */
-        enc.degradationPreference = 'maintain-resolution';
-        if (enc.maxBitrate === cap && enc.degradationPreference === 'maintain-resolution') continue;
+        /* A live desktop is not a film. When the encoder cannot afford both, this chooses what to
+           sacrifice. Keeping resolution (the other setting, and Chrome's old behaviour here) spends a
+           shortfall on frames: the wall still shows 1920 pixels, but only twice a second, and a teacher
+           moving his mouse sees the cursor arrive three seconds after he moved it — the complaint this
+           replaces. Keeping the frame rate spends it on pixels instead: letters go a little soft on a
+           bad uplink, but his window, his cursor and his slide change arrive when he makes them.
+           Softness is recoverable by moving closer to the router; a frozen wall is not. */
+        enc.degradationPreference = 'maintain-framerate';
+        if (enc.maxBitrate === cap && enc.degradationPreference === 'maintain-framerate') continue;
         enc.maxBitrate = cap;
         await snd.setParameters(params);
       } catch { /* rejected by this browser version: the encoder keeps its own defaults */ }
@@ -1130,11 +1138,14 @@ export function createFacultyCast(opts: CastOptions): FacultyCast {
       } catch {
         throw new Error('Sharing was cancelled — nothing was sent to the classroom.');
       }
-      /* What the encoder should optimise for. A lecture is text on a slide, not a football match:
-         "detail" tells it to spend its bits on keeping letters sharp and to put up with a lower frame
-         rate, which is exactly the trade a classroom wants (small motion at the back of the room reads
-         as a freeze; a slightly soft letter does not). */
-      try { media.getVideoTracks()[0].contentHint = 'detail'; } catch { /* old player, no hint support */ }
+      /* What the encoder should optimise for. This is the same trade as degradationPreference below,
+         stated the way the track itself states it. It used to be "detail" — keep the letters sharp, put
+         up with fewer frames — which is right for a slide nobody touches and wrong for what a teacher
+         actually does: move a window, click a link, type. On "detail" those actions sat in the encoder
+         until the next frame was affordable, and the room watched a wall that had stopped answering.
+         "motion" tells the encoder that arriving now matters more than arriving crisp; the resolution
+         gives way instead of the frame rate. */
+      try { media.getVideoTracks()[0].contentHint = 'motion'; } catch { /* old player, no hint support */ }
       qualityStep = 0;
       lastTune.clear();
       let res;

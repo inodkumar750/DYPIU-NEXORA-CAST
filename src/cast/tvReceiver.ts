@@ -208,10 +208,13 @@ export function createTvReceiver(opts: ReceiverOptions): TvReceiver {
 
   /** First byte of a relayed frame; must match MEDIA_FRAME in server/services/castSignaling.js. */
   const RELAY_MAGIC = 0xc5;
-  /** A quarter-second each, so this is about six seconds of picture. Past that the TV is demonstrably
-   *  falling behind, and blocks are shed rather than buffering a lecture the class would see six
-   *  seconds late — with the hurry-up player (catchUp) the gap is normally closed before it gets here. */
-  const RELAY_MAX_PENDING = 24;
+  /** A quarter-second of picture each, so this is two and a half seconds' worth. Past that the TV is
+   *  demonstrably falling behind, and blocks are shed rather than banking a lecture the class would
+   *  see seconds late. It used to be 24 — six seconds of tolerated backlog, which is exactly the delay
+   *  the teacher complained about, and the player happily played all of it in order. With the tighter
+   *  margins in catchUp() the gap is normally closed long before this, so what survives to here is
+   *  genuinely unplayable in time and goes in the bin. */
+  const RELAY_MAX_PENDING = 10;
 
   /** Is the class looking at a picture that came through the server right now? */
   const relayFeeding = () => Boolean(ms) && relayFed;
@@ -386,10 +389,18 @@ export function createTvReceiver(opts: ReceiverOptions): TvReceiver {
   /** How far behind "now" the class may be before the player is hurried up, and how far before it is
    *  simply re-cut to the live edge. A slide change the teacher cannot see for a second reads as a
    *  broken cast even though every frame is arriving. */
-  const BEHIND_HURRY = 0.6;
-  const BEHIND_JUMP = 3;
+  /* These three used to be 0.6 / 3 / 0.25 seconds, and the middle number is the one a teacher felt: a
+     picture allowed to drift three seconds back before anything corrected it is exactly the "I clicked
+     and the wall did it four seconds later" he is describing, because the drift happened slowly and the
+     correction never seemed to arrive. They are pulled in to match what the laptop is now allowed to
+     queue on its way out (see BACKLOG_HIGH in castRelay.ts): the wall holds roughly a quarter of a
+     second of picture, hurries at a third of a second, and cuts itself back to the newest frame at
+     a second and a half — a small visible stutter, which reads as a live picture, instead of a smooth
+     recording of the last few seconds. */
+  const BEHIND_HURRY = 0.35;
+  const BEHIND_JUMP = 1.5;
   /** A server-routed slide show should never sit more than this far back; below it, normal speed. */
-  const BEHIND_OK = 0.25;
+  const BEHIND_OK = 0.15;
 
   /**
    * The direct path has its own jitter buffer and throws old frames away; the server route has
@@ -445,7 +456,10 @@ export function createTvReceiver(opts: ReceiverOptions): TvReceiver {
 
   const startCatchUp = () => {
     if (catchTimer !== null) return;
-    catchTimer = window.setInterval(catchUp, 500);
+    /* Twice a second used to be often enough when the player was allowed to sit three seconds back.
+       Now the margin is a few tenths of a second, and a watchdog that looks every half second can
+       itself add half a second to the delay it is meant to be removing. */
+    catchTimer = window.setInterval(catchUp, 250);
   };
 
   /**
@@ -480,7 +494,11 @@ export function createTvReceiver(opts: ReceiverOptions): TvReceiver {
       return;
     }
     if (!ms || !relayMime) return; // no player open: wait for the next header rather than guess one
-    if (pending.length >= RELAY_MAX_PENDING) return; // further behind than a minute: shed the newest
+    /* The queue is already two and a half seconds deep, so this block would be shown two and a half
+       seconds after the teacher did it. It is dropped rather than queued — the alternative is banking
+       delay, which is the complaint all over again. A dropped block costs the TV one grey frame until
+       the next keyframe, which is far cheaper than a wall that lags. */
+    if (pending.length >= RELAY_MAX_PENDING) return;
     pending.push(body);
     pumpRelay();
   }
@@ -875,6 +893,7 @@ export function createTvReceiver(opts: ReceiverOptions): TvReceiver {
         return;
       }
       stream = incoming;
+      wantLowLatency(); // again for this receiver, before the first frame is buffered
       /* Say straight away whether sound came with it. A TV that refuses autoplay never reaches
          `drawn`, and a room left staring at silence with no reason given blames the television. */
       reportAudio();
@@ -991,6 +1010,11 @@ export function createTvReceiver(opts: ReceiverOptions): TvReceiver {
     if (data.sdp && data.type === 'offer') {
       await pc.setRemoteDescription({ type: 'offer', sdp: String(data.sdp) });
       remoteSet = true;
+      /* Ask for the short jitter buffer before a single frame has arrived, not after the first one is
+         painted. The receivers exist from this moment; asked late, the browser has already filled its
+         default couple-of-hundred-milliseconds buffer and the picture starts off the wrong side of now
+         and stays there. See wantLowLatency(). */
+      wantLowLatency();
       for (const c of queued) {
         try { await pc.addIceCandidate(c); } catch { /* stale */ }
       }

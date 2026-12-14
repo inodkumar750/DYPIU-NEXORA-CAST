@@ -75,10 +75,21 @@ const AUDIO_BITS = 64_000;
  */
 const TIMESLICE_MS = 250;
 /** How often the congestion watch looks at the socket, and the backlog that means "this uplink is
- *  carrying less than we are pushing into it". */
-const WATCH_MS = 3_000;
-const BACKLOG_HIGH = 1_500_000;
-const BACKLOG_LOW = 80_000;
+ *  carrying less than we are pushing into it".
+ *
+ *  Both numbers used to be far more relaxed (every 3 s, against a backlog of 1.5 Mbyte) and that is
+ *  where the "my desktop appears on the wall three seconds after I move it" came from: at 3.6 Mbit a
+ *  second, 1.5 Mbyte sitting in the socket is already a third of a second of picture per sample, and
+ *  the queue could grow for six seconds before the encoder was even asked to slow down. By then the
+ *  class is watching last week. A quarter-megabyte queue is about half a second of picture, which is
+ *  the most this route is allowed to be behind, and it is looked at once a second. */
+const WATCH_MS = 1_000;
+const BACKLOG_HIGH = 250_000;
+const BACKLOG_LOW = 50_000;
+/** How many bad samples in a row before the encoder is walked straight to the floor instead of one
+ *  rung at a time. A campus uplink that is losing to a 3.6 Mbit screen capture does not recover in
+ *  gentle steps; cutting the loss quickly is what keeps the wall live. */
+const BAD_RUNS = 3;
 
 /**
  * Records `stream` and hands each block to `onSegment`. The very first block is reported as 'init'
@@ -145,6 +156,9 @@ export function startCastRelay(
      for fewer of them; once the queue is short again it climbs back. Text at 1.2 Mbit is soft but
      readable, and it is certainly better than 3.6 Mbit arriving three seconds late. */
   let watch: number | null = null;
+  /** The queue as of the previous look, and how many looks in a row it has been both high and growing. */
+  let lastQueued = 0;
+  let bad = 0;
   if (tunable && backlog) {
     watch = window.setInterval(() => {
       if (stopped) return;
@@ -154,11 +168,21 @@ export function startCastRelay(
       } catch {
         return; // the socket is gone; the recorder stops with it
       }
-      const want = queued > BACKLOG_HIGH
-        ? Math.max(VIDEO_BITS_FLOOR, Math.round(bits * 0.6))
-        : queued < BACKLOG_LOW
-          ? Math.min(VIDEO_BITS, Math.round(bits * 1.25))
-          : bits;
+      /* Growing or shrinking since the last look. A queue that is high but going down needs no help;
+         one that is going up while we are already low means this uplink simply cannot carry the
+         picture at the current rate, so there is no point negotiating it down a rung a second. */
+      const worse = queued > lastQueued;
+      lastQueued = queued;
+      let want = bits;
+      if (queued > BACKLOG_HIGH) {
+        bad = worse ? bad + 1 : 0;
+        want = bad >= BAD_RUNS
+          ? VIDEO_BITS_FLOOR
+          : Math.max(VIDEO_BITS_FLOOR, Math.round(bits * 0.5));
+      } else if (queued < BACKLOG_LOW) {
+        bad = 0;
+        want = Math.min(VIDEO_BITS, Math.round(bits * 1.2));
+      }
       if (want === bits) return;
       bits = want;
       /* setOptions is in the spec and in Chrome, but missing from TypeScript's DOM types and from
