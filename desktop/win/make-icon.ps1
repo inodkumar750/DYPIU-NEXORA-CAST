@@ -215,6 +215,33 @@ function Draw-Banner([string]$file, [int]$w, [int]$h, [double]$fill) {
     $bmp.Dispose()
 }
 
+# The corner of a notification is not a tile. Android throws the colours away there and keeps only
+# the shape, painted flat white on the bar, so a full-colour launcher icon in that slot arrives as
+# one white blob - which is what the apps showed for years, because the only picture they carried
+# was the launcher's. This is the same mark cut as a silhouette: drawn on the black it was supplied
+# with, every pixel clearly above black turned white, everything at or under black let through. The
+# ramp starts where Get-InkBox decides artwork begins, so an anti-aliased edge stays an edge.
+function Draw-Stat([int]$size, [string]$file, [double]$fill) {
+    $tmp = Join-Path $env:TEMP ("nexora-stat-" + $size + ".png")
+    Draw-Icon $size $tmp $fill
+    $bmp = New-Object System.Drawing.Bitmap($tmp)
+    try {
+        for ($y = 0; $y -lt $bmp.Height; $y++) {
+            for ($x = 0; $x -lt $bmp.Width; $x++) {
+                $p = $bmp.GetPixel($x, $y)
+                $lum = [Math]::Max($p.R, [Math]::Max($p.G, $p.B))
+                $a = [int][Math]::Round(($lum - 12) * (255.0 / 20.0))
+                if ($a -lt 0) { $a = 0 } elseif ($a -gt 255) { $a = 255 }
+                $bmp.SetPixel($x, $y, [System.Drawing.Color]::FromArgb($a, 255, 255, 255))
+            }
+        }
+        $bmp.Save($file, [System.Drawing.Imaging.ImageFormat]::Png)
+    } finally {
+        $bmp.Dispose()
+        Remove-Item $tmp -Force -ErrorAction SilentlyContinue
+    }
+}
+
 # --- the .ico ------------------------------------------------------------------
 function Fill-For([int]$size) {
     # A maskable web icon is cropped to a circle by the launcher, so the artwork has to stay inside
@@ -299,7 +326,8 @@ if ($Web) {
 #   - an adaptive icon for Android 8 and later, where the launcher cuts the tile into a circle, a
 #     squircle or a teardrop of its own choosing and paints the background itself, so the artwork is
 #     handed over as a transparent layer that keeps to the middle of the sheet;
-#   - a wide strip for the television's home screen, which is not square and never was.
+#   - a wide strip for the television's home screen, which is not square and never was;
+#   - a white silhouette for the corner of a notification, where Android keeps no colour at all.
 if ($Android) {
     # The launcher sizes, in dp, that each density bucket draws. 48dp is the smallest tile it shows.
     $densities = [ordered]@{ mdpi = 48; hdpi = 72; xhdpi = 96; xxhdpi = 144; xxxhdpi = 192 }
@@ -338,6 +366,13 @@ if ($Android) {
         New-Item -ItemType Directory -Force -Path $any, $nodpi | Out-Null
         Draw-Icon 432 (Join-Path $nodpi "ic_launcher_foreground.png") 0.46 -back ([System.Drawing.Color]::Transparent)
         Draw-Banner (Join-Path $nodpi "tv_banner.png") 1280 720 0.60
+        # The apps' persistent notification (auto-launch and remote wake are on, and a television that
+        # is being kept awake says so) sat in the status bar as a solid white square, because it was
+        # pointed at the launcher tile and Android paints that slot from the alpha channel alone. This
+        # is the same mark as a shape it can use. 72px in drawable-nodpi: the bar is about 24dp high
+        # on every screen, so the densest television wants 3x that and the system should not rescale it
+        # again by density. Filled slightly larger than the tile so the strokes survive at that size.
+        Draw-Stat 72 (Join-Path $nodpi "ic_stat_nexora.png") 0.80
         $sheet = @'
 <?xml version="1.0" encoding="utf-8"?>
 <!-- Drawn by desktop\win\make-icon.ps1 -Android. The two layers are pictures it drew from the same
@@ -361,6 +396,6 @@ if ($Android) {
             $gone = Join-Path $res $stale
             if (Test-Path $gone) { Remove-Item $gone -Force }
         }
-        Write-Host ("  android -> " + $appDir + "  (" + $densities.Count + " tiles, round tiles, adaptive layers, TV strip)")
+        Write-Host ("  android -> " + $appDir + "  (" + $densities.Count + " tiles, round tiles, adaptive layers, TV strip, status-bar shape)")
     }
 }

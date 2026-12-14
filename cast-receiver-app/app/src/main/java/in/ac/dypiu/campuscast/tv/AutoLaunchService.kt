@@ -247,7 +247,11 @@ class AutoLaunchService : Service() {
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setContentTitle("CampusCast TV Signage Active")
             .setContentText("Auto-launch & remote wake enabled")
-            .setSmallIcon(R.drawable.ic_launcher)
+            // The corner of a notification is drawn by the system from this picture's alpha channel
+            // alone, in flat white: the launcher icon used to be pointed at here and arrived as a
+            // solid white square. ic_stat_nexora is the same mark cut as a shape, drawn by
+            // desktop/win/make-icon.ps1 -Android alongside the launcher tiles.
+            .setSmallIcon(R.drawable.ic_stat_nexora)
             .setContentIntent(openIntent)
             .setOngoing(true)
             .build()
