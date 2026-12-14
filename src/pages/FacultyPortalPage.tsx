@@ -21,6 +21,7 @@ import {
   getMyCastHistory,
   getMyDisplay,
   pairDisplayByCode,
+  PairedDisplay,
 } from '../api/castingApi';
 import { CastState, createFacultyCast, FacultyCast } from '../cast/facultyCast';
 import { useFacultyAlerts } from '../cast/facultyAlerts';
@@ -132,6 +133,19 @@ const needsSecureAddress = () => {
 
 /** How a room reads in the dropdown: the number on the door first (that is what the teacher looks
     for), then how many displays it holds and how many of them could take the cast right now. */
+/* The pairing box wants one code per display, but a room usually has several screens in it and walking
+   between the laptop and each television is nobody's job. So the box takes as many codes as it is given —
+   six characters per display, run together or separated by anything at all, because the TV paints its code
+   in two groups of three and a space inside one code is not a break between two of them. */
+const PAIR_CODE_LEN = 6;
+const PAIR_MAX_CODES = 8;
+const pairChars = (raw: string) =>
+  raw.toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, PAIR_CODE_LEN * PAIR_MAX_CODES);
+const pairCodesOf = (chars: string) =>
+  (chars.match(/.{1,6}/g) || []).filter((c) => c.length === PAIR_CODE_LEN);
+/** Shown in six-character groups so it is visible where one display's code ends and the next begins. */
+const pairCharsShown = (chars: string) => chars.replace(/(.{6})(?=.)/g, '$1 ');
+
 function roomChoiceLabel(c: ClassroomOption) {
   if (c.screens.length === 0) return `${c.name} — no display linked yet`;
   const plural = c.screens.length === 1 ? '' : 's';
@@ -350,48 +364,77 @@ export const FacultyPortalPage: React.FC<Props> = ({ pushToast }) => {
     }, 3000);
   }, []);
 
-  /** The TV shows the code in two groups of three; anything else typed is reduced to the six characters. */
+  /** Any typing is reduced to code characters — spaces, commas and line breaks are all welcome. */
   const setPairChars = (raw: string) => {
-    setPairCode(raw.toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 6));
+    setPairCode(pairChars(raw));
     setPairError('');
   };
 
+  /**
+   * Pair every whole code in the box, one after another, in one press.
+   *
+   * Three televisions in one classroom is the normal case, not the exception, and the old box held exactly
+   * six characters: pair one, clear, walk to the next TV, read its number, pair it, walk again — while the
+   * first code is running out. So the box now holds up to eight codes and PAIR works through them in order.
+   * One at a time is still what happens on the server (a code stands for one display), but the teacher only
+   * has to act once, and a code that fails is named with its reason while the others still go through.
+   */
   const pairByCode = async () => {
-    const code = pairCode.toUpperCase().replace(/[^A-Z0-9]/g, '');
-    if (code.length !== 6) {
-      setPairError('The code on the TV is six characters long.');
+    const codes = pairCodesOf(pairCode);
+    if (!codes.length) {
+      setPairError('Each code on a TV is six characters long.');
       return;
     }
     setPairBusy(true);
     setPairError('');
     setPairNote('');
-    try {
-      const r = await pairDisplayByCode(code);
-      /* Picking what the server just created also stops the portal from suggesting a different room on
-         the next poll. The refreshed list decides how it is picked: a display the server filed under a
-         classroom is chosen as that classroom (the teacher casts a room, not one of its TVs), a display
-         it left unfiled is chosen by itself. */
-      autoPicked.current = true;
-      setPaired(r.display);
-      setPairNote(r.message);
-      setPairCode('');
-      pushToast(r.message, 'success');
-      watchPaired(r.screenId);
-      const fresh = await load();
-      const filed = (fresh?.classrooms || []).find((c) => c.screens.some((s) => s.screenId === r.screenId)) || null;
-      if (filed) {
-        setClassroomId(filed.classroomId);
-        setScreenId('');
-      } else {
-        setClassroomId('');
-        setScreenId(r.screenId);
+    const ok: PairedDisplay[] = [];
+    const failed: string[] = [];
+    for (const code of codes) {
+      try {
+        ok.push(await pairDisplayByCode(code));
+      } catch (err: any) {
+        failed.push(`${code} — ${err?.message || 'that code did not pair'}`);
       }
-    } catch (err: any) {
-      setPairError(err?.message || 'That code did not pair. Check the six characters the TV is showing.');
-    } finally {
-      setPairBusy(false);
     }
+    setPairBusy(false);
+    if (!ok.length) {
+      setPairError(failed.join(' · ') || 'Those codes did not pair. Check the characters each TV is showing.');
+      return;
+    }
+    const last = ok[ok.length - 1];
+    /* Picking what the server just created also stops the portal from suggesting a different room on
+       the next poll. The refreshed list decides how it is picked: displays the server filed under a
+       classroom are chosen as that classroom (the teacher casts a room, not one of its TVs), displays it
+       left unfiled are chosen one by one. With several at once, the room most of them landed in wins. */
+    autoPicked.current = true;
+    setPaired(last.display);
+    setPairCode('');
+    watchPaired(last.screenId);
+    const fresh = await load();
+    const mine = new Set(ok.map((r) => r.screenId));
+    const filed =
+      (fresh?.classrooms || []).sort(
+        (a, b) =>
+          b.screens.filter((s) => mine.has(s.screenId)).length - a.screens.filter((s) => mine.has(s.screenId)).length,
+      ).find((c) => c.screens.some((s) => mine.has(s.screenId))) || null;
+    if (filed) {
+      setClassroomId(filed.classroomId);
+      setScreenId('');
+    } else {
+      setClassroomId('');
+      setScreenId(last.screenId);
+    }
+    const summary =
+      ok.length === 1
+        ? last.message
+        : `${ok.length} displays paired${filed ? ` — they are filed under ${filed.name}, so a cast to this room reaches all of them at once` : ''}.`;
+    setPairNote(failed.length ? `${summary} Not paired: ${failed.join('; ')}.` : summary);
+    pushToast(summary, 'success');
   };
+
+  /* Whole codes sitting in the box right now: one per display he means to add with this press. */
+  const pairQueue = pairCodesOf(pairCode);
 
   const begin = async () => {
     if (!screenId && !classroomId) {
@@ -856,31 +899,35 @@ export const FacultyPortalPage: React.FC<Props> = ({ pushToast }) => {
                     under the room this teacher is teaching in today. */}
                 <div className="mx-auto w-full max-w-2xl rounded-xl border-2 border-[#500071]/25 bg-[#FAF7FC] p-5 sm:p-6 space-y-3.5">
                   <span className="flex items-center justify-center gap-2.5 text-[19px] font-bold text-[#290044]">
-                    <KeyRound className="w-5 h-5 shrink-0" /> Pair a display
+                    <KeyRound className="w-5 h-5 shrink-0" /> Pair this room&apos;s displays
                   </span>
                   <input
-                    value={pairCode}
+                    value={pairCharsShown(pairCode)}
                     onChange={(e) => setPairChars(e.target.value)}
                     onKeyDown={(e) => {
                       if (e.key !== 'Enter') return;
                       e.preventDefault();
                       if (!pairBusy) pairByCode();
                     }}
-                    placeholder="Code from the TV"
-                    aria-label="Pairing code shown on the TV"
+                    placeholder="Codes from the TVs, one after another"
+                    aria-label="Pairing codes shown on the TVs, six characters each"
                     autoComplete="off"
                     autoCapitalize="characters"
                     spellCheck={false}
-                    maxLength={7}
+                    maxLength={PAIR_CODE_LEN * PAIR_MAX_CODES + PAIR_MAX_CODES}
                     className="mx-auto block w-full max-w-md px-4 py-3.5 rounded-lg border-2 border-[#D8CEDF] bg-white text-center text-[26px] font-bold uppercase tracking-[0.35em] text-[#1A1025] placeholder:font-normal placeholder:normal-case placeholder:tracking-normal placeholder:text-[15px] placeholder:text-[#A99BB5] focus:outline-none focus:ring-2 focus:ring-[#8A2A78] focus:border-[#8A2A78]"
                   />
                   <button
                     type="button"
                     onClick={pairByCode}
-                    disabled={pairBusy || pairCode.length !== 6}
+                    disabled={pairBusy || pairQueue.length === 0}
                     className="mx-auto flex w-full max-w-md items-center justify-center gap-2 px-6 py-3 rounded-lg bg-[#500071] hover:bg-[#8A2A78] active:bg-[#290044] text-white text-[16px] font-bold tracking-wide focus:outline-none focus-visible:ring-2 focus-visible:ring-[#EEE3B0] disabled:opacity-50 transition-colors"
                   >
-                    {pairBusy ? 'Pairing…' : 'PAIR'}
+                    {pairBusy
+                      ? 'Pairing…'
+                      : pairQueue.length > 1
+                        ? `PAIR ALL ${pairQueue.length}`
+                        : 'PAIR'}
                   </button>
                   {pairError && (
                     <p className="flex items-start gap-1.5 text-[14px] text-red-700 leading-snug">
@@ -895,7 +942,10 @@ export const FacultyPortalPage: React.FC<Props> = ({ pushToast }) => {
                 <ol className="mx-auto max-w-2xl list-decimal list-inside space-y-1 text-[14px] text-[#645573] leading-relaxed">
                   <li>Switch the TV on and open the Nexora player — it shows a six-character code.</li>
                   <li>Put this laptop on the same Wi-Fi network as the TV.</li>
-                  <li>Type those six characters in the box above and press PAIR.</li>
+                  <li>
+                    Type those six characters in the box above and press PAIR. More than one screen in
+                    the room? Read all of their codes into the same box and press PAIR once.
+                  </li>
                 </ol>
               )}
               {pairNote && (
@@ -905,14 +955,16 @@ export const FacultyPortalPage: React.FC<Props> = ({ pushToast }) => {
               )}
               {/* A room usually has more than one screen in it, and the card is singular ("Pair a
                   display"), so after the first one a teacher with three TVs reasonably concludes the
-                  other two belong somewhere else — in a box that appears only while pairing. Say the
-                  word "again" here, because the box above is exactly where the second code goes. */}
+                  other two belong somewhere else. The box now takes every code at once, so say that
+                  here — and say the part that is actually on his mind: after this there is no code to
+                  type at cast time, only the room. */}
               {pairNote && (
                 <p className="text-[14px] text-[#645573] leading-snug">
-                  More displays in this room? Read the code the next TV is showing, put it in the box
-                  above and press PAIR again — each display is paired once, ever, and after that a cast
-                  to this classroom reaches all of them at the same time. Codes expire after ten
-                  minutes, so do them one after another while each TV is on its code screen.
+                  More displays in this room? Their codes go in the same box, one after another, and one
+                  press of PAIR pairs all of them — each display is paired once, ever. After that there
+                  is nothing to type while casting: pick this classroom and the lecture reaches every
+                  screen filed under it together. A code is good for ten minutes, so use the ones the
+                  TVs are showing right now.
                 </p>
               )}
               {pairWatching && (
