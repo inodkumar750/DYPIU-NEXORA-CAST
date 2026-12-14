@@ -177,25 +177,47 @@ function resolveFaculty(row, dir, { domain = '', collisions = new Set() } = {}) 
        So the class goes to the account the name answers to, and the row says why. A name that matches
        nobody is still read as a spelling correction of the account the ID names. */
     const byName = (dir.byName.get(squash(name)) || []).filter((u) => normText(u.role) === 'Faculty');
-    if (byId && name && byName.length === 1 && !namesAgree(name, byId.name)) return { user: byName[0], namedElsewhere: byId };
+    const moved = !!(byId && name && byName.length && !namesAgree(name, byId.name));
+    if (moved && byName.length === 1) return { user: byName[0], namedElsewhere: byId };
+    /* The typed name answers to more than one account here — either the college really has two teachers
+       of that name, or an earlier import renamed one of them to it. Those letters in the next cell belong
+       to one of them or to somebody else entirely, so they cannot decide the row. Reading the row by the
+       ID anyway used to land the class on the ID's owner and rename that teacher, which showed on every
+       class they teach and made the edited name disappear. So the row says which accounts are in the way,
+       by their e-mail addresses, and asks for the e-mail column instead of guessing. */
+    if (moved) {
+      return {
+        error: `${name} is the name of ${byName.length} faculty accounts on the portal `
+          + `(${byName.map((u) => normText(u.email) || u.name).join(', ')}), so this row cannot say who teaches it — `
+          + 'add the e-mail column, or give those accounts their own names under People',
+      };
+    }
     if (byId) return { user: byId };
     /* Those letters belong to more than one account on this server, so they identify nobody on their
        own. The name on the row decides between them when it agrees with exactly one; otherwise the row
        is read by name alone, and if the name matches nothing the admin is told which accounts were in
        the way rather than the row quietly landing on the wrong person. */
     const rivals = (dir.ambiguousFacultyId.get(staffId) || []).filter((u) => normText(u.role) === 'Faculty');
+    /* Accounts in the way are listed by address, not by name: when the portal holds two accounts with the
+       same name (usually because an earlier import renamed one of them), the names say nothing and the
+       addresses are the only way the admin can see which two are meant. */
+    const who = rivals.map((u) => normText(u.email) || u.name).join(' and ');
     const agreed = rivals.filter((u) => namesAgree(name, u.name));
     if (agreed.length === 1) return { user: agreed[0] };
     if (agreed.length > 1) {
-      return { error: `"${normText(row.facultyId)}" is the Faculty ID of ${agreed.map((u) => u.name).join(' and ')} — add the e-mail column so the sheet says which one` };
+      return { error: `"${normText(row.facultyId)}" is the Faculty ID of ${agreed.length} accounts (${who}) `
+        + '— add the e-mail column so the sheet says which one, or give those accounts their own names under People' };
     }
     if (!name) {
-      return { error: `"${normText(row.facultyId)}" is the Faculty ID of ${rivals.map((u) => u.name).join(' and ')} — add the name or e-mail column so the sheet says which one` };
+      return { error: `"${normText(row.facultyId)}" is the Faculty ID of ${who} — add the name or e-mail column so the sheet says which one` };
     }
   }
   const matches = dir.byName.get(squash(name)) || [];
   if (matches.length === 1) return { user: matches[0] };
-  if (matches.length > 1) return { error: `${matches.length} accounts are named ${name}; add the e-mail column so the sheet says which one` };
+  if (matches.length > 1) {
+    return { error: `${matches.length} accounts are named ${name} (${matches.map((u) => normText(u.email) || u.name).join(', ')})`
+      + ' — add the e-mail column so the sheet says which one, or give those accounts their own names under People' };
+  }
   if (!name) return { error: 'this row has no faculty name' };
 
   // Nobody on this server answers to that name. With a domain from the admin the login is built from
@@ -1246,13 +1268,28 @@ export async function analyse(file, { createFaculty = false, facultyDomain = '',
           soft(`the class goes to ${fac.user.name}, whose name is on this row — the Faculty ID `
             + `${item.sheetFacultyId || '(none)'} on it belongs to ${fac.namedElsewhere.name}`);
         }
-        const change = fac.namedElsewhere ? null : facultyChange({
+        const wanted = fac.namedElsewhere ? null : facultyChange({
           accountName: item.accountName,
           accountFacultyId: item.accountFacultyId,
           accountRole: fac.user.role,
           sheetName: item.sheetFaculty,
           sheetFacultyId: item.sheetFacultyId,
         });
+        /* A rename must not hand this account a name another teacher already answers to: two accounts
+           under one name make every later sheet ambiguous, and the next upload then reads the row by the
+           Faculty ID and shows the wrong person — which is what an edited name "not appearing" looks
+           like. The row is held back and the accounts in the way are named, with their addresses. */
+        const taken = wanted?.renameTo
+          ? dir.users.filter((u) => normText(u.role) === 'Faculty' && u.id !== fac.user.id && namesAgree(wanted.renameTo, u.name))
+          : [];
+        let change = wanted;
+        if (taken.length) {
+          fail(`the sheet renames ${item.accountName} to ${wanted.renameTo}, but `
+            + `${taken.map((u) => normText(u.email) || u.name).join(' and ')} already `
+            + (taken.length > 1 ? 'are' : 'is') + ' on the portal under that name — fix those names under People, '
+            + 'or add the e-mail column for the teacher who should hold this class');
+          change = null;
+        }
         if (change) {
           item.facultyChange = [change.renameTo && 'name', change.retagTo && 'id'].filter(Boolean).join('+');
           item.accountWillChange = {
