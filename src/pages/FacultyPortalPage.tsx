@@ -165,6 +165,13 @@ export const FacultyPortalPage: React.FC<Props> = ({ pushToast }) => {
      it; a display the admin has not filed under any classroom is still picked by itself. Exactly one
      of these two is set at a time. */
   const [classroomId, setClassroomId] = useState('');
+  /* The displays from the last PAIR press, kept as a group. A room number is the normal way to say
+     "all of them", but it only exists once the classroom list knows that room and these screens are
+     filed under it — and a teacher who has just paired a projector and two TVs in a room the list has
+     never heard of has no such option. Rather than fall back to the last code alone (which is what
+     left two of his three screens dark), the batch is held here and a cast goes to every one of them
+     in the same press. Cleared when he picks a room or a single display himself. */
+  const [castGroup, setCastGroup] = useState<{ screenId: string; name: string }[]>([]);
   const [lectureId, setLectureId] = useState('');
   /* "This class is not on today's list" — the deliberate second way to start a cast (a substitute
      period, a lecture moved to another day). Off by default, turned off again by picking a real
@@ -388,11 +395,19 @@ export const FacultyPortalPage: React.FC<Props> = ({ pushToast }) => {
     setPairBusy(true);
     setPairError('');
     setPairNote('');
+    /* The room he has already chosen (or the room today's lecture names) travels with each code, so the
+       server files the display there instead of guessing from the timetable and often filing nothing.
+       A room only exists to the server by its name on the classroom list; a lecture's typed room name is
+       offered too — the server ignores a name it does not know rather than mis-filing the display. */
+    const roomName =
+      (portal?.classrooms || []).find((c) => c.classroomId === classroomId)?.name ||
+      (portal?.todayLectures || []).find((l) => l.id === lectureId)?.roomName ||
+      '';
     const ok: PairedDisplay[] = [];
     const failed: string[] = [];
     for (const code of codes) {
       try {
-        ok.push(await pairDisplayByCode(code));
+        ok.push(await pairDisplayByCode(code, roomName || undefined));
       } catch (err: any) {
         failed.push(`${code} — ${err?.message || 'that code did not pair'}`);
       }
@@ -406,7 +421,7 @@ export const FacultyPortalPage: React.FC<Props> = ({ pushToast }) => {
     /* Picking what the server just created also stops the portal from suggesting a different room on
        the next poll. The refreshed list decides how it is picked: displays the server filed under a
        classroom are chosen as that classroom (the teacher casts a room, not one of its TVs), displays it
-       left unfiled are chosen one by one. With several at once, the room most of them landed in wins. */
+       left unfiled are kept as the batch he just paired, so one START CASTING still reaches all of them. */
     autoPicked.current = true;
     setPaired(last.display);
     setPairCode('');
@@ -418,17 +433,41 @@ export const FacultyPortalPage: React.FC<Props> = ({ pushToast }) => {
         (a, b) =>
           b.screens.filter((s) => mine.has(s.screenId)).length - a.screens.filter((s) => mine.has(s.screenId)).length,
       ).find((c) => c.screens.some((s) => mine.has(s.screenId))) || null;
-    if (filed) {
+    /* Which of the batch the chosen target actually covers. A room reaches only the screens filed under
+       it, so anything the pairing left outside that room is named in the note instead of silently
+       staying dark during the lesson. */
+    /* The pairing answer carries the display's own state, but a code that had already been adopted can
+       come back without it, so a name is taken from whatever the server did send. */
+    const nameOf = (r: PairedDisplay) => r.display?.name || r.screenId;
+    const covered = new Set(filed ? filed.screens.map((s) => s.screenId) : []);
+    const outside = ok.filter((r) => !covered.has(r.screenId));
+    if (filed && !outside.length) {
+      /* The room holds every display he just paired: cast the room, which is the normal thing and also
+         reaches any other screen in that room he did not have to pair himself. */
       setClassroomId(filed.classroomId);
       setScreenId('');
-    } else {
+      setCastGroup([]);
+    } else if (ok.length > 1) {
+      /* The room misses at least one of them (or there is no room at all yet). Then the batch itself is
+         the target: one press reaches every screen he gave a code for, which is what he asked for, and
+         the note says why the room number was not used. */
       setClassroomId('');
-      setScreenId(last.screenId);
+      setScreenId('');
+      setCastGroup(ok.map((r) => ({ screenId: r.screenId, name: nameOf(r) })));
+    } else {
+      setClassroomId(filed ? filed.classroomId : '');
+      setScreenId(filed ? '' : last.screenId);
+      setCastGroup([]);
     }
-    const summary =
-      ok.length === 1
-        ? last.message
-        : `${ok.length} displays paired${filed ? ` — they are filed under ${filed.name}, so a cast to this room reaches all of them at once` : ''}.`;
+    const groupNote =
+      !filed && ok.length > 1
+        ? ` — a cast now goes to all ${ok.length} of them together${roomName ? ` (they are not filed under ${roomName} on the classroom list yet)` : ''}. If it says you are not scheduled there, tick “This class is not on today’s list” and press START CASTING again`
+        : filed && outside.length
+        ? ` — ${outside.map(nameOf).join(', ')} ${outside.length === 1 ? 'is' : 'are'} not on ${filed.name}'s display list yet, so the cast goes to all ${ok.length} you paired; the admin can add ${outside.length === 1 ? 'it' : 'them'} under Smart Cast → Timetable → Classrooms`
+        : filed
+        ? ` — they are filed under ${filed.name}, so a cast to this room reaches all of them at once`
+        : '';
+    const summary = ok.length === 1 ? last.message : `${ok.length} displays paired${groupNote}.`;
     setPairNote(failed.length ? `${summary} Not paired: ${failed.join('; ')}.` : summary);
     pushToast(summary, 'success');
   };
@@ -436,18 +475,24 @@ export const FacultyPortalPage: React.FC<Props> = ({ pushToast }) => {
   /* Whole codes sitting in the box right now: one per display he means to add with this press. */
   const pairQueue = pairCodesOf(pairCode);
 
+  /* A named group only speaks when no room was chosen: a room is the wider instruction and the server
+     takes one instruction per press. Fewer than two screens is not a group, it is a single display. */
+  const groupScreens = classroomId || castGroup.length < 2 ? [] : castGroup.map((g) => g.screenId);
+
   const begin = async () => {
-    if (!screenId && !classroomId) {
+    if (!screenId && !classroomId && !groupScreens.length) {
       pushToast('Choose the classroom first.', 'error');
       return;
     }
     setBusy(true);
     try {
       /* One press, every display in the room: the server answers with one session per screen, and
-         any screen that could not take it (TV off, another cast running) is reported separately. */
+         any screen that could not take it (TV off, another cast running) is reported separately.
+         With no room number to speak of, the same thing happens to the displays he named by code. */
       await engine.start({
         classroomId: classroomId || undefined,
-        screenId: classroomId ? undefined : screenId,
+        screenId: classroomId || groupScreens.length ? undefined : screenId,
+        screenIds: groupScreens.length ? groupScreens : undefined,
         lectureId: lectureId || undefined,
         audio,
         /* Only meaningful when no lecture is tied to the cast — the server treats it as the faculty
@@ -491,6 +536,7 @@ export const FacultyPortalPage: React.FC<Props> = ({ pushToast }) => {
   const pickLecture = (l: CastLecture) => {
     setLectureId(l.id);
     setUnscheduled(false);   // this one *is* on today's list, so the off-timetable claim is off
+    setCastGroup([]);        // a new class is a new target; the last pairing batch is not carried into it
     // A lecture whose classroom is only typed text has no display to switch to: the current pick is
     // kept and the reason is said out loud, instead of silently blanking the display box.
     const room =
@@ -551,7 +597,11 @@ export const FacultyPortalPage: React.FC<Props> = ({ pushToast }) => {
      room is clearly not one of today's own classes (the "not on today's list" switch below covers it). */
   const myRooms = roomOptions.filter((c) => c.scheduledToday !== false);
   const otherRooms = roomOptions.filter((c) => c.scheduledToday === false);
-  const pickedLabel = room ? room.name : display?.name || '';
+  const pickedLabel = room
+    ? room.name
+    : castGroup.length > 1
+    ? `All ${castGroup.length} displays just paired`
+    : display?.name || '';
 
   // Today's rooms that are only a name so far: their lectures show on the left, but there is no
   // screen to pick. Listed once each, in timetable order.
@@ -821,11 +871,20 @@ export const FacultyPortalPage: React.FC<Props> = ({ pushToast }) => {
                   nobody has registered yet is showing. */}
               <div className="space-y-2">
               <select
-                value={classroomId ? `room:${classroomId}` : screenId ? `scr:${screenId}` : ''}
+                value={classroomId ? `room:${classroomId}` : castGroup.length > 1 ? 'group:' : screenId ? `scr:${screenId}` : ''}
                 onChange={(e) => {
                   const v = e.target.value;
                   setPairNote('');
                   setPairError('');
+                  if (v === 'group:') {
+                    /* He went back to the batch he paired after looking at the room list: the group is
+                       still what he means, so only the room/single pick is cleared. */
+                    setClassroomId('');
+                    setScreenId('');
+                    return;
+                  }
+                  /* Any other choice is him naming the target himself, which retires the batch. */
+                  setCastGroup([]);
                   if (v.startsWith('room:')) {
                     setClassroomId(v.slice(5));
                     setScreenId('');
@@ -841,6 +900,14 @@ export const FacultyPortalPage: React.FC<Props> = ({ pushToast }) => {
                 className="w-full px-4 py-3 rounded-lg border border-[#D8CEDF] bg-white text-[16px] text-[#1A1025] focus:outline-none focus:ring-2 focus:ring-[#8A2A78] focus:border-[#8A2A78]"
               >
                 <option value="">Choose a classroom…</option>
+                {/* The batch he paired a moment ago, offered as one target: the room number that would
+                    say the same thing does not exist yet, and picking them one at a time would mean a
+                    cast per screen. Naming them in the label keeps it clear what one press reaches. */}
+                {castGroup.length > 1 && (
+                  <option value="group:">
+                    {`All ${castGroup.length} displays just paired (${castGroup.map((g) => g.name).join(', ')})`}
+                  </option>
+                )}
                 {/* The number on the door is the whole choice: a room with a projector and two TVs is
                     one option and the lesson goes to all three. Below it, the rare display that no
                     room number covers yet. */}
@@ -1047,7 +1114,7 @@ export const FacultyPortalPage: React.FC<Props> = ({ pushToast }) => {
             <button
               type="button"
               onClick={begin}
-              disabled={busy || !portal.canCast || (!screenId && !classroomId)}
+              disabled={busy || !portal.canCast || (!screenId && !classroomId && !groupScreens.length)}
               className="inline-flex items-center gap-2.5 px-8 py-4 rounded-xl bg-[#500071] text-white text-[17px] font-bold tracking-wide hover:bg-[#8A2A78] active:bg-[#290044] transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#EEE3B0] disabled:opacity-50"
             >
               <ScreenShare className="w-6 h-6" />

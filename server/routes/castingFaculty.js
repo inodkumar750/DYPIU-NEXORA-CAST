@@ -622,6 +622,15 @@ router.post('/sessions', asyncHandler(async (req, res) => {
      exactly as before — same checks, same order, same error wording. */
   const classroomId = String(req.body?.classroomId || '').trim();
   const screenId = String(req.body?.screenId || profile?.defaultScreenId || '').trim();
+  /* A handful of displays named one by one. This is for the teacher who paired the projector and the two
+     televisions a minute ago and whose room number does not cover them yet — no timetable entry for
+     today, a room the classroom list has never heard of. Without it the only cast the portal could start
+     there was to one display, so two of the three screens stayed dark and he was told, correctly, that
+     this is how a single display works. The rules are the classroom's rules: each display is checked on
+     its own, the ones that cannot take it are named with a reason and left out, the rest go on the air. */
+  const screenIds = Array.isArray(req.body?.screenIds)
+    ? [...new Set(req.body.screenIds.map((s) => String(s || '').trim()).filter(Boolean))].slice(0, 8)
+    : [];
   let classroom = null;
   let targets = []; // [{ display }] — the displays this cast will actually reach
   const skipped = []; // [{ screenId, name, reason }] — classroom members that cannot take the cast
@@ -703,6 +712,16 @@ router.post('/sessions', asyncHandler(async (req, res) => {
             : ''));
       }
     }
+  } else if (screenIds.length) {
+    for (const id of screenIds) {
+      const d = await displayState(id);
+      if (!d) { skipped.push({ screenId: id, name: id, reason: 'display is not registered or is inactive' }); continue; }
+      if (!d.ready) { skipped.push({ screenId: d.screenId, name: d.name, reason: d.blocker || 'cannot receive casting right now' }); continue; }
+      targets.push({ display: d });
+    }
+    if (!targets.length) {
+      throw new HttpError(409, `None of those displays can take the cast: ${skipped.map((s) => `${s.name} (${s.reason})`).join('; ')}.`);
+    }
   } else {
     if (!screenId) throw new HttpError(400, 'Choose which classroom display to cast to.');
     const display = await displayState(screenId);
@@ -780,7 +799,10 @@ router.post('/sessions', asyncHandler(async (req, res) => {
       [t.display.screenId, req.user.id]
     );
     if (other.length && !force) {
-      if (!classroom) throw new HttpError(409, `${t.display.name} is already being used by ${other[0].name}. Ask them to stop, or an admin can override.`);
+      /* One display asked for on its own keeps the old hard stop. A group — a room, or the few screens a
+         teacher named by code — skips the busy one and names it, so one television borrowed by a
+         colleague never cancels the other two. */
+      if (!classroom && targets.length === 1) throw new HttpError(409, `${t.display.name} is already being used by ${other[0].name}. Ask them to stop, or an admin can override.`);
       skipped.push({ screenId: t.display.screenId, name: t.display.name, reason: `already being used by ${other[0].name}` });
       continue;
     }
@@ -791,7 +813,7 @@ router.post('/sessions', asyncHandler(async (req, res) => {
     openTargets.push(t);
   }
   if (!openTargets.length) {
-    throw new HttpError(409, `Every display in ${classroom.name} is busy: ${skipped.map((s) => `${s.name} (${s.reason})`).join('; ')}.`);
+    throw new HttpError(409, `Every display ${classroom ? `in ${classroom.name}` : 'you picked'} is busy: ${skipped.map((s) => `${s.name} (${s.reason})`).join('; ')}.`);
   }
 
   if (lectureId) await pool.query("UPDATE lectures SET status='Ongoing' WHERE id=? AND status='Scheduled'", [lectureId]);

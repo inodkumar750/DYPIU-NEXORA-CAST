@@ -95,7 +95,7 @@ const shareVideo: MediaTrackConstraints = { frameRate: { ideal: 30 }, width: { i
 
 export interface FacultyCast {
   readonly state: CastState;
-  start(args: { screenId?: string; classroomId?: string; lectureId?: string; audio: boolean; force?: boolean; unscheduled?: boolean }): Promise<void>;
+  start(args: { screenId?: string; classroomId?: string; screenIds?: string[]; lectureId?: string; audio: boolean; force?: boolean; unscheduled?: boolean }): Promise<void>;
   stop(reason?: string): Promise<void>;
   reconnect(): Promise<void>;
   /** The teacher's "Sound on the TV" switch: on sends the lesson's sound to the classroom's
@@ -159,9 +159,10 @@ export function createFacultyCast(opts: CastOptions): FacultyCast {
   let iceList: { urls: string }[] = [];
   let tick: number | null = null;
   let peers: Peer[] = [];
-  /** What the last START CASTING press asked for (room or single display), so Reconnect can open
-   *  fresh sessions for the same class and room without asking the teacher again. */
-  let lastStart: { screenId?: string; classroomId?: string; lectureId?: string; audio: boolean; force?: boolean; unscheduled?: boolean } | null = null;
+  /** What the last START CASTING press asked for (a room, a handful of displays named one by one, or a
+   *  single display), so Reconnect can open fresh sessions for the same class and the same screens
+   *  without asking the teacher again. */
+  let lastStart: { screenId?: string; classroomId?: string; screenIds?: string[]; lectureId?: string; audio: boolean; force?: boolean; unscheduled?: boolean } | null = null;
   let finished = false;
   /** Where the teacher's "Sound on the TV" switch stands for this lecture. It survives a display's
    *  player restarting, so the room is not left without noise because a television rebooted. */
@@ -1125,7 +1126,7 @@ export function createFacultyCast(opts: CastOptions): FacultyCast {
       // A new cast gets its own chance to complain about a missing server route — the old cast's
       // complaint belongs to the old browser session, and the teacher may well have fixed something.
       relayBlocked = false;
-      lastStart = { screenId: args.screenId, classroomId: args.classroomId, lectureId: args.lectureId, audio: args.audio, force: args.force, unscheduled: args.unscheduled };
+      lastStart = { screenId: args.screenId, classroomId: args.classroomId, screenIds: args.screenIds, lectureId: args.lectureId, audio: args.audio, force: args.force, unscheduled: args.unscheduled };
       peers = [];
       emit({ ...base, phase: 'starting', detail: 'Choose what to share…' });
 
@@ -1153,6 +1154,7 @@ export function createFacultyCast(opts: CastOptions): FacultyCast {
         res = await startCastSession({
           screenId: args.screenId,
           classroomId: args.classroomId,
+          screenIds: args.screenIds,
           lectureId: args.lectureId,
           force: args.force,
           unscheduled: args.unscheduled,
@@ -1266,6 +1268,7 @@ export function createFacultyCast(opts: CastOptions): FacultyCast {
       const res = await startCastSession({
         screenId: lastStart.screenId,
         classroomId: lastStart.classroomId,
+        screenIds: lastStart.screenIds,
         lectureId: lastStart.lectureId,
         force: true,
         unscheduled: lastStart.unscheduled,

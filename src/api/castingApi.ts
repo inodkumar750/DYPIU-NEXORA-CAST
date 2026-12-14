@@ -704,8 +704,15 @@ export interface PairedDisplay {
   message: string;
 }
 
-export const pairDisplayByCode = (code: string) =>
-  call<PairedDisplay>('/me/pair', { method: 'POST', body: { code } });
+/**
+ * `classroom` is the room the teacher is standing in, when the portal knows it — the room he picked, or
+ * the room of the class he has selected. It is worth sending: the server files the display under that
+ * room, and a cast to the room then reaches it. Left out, the server has to work the room out from
+ * today's timetable, and a teacher with no class booked at that hour pairs three televisions that
+ * belong to no group — after which a cast can only go to one of them.
+ */
+export const pairDisplayByCode = (code: string, classroom?: string) =>
+  call<PairedDisplay>('/me/pair', { method: 'POST', body: classroom ? { code, classroom } : { code } });
 export const getMyCastHistory = () => call<{ sessions: CastSession[] }>('/me/history').then((r) => r.sessions || []);
 
 /* ─────────────────── Faculty portal: real Web Push ─────────────────── */
@@ -856,7 +863,7 @@ export interface StartCastResult {
  * to one of today's lectures, which is what keeps the timetable meaningful; with it the server opens
  * the session anyway and writes that reason into the cast history.
  */
-export const startCastSession = (body: { screenId?: string; classroomId?: string; lectureId?: string; force?: boolean; unscheduled?: boolean }) =>
+export const startCastSession = (body: { screenId?: string; classroomId?: string; screenIds?: string[]; lectureId?: string; force?: boolean; unscheduled?: boolean }) =>
   call<StartCastResult>('/sessions', { method: 'POST', body });
 /** `reason` is why the presenter stopped (kept for the session log; the server words its own entry). */
 export const stopCastSession = (id: string, reason?: string) =>
