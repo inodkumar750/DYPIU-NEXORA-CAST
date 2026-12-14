@@ -903,6 +903,18 @@ export const FacultyPortalPage: React.FC<Props> = ({ pushToast }) => {
                   <MonitorCheck className="w-5 h-5 mt-0.5 shrink-0" /> {pairNote}
                 </p>
               )}
+              {/* A room usually has more than one screen in it, and the card is singular ("Pair a
+                  display"), so after the first one a teacher with three TVs reasonably concludes the
+                  other two belong somewhere else — in a box that appears only while pairing. Say the
+                  word "again" here, because the box above is exactly where the second code goes. */}
+              {pairNote && (
+                <p className="text-[14px] text-[#645573] leading-snug">
+                  More displays in this room? Read the code the next TV is showing, put it in the box
+                  above and press PAIR again — each display is paired once, ever, and after that a cast
+                  to this classroom reaches all of them at the same time. Codes expire after ten
+                  minutes, so do them one after another while each TV is on its code screen.
+                </p>
+              )}
               {pairWatching && (
                 <p className="text-[14px] text-[#645573] leading-snug">
                   Waiting for the display to come online — this line updates by itself.
