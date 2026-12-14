@@ -46,13 +46,23 @@ async function loadDirectory() {
   const byName = new Map();
   const byFacultyId = new Map();
   const profilesByUser = new Map(profiles.map((p) => [p.user_id, p]));
+  /* A short code is easy to hand out twice: "PD" for Pooja Dasgupta and for Prasad Deshpande. Until now
+     the last account with those letters silently won, so a row about one teacher was filed under the
+     other — and then the sheet asked for that wrong account to be renamed, which is how correcting one
+     subject appeared to rename every subject. Letters shared by more than one account are held aside
+     as ambiguous instead of being believed; resolveFaculty still picks one when the name agrees. */
+  const fidOwners = new Map();
+  for (const u of users) {
+    const fid = squash(profilesByUser.get(u.id)?.faculty_id);
+    if (fid) fidOwners.set(fid, [...(fidOwners.get(fid) || []), u]);
+  }
+  const ambiguousFacultyId = new Map([...fidOwners].filter(([, owners]) => owners.length > 1));
+  for (const [fid, owners] of fidOwners) if (owners.length === 1) byFacultyId.set(fid, owners[0]);
   for (const u of users) {
     const email = normText(u.email).toLowerCase();
     if (email) byEmail.set(email, u);
     const name = squash(u.name);
     if (name) byName.set(name, [...(byName.get(name) || []), u]);
-    const fid = squash(profilesByUser.get(u.id)?.faculty_id);
-    if (fid) byFacultyId.set(fid, u);
   }
   const displays = screens.map((s) => ({
     screen: s,
@@ -63,7 +73,7 @@ async function loadDirectory() {
     name: normText(r.name),
     displayCount: Number(r.displayCount) || 0,
   }]));
-  return { users, byEmail, byName, byFacultyId, profilesByUser, screens, displays, entries, byRoom };
+  return { users, byEmail, byName, byFacultyId, ambiguousFacultyId, profilesByUser, screens, displays, entries, byRoom };
 }
 
 /** A sheet often writes "R. Patel" where the account says "Riya Patel" — that is still the same person. */
@@ -139,7 +149,8 @@ export function cleanFacultyDomain(value) {
 /**
  * E-mail identifies the account, then the Faculty ID, then the name — the first of those the row
  * answers to is the person the lecture belongs to. A sheet that calls that account by another name is
- * read as a rename (see facultyChange), not as a different person. Without an e-mail the name (or the
+ * read as a rename (see facultyChange), not as a different person — unless that other name is itself an
+ * account on this server, which is the row being moved to a different teacher. Without an e-mail the name (or the
  * staff id from the profile) has to match exactly one account, and only a name that matches nobody is
  * treated as a new faculty member.
  */
@@ -159,7 +170,28 @@ function resolveFaculty(row, dir, { domain = '', collisions = new Set() } = {}) 
   }
   if (staffId) {
     const byId = dir.byFacultyId.get(staffId);
+    /* A name that belongs to somebody else on this server outranks the letters beside it. Editing the
+       name on one row is how the admin moves that one class to another teacher; the Faculty ID left in
+       the next cell still points at the old one, and reading the row by those letters alone used to
+       demand a rename of the old teacher — which showed on every class they teach, not just this one.
+       So the class goes to the account the name answers to, and the row says why. A name that matches
+       nobody is still read as a spelling correction of the account the ID names. */
+    const byName = (dir.byName.get(squash(name)) || []).filter((u) => normText(u.role) === 'Faculty');
+    if (byId && name && byName.length === 1 && !namesAgree(name, byId.name)) return { user: byName[0], namedElsewhere: byId };
     if (byId) return { user: byId };
+    /* Those letters belong to more than one account on this server, so they identify nobody on their
+       own. The name on the row decides between them when it agrees with exactly one; otherwise the row
+       is read by name alone, and if the name matches nothing the admin is told which accounts were in
+       the way rather than the row quietly landing on the wrong person. */
+    const rivals = (dir.ambiguousFacultyId.get(staffId) || []).filter((u) => normText(u.role) === 'Faculty');
+    const agreed = rivals.filter((u) => namesAgree(name, u.name));
+    if (agreed.length === 1) return { user: agreed[0] };
+    if (agreed.length > 1) {
+      return { error: `"${normText(row.facultyId)}" is the Faculty ID of ${agreed.map((u) => u.name).join(' and ')} — add the e-mail column so the sheet says which one` };
+    }
+    if (!name) {
+      return { error: `"${normText(row.facultyId)}" is the Faculty ID of ${rivals.map((u) => u.name).join(' and ')} — add the name or e-mail column so the sheet says which one` };
+    }
   }
   const matches = dir.byName.get(squash(name)) || [];
   if (matches.length === 1) return { user: matches[0] };
@@ -1207,7 +1239,14 @@ export async function analyse(file, { createFaculty = false, facultyDomain = '',
         item.accountFacultyId = normText(dir.profilesByUser.get(fac.user.id)?.faculty_id);
         // The sheet may be the newer copy of this teacher's name or staff number. What it wants to
         // correct is worked out once here, shown on the preview, and applied when the sheet is saved.
-        const change = facultyChange({
+        // Except when the name on the row belongs to a different account than the letters beside it:
+        // then the class moved to that teacher, and neither their name nor their Faculty ID is the
+        // sheet's to change — the old teacher's letters in that cell are simply out of date.
+        if (fac.namedElsewhere) {
+          soft(`the class goes to ${fac.user.name}, whose name is on this row — the Faculty ID `
+            + `${item.sheetFacultyId || '(none)'} on it belongs to ${fac.namedElsewhere.name}`);
+        }
+        const change = fac.namedElsewhere ? null : facultyChange({
           accountName: item.accountName,
           accountFacultyId: item.accountFacultyId,
           accountRole: fac.user.role,
@@ -1312,6 +1351,111 @@ export async function analyse(file, { createFaculty = false, facultyDomain = '',
     if (item.status === 'error' && !item.faculty) item.faculty = item.sheetFaculty || '—';
     if (!item.screenLabel) item.screenLabel = item.sheetRoom || '';
     out.push(item);
+  }
+
+  /* A class moved to another hour is the same class, not a second one.
+     Matching above needs the same start time, which is right for a re-upload of an unchanged sheet but
+     wrong for the commonest edit there is: the admin moves a lecture from 14:00 to 10:30 in the sheet.
+     That row used to read as a class the timetable had never heard of, so it went in as a new slot while
+     the old one stayed where it was, still carrying the subject and the name it had before the edit — the
+     board then showed the old hour and the old name, and only "cancel the slots this sheet no longer
+     mentions" cleared it, if that box happened to be ticked. So a row still on its way in takes one more
+     look for the slot it must have come from: the same teacher, the same weekday, the same semester, and
+     either the same subject or the same classroom. It is adopted only when the choice is clear — one
+     candidate stands above the rest, and no other row of this sheet has a claim on it. Where two classes
+     could each lay claim to a slot, nothing is guessed and both are added as the sheet says. */
+  const roomNamed = (e) => (e.screenId ? (dir.screens.find((s) => s.id === e.screenId)?.name || '') : (e.roomLabel || ''));
+  /* How strongly a slot looks like the one this row grew out of: the same subject says a lot, the same
+     classroom says something, and a rename plus a move is exactly the case where only the room is left.
+     How far apart the two hours are settles it when two slots look equally likely — a class nudged ten
+     minutes is the same class, a class an hour away is more likely a second period of it. */
+  const atMinutes = (t) => { const p = String(t || '').split(':'); return Number(p[0]) * 60 + Number(p[1] || 0); };
+  const proof = (e, r) => ({
+    rank: (squash(e.subject) === squash(r.subject) ? 2 : 0) + (roomsAgree(e, r) ? 1 : 0),
+    mins: Math.abs(atMinutes(e.startTime) - atMinutes(r.start)),
+  });
+  const watch = new Map();            // slot id -> the rows that could have come from it, with their proof
+  const wants = new Map();            // row -> its candidates, best first
+  for (const r of out) {
+    if (r.status !== 'ok') continue;
+    const from = dir.entries
+      .filter((e) => !claimed.has(e.id) && Number(e.dayOfWeek) === r.day && e.startTime !== r.start
+        && semestersAgree(e.semester, r.semester) && samePerson(e, r)
+        && (squash(e.subject) === squash(r.subject) || roomsAgree(e, r)))
+      .map((e) => ({ id: e.id, ...proof(e, r) }))
+      .sort((a, b) => b.rank - a.rank || a.mins - b.mins);
+    if (!from.length) continue;
+    wants.set(r.row, from);
+    for (const c of from) watch.set(c.id, [...(watch.get(c.id) || []), { row: r.row, rank: c.rank, mins: c.mins }]);
+  }
+  for (const r of out) {
+    if (r.status !== 'ok') continue;
+    const from = wants.get(r.row) || [];
+    const best = from.filter((c) => c.rank === from[0].rank && c.mins === from[0].mins);
+    if (best.length !== 1) continue;                       // no candidate, or a real choice between two
+    const target = dir.entries.find((e) => e.id === best[0].id);
+    if (!target || claimed.has(target.id)) continue;       // another row took it in the meantime
+    /* A second row of this sheet may have come from the same slot — a lecture renamed and moved, next to
+       another lecture of the same teacher in the same room at another hour. The better-matched row takes
+       it (the one whose subject still matches, or whose new hour sits nearest the old one), and the rest
+       are added as fresh classes. Two rows that argue equally well both stand down, because guessing there
+       would move a class nobody moved. */
+    const rivals = (watch.get(target.id) || [])
+      .filter((c) => c.row !== r.row && (c.rank > best[0].rank || (c.rank === best[0].rank && c.mins <= best[0].mins)));
+    if (rivals.length) continue;
+    const clash = await findTimeClash({ facultyUserId: r.facultyUserId, screenId: r.screenId,
+      roomLabel: r.screenId ? '' : r.roomLabel, dayOfWeek: r.day, date: null,
+      startTime: r.start, endTime: r.end, excludeEntryId: target.id });
+    if (clash) continue;                                   // it does not fit at the new hour either
+    claimed.set(target.id, r.row);
+    const what = [];
+    if (target.startTime !== r.start) what.push(`starts ${r.start} instead of ${target.startTime}`);
+    if (target.endTime !== r.end) what.push(`ends ${r.end} instead of ${target.endTime}`);
+    if (squash(target.subject) !== squash(r.subject)) what.push(`${target.subject || 'no subject'} becomes ${r.subject}`);
+    if (!roomsAgree(target, r)) what.push(`${roomNamed(target) || 'no classroom'} becomes ${r.screenLabel || r.roomLabel || 'no classroom'}`);
+    r.status = 'update';
+    r.existingId = target.id;
+    r.existingScreenId = target.screenId || null;
+    const reason = `updates the ${target.startTime} class already in the timetable${what.length ? ` (${what.join(', ')})` : ''}`;
+    r.reason = r.reason ? `${r.reason} — ${reason}` : reason;
+  }
+
+  /* Rows that disagree about one account. The sheet is edited by hand, so the same teacher appears under
+     two spellings and two rows then demand two different corrections of the same account — and one such
+     row used to be enough to rename that teacher on every subject they teach. An account is written once,
+     so a field the sheet contradicts itself about is dropped here, the rows that asked say why, and the
+     preview stops promising a rename the server would not perform. */
+  const asks = new Map();
+  for (const r of out) {
+    if (!r.facultyChange || r.status === 'error' || r.status === 'clash') continue;
+    const a = asks.get(r.facultyUserId) || { name: new Map(), id: new Map() };
+    const ch = r.accountWillChange || {};
+    if (ch.name) a.name.set(squash(ch.name), ch.name);
+    if (ch.facultyId) a.id.set(squash(ch.facultyId), ch.facultyId);
+    asks.set(r.facultyUserId, a);
+  }
+  for (const a of asks.values()) {
+    const dropName = a.name.size > 1;
+    const dropId = a.id.size > 1;
+    if (!dropName && !dropId) continue;
+    const what = dropName ? `name (${[...a.name.values()].join(' / ')})` : `Faculty ID (${[...a.id.values()].join(' / ')})`;
+    for (const r of out) {
+      if (!r.facultyChange || !r.facultyUserId) continue;
+      const ch = r.accountWillChange || {};
+      const asked = (dropName && ch.name) || (dropId && ch.facultyId);
+      const name = dropName ? '' : (ch.name || '');
+      const facultyId = dropId ? '' : (ch.facultyId || '');
+      const left = [name && 'name', facultyId && 'id'].filter(Boolean).join('+');
+      r.facultyChange = left;
+      r.accountWillChange = left ? {
+        name, facultyId,
+        fromName: name ? (ch.fromName || r.accountName || '') : '',
+        fromFacultyId: facultyId ? (ch.fromFacultyId || r.accountFacultyId || '') : '',
+      } : null;
+      if (!asked) continue;
+      const why = `this sheet writes this teacher's ${what}, so their account is left as it is — put one spelling in the sheet`;
+      r.reason = r.reason ? `${r.reason} — ${why}` : why;
+    }
   }
 
   if (!out.length) throw badRequest(table.gridWhy ? gridComplaint(table.gridWhy) : 'That sheet has a header but no rows to import.');
@@ -1476,9 +1620,39 @@ export async function commitImport(
     want.rows.push(r);
     wanted.set(r.facultyUserId, want);
   }
+  /* One account, one answer. The same teacher written several ways across a sheet produces several rows
+     that each demand a correction of the same account, and the first row seen used to win — so correcting
+     the spelling on one subject renamed that teacher on every subject they teach, which is the thing the
+     college saw and did not want. A correction now arrives only when every row mentioning that account
+     asks for the same thing (the same name written differently counts as the same ask); a sheet that
+     contradicts itself is reported, not obeyed, and its lectures still go in under the account's current
+     name. */
+  const agreeOn = (rows, field) => {
+    const asked = new Map();
+    for (const row of rows) {
+      const value = normText((row.accountWillChange || {})[field] || '');
+      if (!value) continue;
+      const key = squash(value);
+      if (!asked.has(key)) asked.set(key, value);
+    }
+    const values = [...asked.values()];
+    return values.length > 1 ? { value: '', disputed: values } : { value: values[0] || '' };
+  };
   for (const [userId, want] of wanted) {
     const r = want.row;
-    const change = r.accountWillChange || {};
+    const askedName = agreeOn(want.rows, 'name');
+    const askedId = agreeOn(want.rows, 'facultyId');
+    const change = { name: askedName.value, facultyId: askedId.value };
+    const complaints = [];
+    if (askedName.disputed) complaints.push(`names for it: ${askedName.disputed.join(' / ')}`);
+    if (askedId.disputed) complaints.push(`Faculty IDs for it: ${askedId.disputed.join(' / ')}`);
+    if (complaints.length) {
+      const why = `the sheet asks for ${complaints.join(' and ')} on the same account, so the account was left as ${r.accountName} — put one spelling of this teacher in the sheet`
+        + (change.name || change.facultyId ? ' (the part every row agrees on was applied)' : '');
+      for (const row of want.rows) row.reason = row.reason ? `${row.reason} — ${why}` : why;
+      accountErrors.push(`${r.accountName}: the sheet gives it more than one ${askedName.disputed ? 'name' : 'Faculty ID'}`);
+    }
+    if (!change.name && !change.facultyId) continue;
     try {
       if (change.name) {
         await pool.query('UPDATE users SET name = ? WHERE id = ?', [change.name.slice(0, 120), userId]);
