@@ -79,6 +79,61 @@ const roleScreenId = (roomName: string, def: typeof ROOM_ROLES[number]) =>
 const roleScreenName = (roomName: string, def: typeof ROOM_ROLES[number]) =>
   `${String(roomName || '').trim()} ${def.role}`;
 
+/* Which part of a room a piece of hardware can stand in for, read only from words the display itself
+   carries: a projector says "Projector" in its type or its name. Everything else — Smart TV, Android TV
+   (4K), a browser player, a record that has reported nothing yet — is a screen. */
+const displayKind = (d: { deviceType?: string; name?: string }) =>
+  /projector|podium|ceiling/i.test(`${d.deviceType || ''} ${d.name || ''}`) ? 'projector' : 'screen';
+
+const ROLE_KIND: Record<string, 'projector' | 'screen'> = { PROJ: 'projector', LTV: 'screen', RTV: 'screen' };
+
+type FiledDisplay = { id: string; name: string; deviceType?: string };
+const filedLabel = (d: FiledDisplay) => d.name?.trim() || d.id;
+
+/* Gives each of a room's three parts the display that actually stands in for it, out of the displays
+   filed under that classroom number. In order of certainty: the name this editor would itself have
+   written ("306 L-TV"), then hardware of the kind that part needs, then whatever is still spare in name
+   order. So a room whose displays were named by hand and a room whose TVs arrived by pairing (DYPIU-TV-8919
+   reporting as "Android TV (4K)") are read by the same rule — which is what was missing: only the
+   hand-named room showed its ticks, and a room with three paired TVs showed three empty boxes above
+   three ticked rows. Everything filed in the room ends up either playing one of the three parts (that
+   box ticked, unticking takes that display out of the room) or listed as extra, and a cast reaches both. */
+const claimRoles = (filed: FiledDisplay[], roomName: string, pickOf?: (suffix: string) => string | undefined) => {
+  const bySuffix: Record<string, FiledDisplay | null> = {};
+  for (const def of ROOM_ROLES) bySuffix[def.suffix] = null;
+  const spare = [...filed].sort((a, b) => filedLabel(a).localeCompare(filedLabel(b)));
+  const claim = (suffix: string, d: FiledDisplay) => {
+    bySuffix[suffix] = d;
+    const at = spare.findIndex((s) => s.id === d.id);
+    if (at >= 0) spare.splice(at, 1);
+  };
+  for (const def of ROOM_ROLES) {
+    const name = roleScreenName(roomName, def).toLowerCase();
+    const d = spare.find((s) => s.id === roleScreenId(roomName, def) || s.name.toLowerCase() === name);
+    if (d) claim(def.suffix, d);
+  }
+  /* A box keeps the display it was standing for until he unticks it. Without this, in a room of three
+     paired TVs unticking one box handed the other two televisions a new partner (the next names in line)
+     and the tick he had just taken off seemed to move sideways instead of going away. */
+  for (const def of ROOM_ROLES) {
+    if (bySuffix[def.suffix]) continue;
+    const picked = pickOf?.(def.suffix);
+    if (!picked) continue;
+    const d = spare.find((s) => s.id === picked);
+    if (d) claim(def.suffix, d);
+  }
+  for (const def of ROOM_ROLES) {
+    if (bySuffix[def.suffix]) continue;
+    const d = spare.find((s) => displayKind(s) === ROLE_KIND[def.suffix]);
+    if (d) claim(def.suffix, d);
+  }
+  for (const def of ROOM_ROLES) {
+    if (bySuffix[def.suffix] || !spare.length) continue;
+    claim(def.suffix, spare[0]);
+  }
+  return { bySuffix, extra: spare };
+};
+
 /** How a registered display is named in words. A device paired from the Faculty Portal is registered with
     no name, and every one of those is filed under the same "Unassigned building / Ground Floor / Paired
     from the Faculty Portal" position — so as a heading that blob made four rows look like four copies of
@@ -342,6 +397,35 @@ export const CastTimetable: React.FC<Props> = ({ pushToast }) => {
     const shown = new Set(own.map((d) => d.id));
     return [...own, ...displays.filter((d) => !shown.has(d.id))];
   };
+  /* The room's own displays with the one fact the classroom record does not carry: what the hardware is.
+     claimRoles needs it to tell a projector from a TV when the display kept its pairing name. */
+  const filedDisplays = (c: CastClassroom): FiledDisplay[] =>
+    (c.screens || []).map((s) => ({
+      id: s.id,
+      name: s.name,
+      deviceType: displays.find((d) => d.id === s.id)?.deviceType || '',
+    }));
+  /* Which television a part box was standing for, remembered between ticks and reloads. A room whose
+     displays kept their pairing names has nothing in the data saying "this one is the left TV", so the
+     boxes are worked out from what is filed — and without a memory here, taking one box off moved the
+     other two onto different televisions. The name rule still wins when a display is named for the room;
+     this only holds a box steady while he works through the room. */
+  const rolePicks = useRef<Record<string, string>>({});
+  const pickOf = (c: CastClassroom) => (suffix: string) => rolePicks.current[`${c.id}:${suffix}`];
+  const claimsFor = (c: CastClassroom) => claimRoles(filedDisplays(c), c.name, pickOf(c));
+  useEffect(() => {
+    const map = rolePicks.current;
+    for (const c of classrooms) {
+      const claims = claimsFor(c);
+      for (const def of ROOM_ROLES) {
+        const key = `${c.id}:${def.suffix}`;
+        const claimed = claims.bySuffix[def.suffix];
+        if (claimed) map[key] = claimed.id;
+        else delete map[key];
+      }
+    }
+  });
+
   const list = entries || [];
 
   /** Only the rooms the server has, matched the same way the server matches them. */
@@ -473,51 +557,118 @@ export const CastTimetable: React.FC<Props> = ({ pushToast }) => {
     return !(live.connectionStatus === 'Offline' && (!live.lastSeen || live.lastSeen === 'Never'));
   };
 
-  const toggleRole = async (c: CastClassroom, def: typeof ROOM_ROLES[number], on: boolean) => {
+  /* Ticking a part box in a room that already stands in front of him with three TVs must not write a row
+     for a TV that does not exist. So before anything is created on paper, a real registered display that
+     is filed under no classroom at all is put into this room instead — a television that re-paired itself
+     after its app data was cleared, or the very one unticked from this room a minute ago. A display that
+     another room holds is left alone here: the list below moves those, where he can see whose room it is
+     being taken from. A row on paper is written only when nothing at all is spare — that is the one case
+     where it is honest, a projector that is mounted but has never been registered. */
+  const adoptLooseDisplay = async (c: CastClassroom, def: typeof ROOM_ROLES[number]): Promise<string | null> => {
+    const loose = displays.filter((d) => !(c.screens || []).some((s) => s.id === d.id) && !roomHolding(d.id, c.id));
+    if (!loose.length) return null;
+    const adopt = loose.find((d) => displayKind(d) === ROLE_KIND[def.suffix])
+      // The right kind first; a spare display of any kind after that, in an empty room too. Real hardware
+      // standing unfiled somewhere on campus always beats a row written on paper for a screen nobody
+      // mounted — the toast says which display was taken, by name, so he can put the box on another one.
+      || loose[0];
+    if (!adopt) return null;
+    await updateClassroom(c.id, { screenIds: [...(c.screens || []).map((s) => s.id), adopt.id] });
+    pushToast(
+      `${displayLabel(adopt)} is now the ${def.role} of ${c.name} — a cast to ${c.name} reaches it. Not the right display? Untick it and tick the one in the list below.`,
+      'success',
+    );
+    return adopt.id;
+  };
+
+  const toggleRole = async (c: CastClassroom, def: typeof ROOM_ROLES[number], on: boolean, claimedId?: string) => {
     const id = roleScreenId(c.name, def);
     const key = `${c.id}:${def.suffix}`;
     setRoleBusy(key);
     try {
       if (!on) {
-        const have = (c.screens || []).find((s) => s.id === id || s.name.toLowerCase() === roleScreenName(c.name, def).toLowerCase());
+        /* The box stands for a particular display, so unticking lets go of that one — which is not always
+           the record named "306 L-TV": in a room whose TVs kept their pairing names, the box was filled by
+           hardware called DYPIU-TV-7530, and looking only for the made-up name found nothing and did
+           nothing while the tick sat there refusing to come off. */
+        const have = (c.screens || []).find((s) =>
+          claimedId ? s.id === claimedId : s.id === id || s.name.toLowerCase() === roleScreenName(c.name, def).toLowerCase());
         if (!have) return;
-        const neverReported = !hasReportedIn(have.id);
+        /* Deleting is only ever done to the room's own paper record — the row this box itself wrote when
+           nobody had registered the hardware. Now that a box can also be filled by a television that kept
+           its pairing name, unticking that one must only take it out of the room: it is a machine somebody
+           mounted on a wall, whatever it says in the last-seen column. */
+        const paperRow = have.id === id || have.name.toLowerCase() === roleScreenName(c.name, def).toLowerCase();
+        const neverReported = paperRow && !hasReportedIn(have.id);
+        /* The other two boxes keep the displays they stand for; if a display is still left in the room
+           after this one goes, this box takes that one next, so the tick does not come off on the first
+           click. Better to say so than to let it look like the box is broken. */
+        const heldByOthers = ROOM_ROLES.filter((o) => o.suffix !== def.suffix && rolePicks.current[`${c.id}:${o.suffix}`]).length;
+        const refill = (c.screens || []).length - 1 > heldByOthers;
+        const again = refill
+          ? ` ${c.name} still holds a display no other box stands for, so the ${def.role} box takes that one — untick it again to take it out of the room too.`
+          : '';
+        delete rolePicks.current[key];
         if (neverReported) {
           await deleteScreenApi(have.id);
-          pushToast(`${have.name} removed — ${c.name} no longer casts to it.`, 'success');
+          pushToast(`${have.name} removed — ${c.name} no longer casts to it.${again}`, 'success');
         } else {
           await updateClassroom(c.id, { screenIds: (c.screens || []).map((s) => s.id).filter((s) => s !== have.id) });
-          pushToast(`${have.name} is no longer part of ${c.name}. It stays registered under Screen Management.`, 'info');
+          pushToast(`${have.name} is no longer part of ${c.name}. It stays registered under Screen Management.${again}`, 'info');
         }
       } else {
-        const building = (c.screens || []).map((s) => displays.find((d) => d.id === s.id)?.building).find(Boolean)
-          || displays.find((d) => d.building)?.building
-          || 'Unassigned building';
-        await createScreen({
-          id,
-          name: roleScreenName(c.name, def),
-          building,
-          // No floor is claimed: this record is created from a tick-box, and nobody typed which floor
-          // the projector or TV stands on. A blank floor is dropped from every screen list.
-          floor: '',
-          location: `Classroom ${c.name}`,
-          deviceType: def.deviceType,
-          // Everything the TV would report itself is left as "not reported" — nothing is invented here.
-          resolution: 'Not reported',
-          osVersion: 'Not reported',
-          playerAppVersion: '',
-          connectionStatus: 'Offline',
-          lastSeen: 'Never',
-          lastHeartbeat: 'Never',
-          assignedPlaylistId: null,
-          currentMediaId: null,
-          ipAddress: '',
-          storageUsedPct: 0,
-          playbackError: null,
-          isActive: true,
-          classroom: c.name,
-        });
-        pushToast(`${roleScreenName(c.name, def)} added. A cast to ${c.name} now includes it.`, 'success');
+        const adopted = await adoptLooseDisplay(c, def);
+        if (adopted) {
+          rolePicks.current[key] = adopted;
+        } else if ((c.screens || []).length) {
+          /* Every display registered on campus is already filed under some classroom, so there is nothing
+             to put in this box. Writing a row anyway is what produced a "306 Projector" that had never
+             reported in, which looked like the tick had created a television. Say what is missing instead:
+             the box stays off, the room keeps the displays it has, and nothing new appears in the list. */
+          pushToast(
+            `Nothing is free for the ${def.role.toLowerCase()} in ${c.name}: every display registered is already filed under a classroom. `
+            + `Pair the display in ${c.name} from the Faculty Portal, or tick it in the list below to bring one in from another room.`,
+            'info',
+          );
+        } else {
+          /* A room with no displays at all and nothing spare on campus: this is a projector or TV that is
+             mounted but has never been registered, and the only way to book it is a row on paper. It says
+             "Never reported in" so nobody reads it as a working screen, and unticking the box deletes it
+             again — that is the flow that works in a room whose hardware was named by hand. */
+          const building = (c.screens || []).map((s) => displays.find((d) => d.id === s.id)?.building).find(Boolean)
+            || displays.find((d) => d.building)?.building
+            || 'Unassigned building';
+          await createScreen({
+            id,
+            name: roleScreenName(c.name, def),
+            building,
+            // No floor is claimed: this record is created from a tick-box, and nobody typed which floor
+            // the projector or TV stands on. A blank floor is dropped from every screen list.
+            floor: '',
+            location: `Classroom ${c.name}`,
+            deviceType: def.deviceType,
+            // Everything the TV would report itself is left as "not reported" — nothing is invented here.
+            resolution: 'Not reported',
+            osVersion: 'Not reported',
+            playerAppVersion: '',
+            connectionStatus: 'Offline',
+            lastSeen: 'Never',
+            lastHeartbeat: 'Never',
+            assignedPlaylistId: null,
+            currentMediaId: null,
+            ipAddress: '',
+            storageUsedPct: 0,
+            playbackError: null,
+            isActive: true,
+            classroom: c.name,
+          });
+          rolePicks.current[key] = id;
+          pushToast(
+            `${roleScreenName(c.name, def)} is booked for ${c.name}. It has never reported in, so it is a booking `
+            + 'on paper until the display itself is registered — a cast to ' + c.name + ' still tries it.',
+            'success',
+          );
+        }
       }
       await load(true);
     } catch (err: any) {
@@ -983,6 +1134,7 @@ export const CastTimetable: React.FC<Props> = ({ pushToast }) => {
                    ever paired in the open was the complaint: a classroom with three TVs saw four rows and
                    could not tell which three to tick. By default only what is filed under this number shows;
                    the others stay behind one line until someone wants to move one in. */
+                const claims = claimsFor(c);
                 const groups = displaysByClassroom(pickerDisplays(c), c.name, (d) => {
                   if ((c.screens || []).some((s) => s.id === d.id)) return c.name;
                   const holder = roomHolding(d.id, c.id);
@@ -1050,8 +1202,10 @@ export const CastTimetable: React.FC<Props> = ({ pushToast }) => {
                           obvious from across the room and the click target is the card, not 16px. */}
                       <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 rounded-lg border border-[#E6E0EC] bg-[#FAF8FC] p-2">
                         {ROOM_ROLES.map((def) => {
-                          const id = roleScreenId(c.name, def);
-                          const ticked = (c.screens || []).some((s) => s.id === id || s.name.toLowerCase() === roleScreenName(c.name, def).toLowerCase());
+                          /* Which display, if any, plays this part — the same calculation that fills the
+                             ticked rows below, so the two can no longer tell different stories. */
+                          const claim = claims.bySuffix[def.suffix];
+                          const ticked = Boolean(claim);
                           return (
                             <label
                               key={def.suffix}
@@ -1062,16 +1216,35 @@ export const CastTimetable: React.FC<Props> = ({ pushToast }) => {
                                 className="h-4 w-4 accent-[#500071] shrink-0"
                                 checked={ticked}
                                 disabled={roleBusy === `${c.id}:${def.suffix}`}
-                                onChange={() => toggleRole(c, def, !ticked)}
+                                onChange={() => toggleRole(c, def, !ticked, claim?.id)}
                               />
-                              <span className="min-w-0 truncate">
+                              <span className="min-w-0">
                                 {def.role}
-                                <span className="block text-[11px] font-normal text-[#8A7A98]">{def.deviceType}</span>
+                                {/* Said by name, not just "ticked": in a room whose TVs kept their pairing
+                                    names, the box is filled by hardware the editor never named, and seeing
+                                    which TV it stands for is the difference between a tick he trusts and a
+                                    tick he has to go and check at the door. */}
+                                <span className="block text-[11px] font-normal text-[#8A7A98] truncate">
+                                  {claim ? filedLabel(claim) : `No ${def.role.toLowerCase()} filed here yet`}
+                                </span>
                               </span>
                             </label>
                           );
                         })}
                       </div>
+                      {/* A room may hold more than three displays (a lab with six monitors). Those extra
+                          ones are not a fault and not a phantom — they take the cast too — but a box above
+                          cannot stand for them, so they are said out loud here instead of leaving a ticked
+                          row with nothing to point at. */}
+                      {claims.extra.length ? (
+                        <p className="mt-1.5 text-[11px] text-[#8A7A98] leading-snug">
+                          {claims.extra.length === 1
+                            ? `${filedLabel(claims.extra[0])} is also filed under ${c.name}`
+                            : `${claims.extra.map(filedLabel).join(', ')} are also filed under ${c.name}`}
+                          {' '}— not one of the three parts above, but a cast to {c.name} reaches
+                          {' '}{claims.extra.length === 1 ? 'it' : 'them'} as well. Untick {claims.extra.length === 1 ? 'it' : 'them'} in the list below to take {claims.extra.length === 1 ? 'it' : 'them'} out.
+                        </p>
+                      ) : null}
                       <span className="block text-[12px] font-semibold text-[#645573] mt-3 mb-1">
                         Or pick a display that is already paired
                       </span>
@@ -1079,10 +1252,11 @@ export const CastTimetable: React.FC<Props> = ({ pushToast }) => {
                           the same thing, and which one to use is not obvious from the names. */}
                       <span className="block text-[11px] text-[#8A7A98] leading-snug mb-1.5">
                         Tick exactly the displays standing in {c.name} — a cast to {c.name} goes to the ticked
-                        ones and nothing else. This list starts with what is already filed under {c.name}, so
-                        a room with three TVs shows three rows. If a TV you are standing in front of is not
-                        here, open the line below and tick it: it moves to {c.name} and stops answering the
-                        other classroom number, because one TV answers one number at a time.
+                        ones and nothing else. The three boxes above and the rows here are the same list seen
+                        two ways: a box is ticked when a display below is standing in this room for that part,
+                        and it says which one by name. If a TV you are standing in front of is not here, open
+                        the line below and tick it: it moves to {c.name} and stops answering the other
+                        classroom number, because one TV answers one number at a time.
                       </span>
                       {displays.length === 0 && (c.screens || []).length === 0 ? (
                         <p className="text-[12px] text-[#8A7A98] leading-snug">
