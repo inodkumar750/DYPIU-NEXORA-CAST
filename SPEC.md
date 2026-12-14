@@ -1266,3 +1266,82 @@ cast, not by a guess.
 - [x] `node --check` clean on `castClassrooms.js`, `castingTimetable.js`, `castingFaculty.js`;
       `npm run lint` (tsc --noEmit) exits 0.
 - [x] `roomKeys`/`namesRoom` checked over 11 name pairs, including 700/1700, 204/1204, "Lab B204".
+
+## 5m. The room's television is switched on and off from the system, not from a remote
+
+**Asked for, in his words:** *"waile tv is in sleep mood and in it power on but screen only of with red
+light now using remote to make blue light to opane screen for that controll you made na?"* — and then:
+*"we dont [use an] Android box, only using tvs and HDMI, but now we dont want to use HDMI becose we made
+this casting solution na."* So: mains live, panel in its own standby (red LED), the remote is the only way
+to wake it, HDMI is being dropped because casting carries the picture now.
+
+**What already exists is not this.** The Standby/Resume pair in Screen Management only writes the row:
+`server/routes/control.js:55-57` sets `is_active=0, connection_status='Offline',
+last_seen='Turned Off (Standby)'`, and a player that is still running is told to hide content
+(`server/routes/device.js:360`). It sends no electricity and no infrared. Worse, `resume` sets
+`wake_requested=1` and then waits for a heartbeat — and a set in its own standby has no running app to
+send one, which is why pressing it does nothing he can see. That command stays exactly as it is; the new
+one is a different thing, a hardware command, and is named so it cannot be confused with it.
+
+**The physics that decides the design.** Nothing on the internet can reach a sleeping television; the
+app on it is asleep too. Only a machine *already inside the campus network* can wake it. He picked
+**his laptop running the desktop tray app** as that machine (`desktop/win`, which is already on the LAN
+and already polls the server every 30 s in `AlertPoller.cs`). The public Hostinger site must never try a
+LAN call — it would fail for every room and look like broken code.
+
+**Fleet, as he answered:** mixed — **LG webOS TVs and Android TVs**. That splits the answer:
+
+| Set | Can the system switch it on from standby? | How |
+| --- | --- | --- |
+| LG webOS (DYPIU OS loader, Homebrew-rooted) | Yes, no extra hardware | The TV's own **Web App Manager** on `https://<tv-ip>:3000` answers while the set is in standby (the network chip stays powered). A client certificate we generate ourselves, `system://power/on` / `system://power/off`. Needs the TV's own **"Turn on via mobile device" / Mobile TV On** (wake-on-LAN) switched on — the label differs per webOS version — and the TV asks **"Allow remote control?" once** on its own screen. |
+| Android TV | Not over the network, on any current model | No standard LAN power-on exists. Left with: an **IR/Wi-Fi blaster per room** (the same job queue, a later `driver:'ir'`), CEC (nothing is on HDMI any more, so no CEC source), or a never-sleep policy for those rooms. The UI must say this per display instead of offering a button that cannot work. |
+
+Dropping HDMI costs nothing in the casting path — the picture already travels over Wi-Fi/ethernet into the
+player. It does remove the fallback input, which is exactly why a wake that works matters more than
+before, and why nothing here may leave a room with neither HDMI nor a woken screen.
+
+**Built in the order that removes risk:**
+
+1. **Now — `tools/tv-wake.mjs`, run from the laptop on the campus network.** It generates the client
+   certificate once (with `openssl`, into `%USERPROFILE%\.dypiu\`, never into git), finds what the set
+   actually is (model, webOS version, whether :3000 answers), then wakes or sleeps it — and can be run
+   *with the set already in standby*, which is the only real proof that wake-on-LAN works on this
+   firmware. Until the button exists this doubles as his manual control, with no installer rebuild.
+2. **Only after the probe says yes** — a job queue on the server (`lan_power_jobs`, plus
+   `screens.wake_via`/`wake_ip`), a **Wake / Sleep** pair on the display card that queues one and then
+   shows what the office PC reported, and a `LanPowerPoller` + `WebOsPower` pair in the tray app that
+   carries the job out. The button is not built before the thing behind it, so no screen ever offers an
+   action that goes nowhere.
+3. **Android rooms last**, once a purchase is allowed: same queue, `driver:'ir'`.
+
+**States the card must be able to say.** `queued` (the laptop has not been told yet) → `sent` → `woken`
+(the TV answered) → `refused` (the Allow prompt was not accepted, or wake-on-LAN is off: the message
+names the setting) → `unreachable` (that address is not on this network) → `unsupported` (an Android
+display: no network power-on) → `no-agent` (the office PC has not asked for work in two minutes, so the
+card says which PC has to be running).
+
+**Data and secrets.** `screens.wake_via` (`webos` | `ir` | ''), `screens.wake_ip`, and a small job table
+(id, screen_id, action, requested_by, created_at, claimed_at, finished_at, result, detail). The
+certificate and its passphrase live in `%USERPROFILE%\.dypiu\` on the laptop — same rule as device
+tokens: never in the repo, never in chat.
+
+**Edge cases thought about:** the DHCP address of a TV moves, so a job carries the *screen id* and the IP
+is read at the moment of sending, never the IP the browser saw. A consent dialog can pop up on a television
+nobody is standing in front of, so the tray app reports it as a toast naming the room. Switching a set off
+while a lecture is being cast to it needs a confirmation, because it ends the class's picture on the wall.
+A display whose row is a paper row that never connected gets the button greyed out with the reason, so the
+new control cannot be mistaken for the old row-marking standby. And a wake sent for an LG set whose
+wake-on-LAN is off must come back as `refused` with the setting named — not as a silent timeout.
+
+## 2m. Acceptance checklist (this feature)
+
+- [ ] `node tools/tv-wake.mjs <tv-ip> check` on an awake LG set prints its model and webOS version and
+      says whether the manager on :3000 answers — this is the fact every later step depends on.
+- [ ] `... sleep`, then the red LED, then `... on` **with nobody touching the remote**: the panel comes
+      back. If this fails, the answer is that wake-on-LAN is off on that firmware and the CMS button is
+      not built until that is settled.
+- [ ] A wake for an Android display says plainly that it cannot be done over the network, in the same
+      words in the CLI and (later) on the card — no silent failure.
+- [ ] The certificate is nowhere in the repo (`git status` clean after running the tool) and nowhere in
+      chat.
+- [x] SPEC written before code, and no CMS button shipped before the thing behind it exists.
