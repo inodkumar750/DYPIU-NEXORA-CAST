@@ -202,6 +202,9 @@ export function createFacultyCast(opts: CastOptions): FacultyCast {
   let relayInit: Uint8Array | null = null;
   /** Said once per cast, not once per retry, that this browser cannot do the server route. */
   let relayBlocked = false;
+  /** How many bytes this laptop has handed to the socket since the cast began. One end of every link
+   *  sample taken below; the other end is how much of it is still sitting there. */
+  let relaySent = 0;
   /**
    * How many bytes this laptop is allowed to leave waiting for the server.
    *
@@ -242,6 +245,7 @@ export function createFacultyCast(opts: CastOptions): FacultyCast {
     frame.set(header, 3);
     frame.set(bytes, 3 + header.length);
     ws.send(frame);
+    relaySent += frame.byteLength;
     return true;
   }
 
@@ -293,6 +297,108 @@ export function createFacultyCast(opts: CastOptions): FacultyCast {
     }
   }
 
+  /* --------------------------------------------------- how much wire there actually is
+     Everything above reacts to the queue on THIS laptop, and on a bad link the queue is the least
+     useful thing to look at: once the gate starts throwing blocks away the queue goes short again, so
+     the socket reports a healthy connection at the exact moment the connection has failed. That is why
+     a wall could sit four seconds behind all lesson and never be fixed by any of the queue logic — the
+     encoder kept being told the wire was fine, and the floor under it was a guess (900 kbit) rather
+     than a measurement.
+     One number cannot lie: how many bytes actually left this laptop per second. Measured here, once a
+     second, and used for the two decisions a short queue can never make on its own —
+       - how high the encoder may aim at all (relay.target), below the guessed floor when the wire is
+         genuinely thin, and
+       - how many pixels and how many frames are affordable in the first place (applyRelayCapture),
+         which is what the direct path's ladder already does for the displays it can reach. */
+  const LINK_SAMPLE_MS = 1_000;
+  /** One second must be a real second before a rate is believed. */
+  const LINK_MIN_SAMPLE_MS = 500;
+  /** Where the queue, the byte count and the clock stood at the start of the current sample. */
+  let linkSampleAt = 0;
+  let linkSampleSent = 0;
+  let linkSampleQueued = 0;
+  /** The measured carrying rate in bits per second (0 = nothing trustworthy seen yet). */
+  let linkBits = 0;
+  let linkTimer: number | null = null;
+  let linkNoticedAt = 0;
+  /** Which rung of the capture ladder is on the shared track (−1 = untouched, the teacher's own size). */
+  let captureRung = -1;
+  /* What each rung wants of the wire. Text on a wall is readable at 1024 pixels from the back row once
+     the letters stop smearing, and on a thin link stopping the smear is the whole battle: at 1920x30 a
+     slide change costs a burst of bits the wire simply does not have. Width only, never a height —
+     naming a height re-crops a 4:3 PowerPoint window (see shareVideo). */
+  const CAPTURE_RUNGS = [
+    { need: 1_200_000, fps: 30, width: 1920 },
+    { need: 700_000, fps: 15, width: 1280 },
+    { need: 0, fps: 10, width: 1024 },
+  ];
+
+  /** The biggest picture this measured link can pay for. */
+  function rungFor(bits: number): number {
+    for (let i = 0; i < CAPTURE_RUNGS.length; i += 1) if (bits >= CAPTURE_RUNGS[i].need) return i;
+    return CAPTURE_RUNGS.length - 1;
+  }
+
+  /** Put rung `rung` on the captured track (−1 = hand it back untouched). Cheap when nothing changed,
+   *  so the watch below may call it every second. */
+  async function applyRelayCapture(rung: number) {
+    if (rung === captureRung) return;
+    const track = stream?.getVideoTracks()[0] || null;
+    if (!track) return;
+    captureRung = rung;
+    const step = rung < 0 ? CAPTURE_RUNGS[0] : CAPTURE_RUNGS[rung];
+    try {
+      await track.applyConstraints({ frameRate: { max: step.fps }, width: { ideal: step.width } });
+    } catch { /* this browser will not re-tune a screen share: the picture stays as the teacher chose it */ }
+  }
+
+  const stopLink = () => {
+    if (linkTimer !== null) window.clearInterval(linkTimer);
+    linkTimer = null;
+  };
+
+  /** One sample of the wire: bytes accepted by the socket, and how much of them is still waiting. */
+  function measureLink() {
+    /* A display reached directly owns the picture's size and frame rate (applyQuality). Hand the track
+       back to it and leave the socket alone; that path measures its own capacity from its own stats. */
+    if (peers.some((p) => p.pc && p.phase === 'live')) {
+      if (captureRung >= 0) void applyRelayCapture(-1);
+      return;
+    }
+    if (finished || !relay || !ws || ws.readyState !== WebSocket.OPEN) return;
+    let queued = 0;
+    try {
+      queued = Math.max(0, Number(ws.bufferedAmount) || 0);
+    } catch {
+      return;
+    }
+    const now = Date.now();
+    const span = now - linkSampleAt;
+    const accepted = relaySent - linkSampleSent;
+    const left = accepted - (queued - linkSampleQueued); // what reached the server in this window
+    linkSampleAt = now;
+    linkSampleSent = relaySent;
+    linkSampleQueued = queued;
+    /* Nothing left, or a window too short to judge: keep the previous rate. A zero read as a
+       measurement would take the picture down to the floor on a laptop that merely paused. */
+    if (span < LINK_MIN_SAMPLE_MS || accepted <= 0) return;
+    const rate = Math.max(0, left) * 8 * (1000 / span);
+    /* Smoothed, because Wi-Fi hands over its bandwidth in bursts and one lucky second of an empty
+       socket is not a wide wire. */
+    linkBits = linkBits ? Math.round(linkBits * 0.6 + rate * 0.4) : Math.round(rate);
+    /* Four fifths of it: the signalling on this same socket and the road to the television have to eat
+       too, and a rate the encoder is only just allowed to reach is a rate that stays queued. */
+    relay.target(Math.round(linkBits * 0.8));
+    void applyRelayCapture(rungFor(linkBits));
+    if (linkBits < 500_000 && now - linkNoticedAt > 60_000) {
+      linkNoticedAt = now;
+      opts.onNotice?.(
+        `The network between this laptop and the classroom is carrying about ${Math.max(1, Math.round(linkBits / 1000))} kbit/s, so the wall is being sent smaller and slower on purpose: a smaller picture that arrives now rather than a sharp one that arrives several seconds late. Move closer to the access point, or close anything else using the internet, to get the sharp picture back.`,
+        'info',
+      );
+    }
+  }
+
   /** Point this display at the server route and make sure something is recording. Safe to call on
    *  every retry: the recorder is shared and starts only once. */
   function startRelayFor(p: Peer) {
@@ -320,6 +426,15 @@ export function createFacultyCast(opts: CastOptions): FacultyCast {
     }
     p.relaying = true;
     p.relayInitNeeded = true;
+    /* The link belongs to the socket, not to the recording, so this watch is started once and left
+       running: a restarted recorder must not get a fresh, optimistic idea of the wire every time the
+       gate opens, and the same wire is still there when the direct path takes the picture away. */
+    if (linkTimer === null) {
+      linkSampleAt = Date.now();
+      linkSampleSent = relaySent;
+      linkSampleQueued = 0;
+      linkTimer = window.setInterval(measureLink, LINK_SAMPLE_MS);
+    }
   }
 
   /** Begin the recording again, so that the next thing a display is handed is a container header and a
@@ -494,6 +609,7 @@ export function createFacultyCast(opts: CastOptions): FacultyCast {
     if (tick !== null) window.clearInterval(tick);
     tick = null;
     stopTune();
+    stopLink();
     peers.forEach(clearPeerRecovery);
   };
 

@@ -1078,6 +1078,12 @@
       function castSoundWait() {
         castVideo.muted = true;
         try { castVideo.play(); } catch (e) {}
+        /* Nothing has reached this player yet, so sound is not what is wrong and this line must not
+           cover the one that says so. A teacher who is told to press a key while the wall is black
+           goes looking for a sound setting instead of the picture, and a relay player that has been
+           given a header but no decodable frame is exactly that case. A key pressed anyway unlocks
+           the sound a moment later, so nothing is lost by waiting to mention it. */
+        if (relayMs && !relayFed) { castSay('Waiting for the first picture from the server...'); return; }
         castSay('Sound is on the TV side: press any key or click the remote once to let it play.');
       }
 
@@ -1226,9 +1232,27 @@
       var RELAY_STALL_MS = 4000;
       var RELAY_ASK_MS = 6000;
 
+      /* How long a freshly built player is allowed to take before the absence of any picture of its
+         own is treated as a failure and asked about. Used to be ignored completely: the check below
+         turned around and went home while relayFed was still false, so a wall left dark by a header or
+         a keyframe lost on the wire asked the laptop for nothing at all and sat there all lesson. It
+         takes no decoding to know this happened - either the TV's own parser accepted a block or it
+         never did - and the asking is what brings the picture back. */
+      var RELAY_FIRST_MS = 5000;
+
       function castRelayCatch() {
-        if (!castVideo || !relayMs || !relayFed) return;
+        if (!castVideo || !relayMs) return;
         var now = +new Date, t = -1;
+        if (!relayFed) {
+          /* relayPaintAt was stamped when this player was built, so the seconds it spends opening are
+             already inside the grace period rather than counted as a stall. */
+          if (relayPaintAt && now - relayPaintAt > RELAY_FIRST_MS && now - relayAskedAt > RELAY_ASK_MS) {
+            relayAskedAt = now;
+            castSend({ t: 'relay-need', sessionId: castSession });
+            castSay('No picture from the server yet: asking the laptop for a whole new one...');
+          }
+          return;
+        }
         try { t = Number(castVideo.currentTime) || 0; } catch (e) { return; }
         if (t !== relayLastTime) { relayLastTime = t; relayPaintAt = now; }
         else if (relayPaintAt && !castVideo.paused && now - relayPaintAt > RELAY_STALL_MS && now - relayAskedAt > RELAY_ASK_MS) {

@@ -20,6 +20,9 @@ export type RelaySegment = 'init' | 'chunk';
 export interface CastRelay {
   /** The container/codec the TV has to be able to play; also what the server is told in each frame. */
   readonly mime: string;
+  /** The wire outside this laptop was measured carrying this many bits a second. Aim the encoder at
+   *  that rather than at the ceiling, however short the queue in front of it looks. */
+  target(bits: number): void;
   /** Make the picture smaller at once: somewhere downstream said it cannot carry this one. */
   squeeze(): void;
   stop(): void;
@@ -76,6 +79,17 @@ const VIDEO_BITS = 2_400_000;
  *  Deliberately low: with the sender dropping blocks to stay in step, spending bits the link does not
  *  have buys nothing at all, so the encoder is allowed to go soft rather than hold the queue open. */
 const VIDEO_BITS_FLOOR = 900_000;
+/** The lowest the encoder may be taken when somebody has actually MEASURED the wire and found it
+ *  thinner than that floor.
+ *
+ *  VIDEO_BITS_FLOOR is a guess about a typical classroom uplink, made from the queue in front of this
+ *  socket. The queue cannot tell the difference between "the link is fine" and "the link is far too
+ *  thin, so the sender is throwing most of the picture away and the queue looks short because of it" —
+ *  and on the thin link that guess is what keeps a 900 kbit capture aimed at a 300 kbit wire, which is
+ *  not a soft picture but a queue, and a queue is what the room sees as delay. When the caller measures
+ *  the real carrying rate it may walk the encoder down to here; below this the slide stops being worth
+ *  sending at this size at all, so the capture is made smaller and slower instead (see facultyCast). */
+const LINK_FLOOR = 220_000;
 const AUDIO_BITS = 64_000;
 /**
  * A block every quarter second. Each block has to be written, uploaded, forwarded and appended
@@ -145,6 +159,10 @@ export function startCastRelay(
   let tunable = true;
   /** The bitrate the encoder is actually working at right now. */
   let bits = VIDEO_BITS;
+  /** Never aim above this. VIDEO_BITS until somebody measures the link and says otherwise (target()). */
+  let linkTarget = VIDEO_BITS;
+  /** The bottom of this file's own ladder, which is lower still when the measured link is that thin. */
+  const floorNow = () => Math.min(VIDEO_BITS_FLOOR, linkTarget);
   try {
     rec = new MR(source, { mimeType: mime, videoBitsPerSecond: VIDEO_BITS, audioBitsPerSecond: AUDIO_BITS });
   } catch {
@@ -222,12 +240,11 @@ export function startCastRelay(
          picture at the current rate, so there is no point negotiating it down a rung a second. */
       const worse = queued > lastQueued;
       lastQueued = queued;
+      const floor = floorNow();
       let want = bits;
       if (queued > BACKLOG_HIGH) {
         bad = worse ? bad + 1 : 0;
-        want = bad >= BAD_RUNS
-          ? VIDEO_BITS_FLOOR
-          : Math.max(VIDEO_BITS_FLOOR, Math.round(bits * 0.5));
+        want = bad >= BAD_RUNS ? floor : Math.max(floor, Math.round(bits * 0.5));
       } else if (queued < BACKLOG_LOW) {
         bad = 0;
         /* A short queue is normally the cue to climb back. Not while a squeeze is being held: the
@@ -235,6 +252,10 @@ export function startCastRelay(
            so climbing back would put the same picture back on a wire that just said it is full. */
         if (Date.now() >= holdUntil) want = Math.min(VIDEO_BITS, Math.round(bits * 1.2));
       }
+      /* A short queue is not proof that the wire can carry more — it is often proof that the sender
+         has given up and is dropping blocks. So the climb stops at whatever the measured link holds,
+         and the descent stops at whatever is still worth encoding. */
+      want = Math.max(LINK_FLOOR, Math.min(linkTarget, want));
       if (want === bits) return;
       bits = want;
       if (!retune()) giveUpTuning();
@@ -264,11 +285,34 @@ export function startCastRelay(
     if (stopped) return;
     holdUntil = Date.now() + SQUEEZE_HOLD_MS;
     bad = 0;
-    if (bits === VIDEO_BITS_FLOOR || !tunable) return;
-    bits = VIDEO_BITS_FLOOR;
+    const floor = floorNow();
+    if (bits <= floor || !tunable) return;
+    bits = floor;
     if (!retune()) giveUpTuning();
   }
-  handle = { mime, squeeze, stop };
+  /* The queue on this laptop is the only thing this file can look at, and it goes quiet in exactly the
+     situation that matters most: once the sender starts throwing blocks away, the queue is short again
+     and the socket looks healthy while the class watches last minute's slide. So the rate that was
+     actually measured leaving this machine is pushed in from outside, and this file obeys it. */
+  function target(bps: number) {
+    if (stopped) return;
+    const measured = Number(bps) || 0;
+    if (measured <= 0) return; // no trustworthy sample: keep aiming where we are
+    const want = Math.max(LINK_FLOOR, Math.min(VIDEO_BITS, Math.round(measured)));
+    if (want === linkTarget) return;
+    linkTarget = want;
+    bad = 0;
+    if (bits > want) {
+      /* Go down now rather than letting the queue grow first: on this route the queue is not a number
+         in a log, it is the delay the teacher counts. */
+      bits = want;
+      holdUntil = Date.now() + SQUEEZE_HOLD_MS;
+      if (!retune()) giveUpTuning();
+    }
+    /* Coming back up is left to the watch, one rung at a time, so a link that only looked wide for one
+       lucky second does not get a full-size picture thrown at it. */
+  }
+  handle = { mime, target, squeeze, stop };
 
   try {
     rec.start(TIMESLICE_MS);
