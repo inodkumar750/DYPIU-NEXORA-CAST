@@ -205,6 +205,9 @@ export function createFacultyCast(opts: CastOptions): FacultyCast {
   let relayInit: Uint8Array | null = null;
   /** Said once per cast, not once per retry, that this browser cannot do the server route. */
   let relayBlocked = false;
+  /** Set while waiting for another attempt at a recorder that failed to start (see retryRelay). */
+  let relayRetryTimer: number | null = null;
+  const RELAY_RETRY_MS = 1_500;
   /** How many bytes this laptop has handed to the socket since the cast began. One end of every link
    *  sample taken below; the other end is how much of it is still sitting there. */
   let relaySent = 0;
@@ -311,6 +314,29 @@ export function createFacultyCast(opts: CastOptions): FacultyCast {
   const LATE_RUNGS = 2;
   /** How far this file has already walked the capture down on its own account. */
   let encoderRung = 0;
+  /** When the wall was last pulled back by starting its recording again. */
+  let reliefAt = 0;
+  /** How often a wall may be rebuilt when the picture itself cannot be made any smaller.
+   *
+   *  Rebuilding throws away the backlog this laptop is sitting on, which is the only cure there is — but
+   *  on the television it rebuilds the whole player: a blink, and a moment of "waiting for the first
+   *  picture from the server" while the fresh header and keyframe arrive. Done every few seconds with
+   *  nothing else to show for it, that is worse than the delay it was meant to cure, so once the picture
+   *  is as small as it goes the rebuild becomes rare instead of constant. */
+  const RELIEF_MS = 30_000;
+
+  /** Throw away whatever this laptop is sitting on, unless doing so would only blink the wall.
+   *  Returns whether the recording was actually started again. */
+  function relieveRelay(now: number): boolean {
+    /* Not while the gate is deliberately holding picture back: a new recording would join the same full
+       queue and be dropped with the rest, and the gate starts the recording itself once it drains. */
+    if (relayGated) return false;
+    const stillSomethingToTrim = encoderRung < CAPTURE_RUNGS.length - 1 || captureRung < CAPTURE_RUNGS.length - 1;
+    if (!stillSomethingToTrim && now - reliefAt < RELIEF_MS) return false;
+    reliefAt = now;
+    restartRelay();
+    return true;
+  }
 
   function watchEncoderCadence() {
     const now = Date.now();
@@ -321,17 +347,13 @@ export function createFacultyCast(opts: CastOptions): FacultyCast {
     else if (lateRuns) lateRuns -= 1;
     if (lateRuns < LATE_RUNGS) return;
     lateRuns = 0;
-    /* Fewer pixels and fewer frames, which is the only thing that makes the encoder fast again. Not a
-       lower bitrate: the delay is not the size of the output, it is the cost of producing it. */
-    if (encoderRung < CAPTURE_RUNGS.length - 1) {
-      encoderRung += 1;
-      const rung = Math.max(rungFor(linkBits), encoderRung);
-      void applyRelayCapture(rung);
-      /* The picture the room is waiting for is already inside the recorder. Rebuilding it is what
-         throws that backlog away and puts the wall on this second instead of the last one. */
-      restartRelay();
-      opts.onNotice?.('This laptop could not draw the picture as fast as it was asked, so the wall has been made lighter and started again to bring it back in step.', 'info');
-    }
+    /* Fewer pixels and fewer frames, which is the only thing that makes the encoder fast again — not a
+       lower bitrate: the delay is not the size of the output, it is the cost of producing it. And the
+       picture the room is waiting for is already inside the recorder, so rebuilding it is what throws
+       that backlog away and puts the wall on this second instead of the last one. */
+    const smaller = stepDownCapture();
+    const rebuilt = relieveRelay(now);
+    if (smaller || rebuilt) opts.onNotice?.('This laptop could not draw the picture as fast as it was asked, so the wall has been made lighter and started again to bring it back in step.', 'info');
   }
 
   /* --------------------------------------------------- the number the teacher is actually counting
@@ -363,14 +385,9 @@ export function createFacultyCast(opts: CastOptions): FacultyCast {
        throws away whatever this laptop has been sitting on — which is also the new keyframe a wall
        that has fallen behind needs in order to start drawing again. */
     relay?.squeeze();
-    if (encoderRung < CAPTURE_RUNGS.length - 1) {
-      encoderRung += 1;
-      void applyRelayCapture(Math.max(rungFor(linkBits), encoderRung));
-    }
-    /* Not while the gate is deliberately holding picture back: a new recording would join the same
-       full queue and be dropped with the rest. The gate starts the recording itself once it drains. */
-    if (!relayGated) restartRelay();
-    opts.onNotice?.(`That wall was ${Math.round(age / 100) / 10} seconds behind this screen, so the picture has been made lighter and started again to pull it back in step.`, 'info');
+    const smaller = stepDownCapture();
+    const rebuilt = relieveRelay(now);
+    if (smaller || rebuilt) opts.onNotice?.(`That wall was ${Math.round(age / 100) / 10} seconds behind this screen, so the picture has been made lighter and started again to pull it back in step.`, 'info');
   }
 
   function onRelaySegment(kind: RelaySegment, bytes: Uint8Array) {
@@ -445,6 +462,29 @@ export function createFacultyCast(opts: CastOptions): FacultyCast {
     try {
       await track.applyConstraints({ frameRate: { max: step.fps }, width: { ideal: step.width } });
     } catch { /* this browser will not re-tune a screen share: the picture stays as the teacher chose it */ }
+  }
+
+  /** Take the picture one rung smaller, because something downstream said it is arriving late.
+   *  Says whether the size actually changed.
+   *
+   *  Monotonic on purpose. The rung is deliberately NOT given back when the recorder is restarted (see
+   *  stopRelay), so a wall that is still behind after the first attempt can be taken a rung further
+   *  down instead of being handed the same picture that just failed — which is what used to happen: the
+   *  restart wiped the ladder, so every later complaint re-asked for the first, largest rung and the
+   *  encoder was never retuned at all.
+   *
+   *  A measured link has the final say when it is thinner than the rung asked for; while nothing has
+   *  been measured yet the ladder is walked one step at a time, not jumped to the bottom. */
+  function stepDownCapture(): boolean {
+    const measured = linkBits > 0 ? rungFor(linkBits) : 0;
+    /* Where the picture stands now, by whichever account is further down: the judgement, the track that
+       is actually running, or the wire's own measurement. One rung below that, never above. */
+    const at = Math.max(encoderRung, captureRung >= 0 ? captureRung : 0, measured);
+    const want = Math.min(CAPTURE_RUNGS.length - 1, at + 1);
+    const changed = want !== captureRung;
+    encoderRung = want;
+    if (changed) void applyRelayCapture(want);
+    return changed;
   }
 
   const stopLink = () => {
@@ -547,10 +587,35 @@ export function createFacultyCast(opts: CastOptions): FacultyCast {
     if (!wanting.length) return;
     stopRelay(); // clears `relaying` on every peer and stops the current recorder
     wanting.forEach((p) => startRelayFor(p));
+    if (!relay) {
+      /* The new recorder did not start, so nothing is being recorded for these walls any more — and the
+         two things that would normally notice are both inside the recording: the queue watch is driven by
+         blocks coming out of it, and the peer's own recovery is not re-run once it is already LIVE. Left
+         like this the wall sits on "waiting for the first picture from the server" for the rest of the
+         lesson over one refused recorder start. So: keep these displays pointed at the server route, keep
+         their header flag set, and try again shortly. */
+      wanting.forEach((p) => { p.relaying = true; p.relayInitNeeded = true; });
+      if (!relayBlocked && relayRetryTimer === null) {
+        relayRetryTimer = window.setTimeout(retryRelay, RELAY_RETRY_MS);
+      }
+      return;
+    }
     /* The recording that just started carries its own header, and onRelaySegment hands it to every
        relaying display, so none of them needs the stored one. Leaving the flag set would hand the TV
        two headers in a row and make it rebuild its player twice — a visible blink for nothing. */
     wanting.forEach((p) => { p.relayInitNeeded = false; });
+  }
+
+  /** Another attempt at a recorder that refused to start (see restartRelay). */
+  function retryRelay() {
+    relayRetryTimer = null;
+    if (finished || relay || relayBlocked || !stream) return;
+    const wanting = peers.filter((p) => p.relaying);
+    if (!wanting.length) return;
+    wanting.forEach((p) => startRelayFor(p));
+    if (!relay && !relayBlocked && !finished && relayRetryTimer === null) {
+      relayRetryTimer = window.setTimeout(retryRelay, RELAY_RETRY_MS);
+    }
   }
 
   /** The direct path carried the picture, so this display no longer needs the server's copy. When
@@ -568,11 +633,17 @@ export function createFacultyCast(opts: CastOptions): FacultyCast {
     relay = null;
     relayMimeNow = '';
     relayInit = null;
-    /* A new lecture gets the full picture again and a fresh set of judgements: a laptop that was
-       struggling with last period's slides is not presumed guilty during this one. */
-    encoderRung = 0;
-    lateRuns = 0;
-    pipeLate = 0;
+    if (relayRetryTimer !== null) { window.clearTimeout(relayRetryTimer); relayRetryTimer = null; }
+    /* The judgements and the capture rung are NOT reset here.
+       This function runs on every restart of the recorder, and it used to clear them — which made the
+       cure defeat itself: the watch would decide the picture is too big, rebuild the recorder to give
+       the wall a fresh keyframe, and in doing so forget how small the picture had already been made, so
+       the next complaint asked for the largest rung again and the encoder was never retuned a second
+       time. The room stayed the same number of seconds behind all lesson and nothing the laptop noticed
+       could change it.
+       The rung also describes the shared captured track, which carries on being small after this
+       recorder stops; pretending otherwise would leave `captureRung` and reality disagreeing. A new
+       lecture gets its fresh judgements in closeMedia, where the screen itself is replaced. */
     for (const p of peers) {
       p.relaying = false;
       p.relayInitNeeded = false;
@@ -761,6 +832,22 @@ export function createFacultyCast(opts: CastOptions): FacultyCast {
     /* The server route goes with the peer connections it belongs to: the sessions it was feeding are
        being closed or rebuilt, and a recorder left running keeps encoding for nobody. */
     stopRelay();
+    /* THIS is where a lecture ends and a new one begins, so this is where the judgements are forgiven:
+       a laptop that struggled with last period's slides is not presumed guilty during this one. */
+    lateRuns = 0;
+    pipeLate = 0;
+    pipeFixAt = 0;
+    reliefAt = 0;
+    segAt = 0;
+    if (keepStream) {
+      /* Same screen, same track — and the track is still whatever size it was taken to, so the ladder
+         starts from where that track actually stands rather than from the top. */
+      encoderRung = Math.max(0, captureRung);
+    } else {
+      /* The teacher's next choice of window arrives at its own size, so both accounts start clean. */
+      encoderRung = 0;
+      captureRung = -1;
+    }
     if (stream && !keepStream) stream.getTracks().forEach((t) => t.stop());
     stream = null;
     for (const p of peers) {
