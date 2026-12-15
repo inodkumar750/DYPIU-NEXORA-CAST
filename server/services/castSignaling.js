@@ -607,6 +607,21 @@ async function authConnection(ws, url, req) {
       mediaPaths.set(sessionId, path);
       return;
     }
+    /* "This is the moment on the teacher's screen that I have just painted." The laptop stamps every
+       block with its own clock as it leaves; the display echoes back the stamp of the newest block it
+       actually appended, and the laptop subtracts the two readings of ITS OWN clock. The server is only
+       a postman for the number, and cannot compute it either: this is the one figure that covers the
+       whole road — the laptop's encoder, the upload, this process, and the wire down to that television —
+       instead of the part of it each machine can see in its own queue. */
+    if (msg.t === 'relay-echo' && ws.__castRole === 'receiver') {
+      const sessionId = String(msg.sessionId || '');
+      const m = sessionMembers.get(sessionId);
+      if (!m || m.screenId !== ws.__castScreen) return;
+      const stamp = Number(msg.stamp);
+      if (!Number.isFinite(stamp) || stamp <= 0 || stamp > 4e12) return;
+      send(facultySocketFor(m.facultyUserId, { sessionId }), { t: 'relay-echo', sessionId, stamp });
+      return;
+    }
     if (msg.t === 'webrtc-capable') {
       if (ws.__castRole !== 'receiver') return;
       await pool.query('UPDATE screens SET casting_report=? WHERE id=?', [

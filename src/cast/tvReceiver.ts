@@ -187,8 +187,11 @@ export function createTvReceiver(opts: ReceiverOptions): TvReceiver {
   let sb: SourceBuffer | null = null;
   /** Object URL ms is exposed as — revoked when the sink goes away, or the page leaks a blob. */
   let relayUrl = '';
-  /** Blocks waiting for the player to finish its current append (appends must not overlap). */
-  let pending: ArrayBuffer[] = [];
+  /** Blocks waiting for the player to finish its current append (appends must not overlap). Each
+   *  carries the laptop's stamp with it, so the one the player has just accepted can be reported back
+   *  as the moment this wall has reached — a shared "last stamp seen" variable would be wrong, because
+   *  several blocks sit in this queue at once. */
+  let pending: { s: number; b: ArrayBuffer }[] = [];
   /** True once the browser has accepted an append; cleared by its updateend event. */
   let appending = false;
   /** Changes every time a fresh sink is built, so a late updateend from the old one is ignored. */
@@ -205,6 +208,17 @@ export function createTvReceiver(opts: ReceiverOptions): TvReceiver {
   let relayUnsupportedSaid = false;
   /** Runs while the server route is on the wall, keeping the picture close to now. See catchUp(). */
   let catchTimer: number | null = null;
+  /** The laptop's own clock, written on every block as it leaves that machine, copied off the newest
+   *  block that has actually been appended here. Sent straight back as `relay-echo`: the laptop
+   *  subtracts the two readings of ITS clock, so this display's clock — often minutes out on a box
+   *  that was unplugged for a summer — never enters the calculation. */
+  let relayStamp = 0;
+  /** The moment appended, and the moment the player finished accepting it. */
+  let appendingStamp = 0;
+  let paintedStamp = 0;
+  /** When this display last told the laptop how far behind it is; once a second is plenty. */
+  let echoAt = 0;
+  const ECHO_MS = 1000;
 
   /** First byte of a relayed frame; must match MEDIA_FRAME in server/services/castSignaling.js. */
   const RELAY_MAGIC = 0xc5;
@@ -215,6 +229,15 @@ export function createTvReceiver(opts: ReceiverOptions): TvReceiver {
    *  margins in catchUp() the gap is normally closed long before this, so what survives to here is
    *  genuinely unplayable in time and goes in the bin. */
   const RELAY_MAX_PENDING = 10;
+  /** When a queue is shed, this much of the newest picture is kept rather than nothing — a few blocks
+   *  is all it takes for the fresh keyframe to have somewhere to continue from. */
+  const RELAY_KEEP = 4;
+  /** How often this TV may ask the laptop for a whole new picture. The ask makes the laptop start a
+   *  fresh recording, which costs it CPU, so a queue that is still deep a second later asks again —
+   *  not four times a second. */
+  const RELAY_ASK_MS = 1000;
+  /** When the ask was last sent. */
+  let relayNeedAt = 0;
 
   /** Is the class looking at a picture that came through the server right now? */
   const relayFeeding = () => Boolean(ms) && relayFed;
@@ -267,6 +290,10 @@ export function createTvReceiver(opts: ReceiverOptions): TvReceiver {
     pending = [];
     appending = false;
     relayFed = false;
+    /* This player is gone, so the moment it reached says nothing about the wall any more. Reported on,
+       a stale stamp would be read as a huge delay and the laptop would trim a picture that is fine. */
+    paintedStamp = 0;
+    appendingStamp = 0;
     sb = null;
     relayMime = '';
     if (ms) {
@@ -349,6 +376,9 @@ export function createTvReceiver(opts: ReceiverOptions): TvReceiver {
       sb.onupdateend = () => {
         if (gen !== relayGen) return;
         appending = false;
+        /* Everything up to this block is inside the player now, so this is the newest moment the wall
+           is certain to reach — the number the laptop measures its own delay by. */
+        paintedStamp = appendingStamp;
         pumpRelay();
       };
       sb.onerror = () => {
@@ -359,7 +389,7 @@ export function createTvReceiver(opts: ReceiverOptions): TvReceiver {
     };
     if (source.readyState === 'open') ready();
     else source.addEventListener('sourceopen', ready, { once: true });
-    pending.push(first);
+    pending.push({ s: relayStamp, b: first });
     if (video) {
       video.src = relayUrl;
       video.muted = !soundOn;
@@ -375,8 +405,9 @@ export function createTvReceiver(opts: ReceiverOptions): TvReceiver {
     const block = pending.shift();
     if (!block) return;
     appending = true;
+    appendingStamp = block.s;
     try {
-      sb.appendBuffer(block);
+      sb.appendBuffer(block.b);
     } catch {
       /* buffer full or closed mid-append: drop this block, the next one is a second later */
       appending = false;
@@ -412,7 +443,18 @@ export function createTvReceiver(opts: ReceiverOptions): TvReceiver {
    * follow than a slide that is four seconds stale.
    */
   function catchUp() {
-    if (!video || !ms || !relayFed) return;
+    if (!ms) return;
+    /* Once a second, tell the laptop how far into the lesson this wall has actually got. It is the one
+       number that covers the whole journey — the laptop's encoder queue, its uplink, the server, and
+       this TV's own buffer — every part of which looks empty from the laptop alone, and all of which
+       together are what a teacher counts as the delay. Nothing is sent until a block really arrived
+       with a moment attached, so an old laptop that stamps nothing is never read as instant. Sent
+       before the checks below: a wall that has stopped moving is exactly the one worth reporting. */
+    if (paintedStamp && Date.now() - echoAt >= ECHO_MS) {
+      echoAt = Date.now();
+      send({ t: 'relay-echo', sessionId: state.sessionId, stamp: paintedStamp });
+    }
+    if (!video || !relayFed) return;
     let behind = 0;
     try {
       const b = video.buffered;
@@ -490,16 +532,29 @@ export function createTvReceiver(opts: ReceiverOptions): TvReceiver {
     if (!body.byteLength) return;
     if (hdr.k === 'init') {
       relayUnsupportedSaid = false;
+      relayStamp = Number(hdr.t) || 0;
       openRelaySink(String(hdr.m || ''), body);
       return;
     }
     if (!ms || !relayMime) return; // no player open: wait for the next header rather than guess one
+    relayStamp = Number(hdr.t) || relayStamp;
     /* The queue is already two and a half seconds deep, so this block would be shown two and a half
-       seconds after the teacher did it. It is dropped rather than queued — the alternative is banking
-       delay, which is the complaint all over again. A dropped block costs the TV one grey frame until
-       the next keyframe, which is far cheaper than a wall that lags. */
-    if (pending.length >= RELAY_MAX_PENDING) return;
-    pending.push(body);
+       seconds after the teacher did it. Something has to go — the alternative is banking delay, which
+       is the complaint all over again. What used to go was THIS block, the newest one on the wire, and
+       that is the one wrong choice: everything in front of it is already on its way to the screen, so
+       the wall went on showing seconds-old picture while the only block that could have caught it up
+       was thrown away, and a wall that drops its own cure stays behind. Now the OLDEST go and the
+       newest stay, which is what the laptop is trying to deliver: now, at the cost of a few frames. */
+    if (pending.length >= RELAY_MAX_PENDING) {
+      pending = pending.slice(-RELAY_KEEP);
+      /* The blocks just binned were needed to decode the ones kept, so a whole new picture is asked
+         for. The laptop answers with a fresh recording, which starts at a keyframe. */
+      if (Date.now() - relayNeedAt >= RELAY_ASK_MS) {
+        relayNeedAt = Date.now();
+        send({ t: 'relay-need', sessionId: state.sessionId });
+      }
+    }
+    pending.push({ s: relayStamp, b: body });
     pumpRelay();
   }
 

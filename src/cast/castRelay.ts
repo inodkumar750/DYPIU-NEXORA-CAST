@@ -96,8 +96,12 @@ const AUDIO_BITS = 64_000;
  * before the TV can show it, so a one-second block alone adds half a second on average to every
  * slide change — the "I clicked and the TV showed it a second later" complaint. Four blocks a
  * second is nothing for the server and cuts that wait to about 125 ms.
+ *
+ * Exported because the caller counts blocks to work out whether the encoder is keeping up with the
+ * lesson: a block is only worth 250 ms of the teacher's screen if that is really how often one
+ * appears, and every block that arrives later than that is the recorder falling behind.
  */
-const TIMESLICE_MS = 250;
+export const TIMESLICE_MS = 250;
 /** How often the congestion watch looks at the socket, and the backlog that means "this uplink is
  *  carrying less than we are pushing into it".
  *

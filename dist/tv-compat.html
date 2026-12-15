@@ -967,12 +967,21 @@
       var CAST_PING_MS = 12000, CAST_FAST_TRIES = 5, CAST_FAST_MS = 7000, CAST_SLOW_MS = 15000, CAST_GIVE_UP_MS = 240000;
       var castSoundOn = true;      // the presenter's sound switch, kept so a rebuilt player obeys it
       /* The server-routed picture, and which route really put pixels on the panel. */
-      var RELAY_MAGIC = 0xC5, RELAY_MAX_PENDING = 12;
+      var RELAY_MAGIC = 0xC5, RELAY_MAX_PENDING = 12, RELAY_KEEP = 4;
       var relayMs = null, relaySb = null, relayUrl = '', relayMime = '', relayPending = [];
       var relayAppending = false, relayFed = false, relaySaid = false, relayCatchTimer = null, relayGen = 0;
       /* The catch-up clocks: when the picture last moved, when it last jumped forward, and when this
          TV last asked for a fresh start. See castRelayCatch. */
       var relayPaintAt = 0, relayJumpAt = 0, relayAskedAt = 0, relayLastTime = -1;
+      /* The laptop's own clock, written on the newest block this TV has painted, and sent straight back.
+         The laptop subtracts the two readings of ITS clock and so knows, for the first time, how far
+         behind the wall it actually is - this television's clock is never involved, so a box whose time
+         is minutes out still gives an honest answer. See relay-echo. */
+      var relayStamp = 0, relayEchoAt = 0, RELAY_ECHO_MS = 1000;
+      /* The stamp on the block this TV has actually finished handing to its own decoder (as opposed to
+         the newest one that merely arrived), so the number the laptop gets back is the picture on the
+         wall and not the one still waiting in this queue. */
+      var relayPaintedStamp = 0, relayAppendingStamp = 0;
       var castDirectDrawn = false; // a direct frame is on the panel, so the server's copy of it is not wanted
 
       function castCapable() {
@@ -1108,6 +1117,10 @@
         relayPending = [];
         relayAppending = false;
         relayFed = false;
+        /* The player is gone, so the moment it reached means nothing any more. Left in place, the next
+           lecture would be told this wall is still standing at the old lesson's time. */
+        relayPaintedStamp = 0;
+        relayAppendingStamp = 0;
         relaySb = null;
         relayMime = '';
         if (relayCatchTimer) { clearInterval(relayCatchTimer); relayCatchTimer = null; }
@@ -1159,7 +1172,7 @@
           castRelaySay('This TV could not open a player for the server-routed picture.');
           return false;
         }
-        relayPending.push(first);
+        relayPending.push({ s: relayStamp, b: first });
         var ready = function () {
           if (gen !== relayGen || !relayMs) return;
           try { relaySb = relayMs.addSourceBuffer(mime || 'video/webm'); } catch (e) { relaySb = null; }
@@ -1169,6 +1182,10 @@
             if (gen !== relayGen) return;
             relayAppending = false;
             relayFed = true; // a block the TV's own parser accepted
+            /* Everything up to this block is now inside the TV's own decoder queue, so this is the
+               newest moment the wall is guaranteed to reach. The laptop turns it into the delay the
+               teacher is told about, and pulls the picture back when that number gets big. */
+            relayPaintedStamp = relayAppendingStamp;
             castRelayPump();
           };
           relaySb.onerror = function () { if (gen !== relayGen) return; relayAppending = false; };
@@ -1201,7 +1218,10 @@
         var block = relayPending.shift();
         if (!block) return;
         relayAppending = true;
-        try { relaySb.appendBuffer(block); }
+        /* Carried with the block, not read from a shared variable: several blocks are in this queue at
+           once, and the one whose append has just finished is the one the wall is now showing. */
+        relayAppendingStamp = block.s || 0;
+        try { relaySb.appendBuffer(block.b); }
         catch (e) { relayAppending = false; } // buffer full or closed mid-append; the next block is a second later
       }
 
@@ -1243,6 +1263,15 @@
       function castRelayCatch() {
         if (!castVideo || !relayMs) return;
         var now = +new Date, t = -1;
+        /* Tell the laptop how far into the lesson this wall has actually got, once a second. It is the
+           only number that covers the whole journey — the laptop's own encoder queue, the uplink, the
+           server, this TV's queue — every one of which looks empty from where the laptop sits, and all
+           of which together are what the teacher counts as the delay. Only sent when a block really
+           arrived with a moment attached, so an old laptop that stamps nothing is never read as instant. */
+        if (relayPaintedStamp && now - relayEchoAt >= RELAY_ECHO_MS) {
+          relayEchoAt = now;
+          castSend({ t: 'relay-echo', sessionId: castSession, stamp: relayPaintedStamp });
+        }
         if (!relayFed) {
           /* relayPaintAt was stamped when this player was built, so the seconds it spends opening are
              already inside the grace period rather than counted as a stall. */
@@ -1324,12 +1353,25 @@
         if (castDirectDrawn) return; // the laptop keeps copying for a moment after a direct picture starts
         var body = data.slice(3 + hlen);
         if (!body || !body.byteLength) return;
-        if (hdr.k === 'init') { relaySaid = false; castRelayOpen(String(hdr.m || ''), body); return; }
+        if (hdr.k === 'init') { relaySaid = false; relayStamp = Number(hdr.t) || 0; castRelayOpen(String(hdr.m || ''), body); return; }
         if (!relayMs || !relayMime) return; // no player open: wait for a header rather than guess one
-        /* Video two seconds old is worse for a classroom than one grey frame, so a deep queue drops
-           instead of banking delay — the same rule the server and the React player follow. */
-        if (relayPending.length >= RELAY_MAX_PENDING) return;
-        relayPending.push(body);
+        relayStamp = Number(hdr.t) || relayStamp;
+        /* Video two seconds old is worse for a classroom than one grey frame, so a deep queue throws
+           something away rather than banking the delay — the same rule the server and the React player
+           follow. What it used to throw away was the NEWEST block, which is the one wrong choice: the
+           blocks in front of it are already being played, so the wall kept showing seconds-old picture
+           while the only frame that could have brought it up to date went in the bin, and a television
+           that is behind and dropping its own cure stays behind. Now the OLDEST go, the newest stay, and
+           the wall is asked to start from a fresh keyframe so the gap does not show as a smear. */
+        if (relayPending.length >= RELAY_MAX_PENDING) {
+          relayPending = relayPending.slice(-RELAY_KEEP);
+          var n = +new Date;
+          if (n - relayAskedAt > RELAY_ASK_MS) {
+            relayAskedAt = n;
+            castSend({ t: 'relay-need', sessionId: castSession });
+          }
+        }
+        relayPending.push({ s: relayStamp, b: body });
         castRelayPump();
       }
 

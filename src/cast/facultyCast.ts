@@ -146,6 +146,9 @@ interface Peer {
   /** Set when the server says it has the picture for this display and nowhere to put it: the TV's own
    *  player is not on the server, so waiting is pointless and the teacher needs to go turn it on. */
   displayMissing: boolean;
+  /** How far behind this screen that wall really is, in milliseconds, as measured by the display's own
+   *  report of what it has just painted (0 = it has not reported yet). See `relay-echo`. */
+  pipeAge: number;
   phase: TargetPhase;
   detail: string;
   /* Recovery state lives per display: one TV rebooting must not drag the projector's healthy
@@ -231,11 +234,20 @@ export function createFacultyCast(opts: CastOptions): FacultyCast {
   /** The "the network cannot carry this" notice is said once in a while, not once per stall. */
   let relayGateNoticedAt = 0;
 
+  /** When the block now being handed to the socket left the encoder, on THIS laptop's clock.
+   *  Carried in every header so the display can send it back untouched — see pipeAge(). */
+  let relayStamp = 0;
+
   /** [0xC5][header length, 2 bytes][header JSON][video bytes] — what castSignaling forwards verbatim. */
   function sendRelay(sessionId: string, kind: RelaySegment, bytes: Uint8Array): boolean {
     if (!ws || ws.readyState !== WebSocket.OPEN || !relayMimeNow) return false;
+    /* `t` is this laptop's own clock at the moment the block was made. The television echoes it back on
+       its next look, and the difference is measured with two readings of one clock, so a laptop and a
+       TV whose clocks disagree by nine minutes still get an honest delay figure. */
     const header = new TextEncoder().encode(
-      JSON.stringify(kind === 'init' ? { s: sessionId, k: 'init', m: relayMimeNow } : { s: sessionId, k: 'chunk' })
+      JSON.stringify(kind === 'init'
+        ? { s: sessionId, k: 'init', m: relayMimeNow, t: relayStamp }
+        : { s: sessionId, k: 'chunk', t: relayStamp })
     );
     if (header.length > 0xffff || bytes.byteLength + header.length + 3 > 1_900_000) return false;
     const frame = new Uint8Array(3 + header.length + bytes.byteLength);
@@ -280,11 +292,94 @@ export function createFacultyCast(opts: CastOptions): FacultyCast {
     return false;
   }
 
+  /* --------------------------------------------------- whether the encoder itself is keeping up
+     Every other control on this route looks at bytes. None of them can see the one place a lecture
+     really falls behind on an ordinary laptop: inside the recorder. Encoding 1920x1080 thirty times a
+     second is more than a small CPU can do while it is also running PowerPoint and a browser, and when
+     it cannot, MediaRecorder does not complain — it simply takes longer and longer to hand over each
+     quarter-second block, so the blocks still arrive in order, still in time for each other, and the
+     picture they carry gets further and further behind the teacher's actual screen. Nothing on the
+     socket shows it: the queue is short, because the blocks are small and are going out as fast as
+     they are made. The room just watches something that happened ten seconds ago.
+     The recorder's own cadence is the only witness. Ask it for a block every 250 ms, and if the blocks
+     are arriving a second apart while the wire is not being throttled, the delay is being manufactured
+     here, and the only cure is to ask for less picture to encode. */
+  let segAt = 0;
+  /** Consecutive late blocks. One late block is a garbage-collection pause; three is a state. */
+  let lateRuns = 0;
+  const LATE_MS = 700; // 250 ms asked for, twice over, and still nothing
+  const LATE_RUNGS = 2;
+  /** How far this file has already walked the capture down on its own account. */
+  let encoderRung = 0;
+
+  function watchEncoderCadence() {
+    const now = Date.now();
+    const gap = segAt ? now - segAt : 0;
+    segAt = now;
+    if (relayGated) { lateRuns = 0; return; } // the wire is already being held back, not the encoder
+    if (gap > LATE_MS) lateRuns += 1;
+    else if (lateRuns) lateRuns -= 1;
+    if (lateRuns < LATE_RUNGS) return;
+    lateRuns = 0;
+    /* Fewer pixels and fewer frames, which is the only thing that makes the encoder fast again. Not a
+       lower bitrate: the delay is not the size of the output, it is the cost of producing it. */
+    if (encoderRung < CAPTURE_RUNGS.length - 1) {
+      encoderRung += 1;
+      const rung = Math.max(rungFor(linkBits), encoderRung);
+      void applyRelayCapture(rung);
+      /* The picture the room is waiting for is already inside the recorder. Rebuilding it is what
+         throws that backlog away and puts the wall on this second instead of the last one. */
+      restartRelay();
+      opts.onNotice?.('This laptop could not draw the picture as fast as it was asked, so the wall has been made lighter and started again to bring it back in step.', 'info');
+    }
+  }
+
+  /* --------------------------------------------------- the number the teacher is actually counting
+     Everything above looks at what this laptop can see: its own socket queue, and the rate it measured
+     on its own way out. None of that can see the rest of the way to the wall — the server's own buffer,
+     the wire down to that particular television, or the recorder's internal backlog. So the wall is
+     asked the only question that matters: "the picture you are showing — when did it leave the
+     teacher's screen?" The display echoes back the stamp carried by the newest block it painted, and
+     the difference is taken from two readings of THIS laptop's clock. A television whose clock is nine
+     minutes wrong still gives an honest answer, because its clock is never used. */
+  let pipeLate = 0;
+  let pipeFixAt = 0;
+  /** Past this the room is watching the recent past instead of the lesson. */
+  const PIPE_TRIM_MS = 2000;
+  /** How often one wall is allowed to be pulled back and started again. */
+  const PIPE_FIX_MS = 12_000;
+
+  function watchPipeAge(p: Peer, age: number) {
+    p.pipeAge = age;
+    if (age < PIPE_TRIM_MS) { if (pipeLate) pipeLate -= 1; return; }
+    pipeLate += 1;
+    if (pipeLate < 2) return; // one late report can be a momentary stall on the way to the TV
+    const now = Date.now();
+    if (now < pipeFixAt) return;
+    pipeFixAt = now + PIPE_FIX_MS;
+    pipeLate = 0;
+    /* Both possible causes at once, because from here they look identical and the two cures do not
+       fight each other: the squeeze puts less on the wire to that television, and a fresh recording
+       throws away whatever this laptop has been sitting on — which is also the new keyframe a wall
+       that has fallen behind needs in order to start drawing again. */
+    relay?.squeeze();
+    if (encoderRung < CAPTURE_RUNGS.length - 1) {
+      encoderRung += 1;
+      void applyRelayCapture(Math.max(rungFor(linkBits), encoderRung));
+    }
+    /* Not while the gate is deliberately holding picture back: a new recording would join the same
+       full queue and be dropped with the rest. The gate starts the recording itself once it drains. */
+    if (!relayGated) restartRelay();
+    opts.onNotice?.(`That wall was ${Math.round(age / 100) / 10} seconds behind this screen, so the picture has been made lighter and started again to pull it back in step.`, 'info');
+  }
+
   function onRelaySegment(kind: RelaySegment, bytes: Uint8Array) {
     if (kind === 'init') relayInit = bytes;
     /* The header is tiny and the television is useless without it, so it always goes through; only
        video is subject to the queue. */
     if (kind === 'chunk' && relayGate()) return;
+    relayStamp = Date.now();
+    watchEncoderCadence();
     for (const p of peers) {
       if (!p.relaying || !p.sessionId) continue;
       /* A display that lost its player has to be handed the header before anything else, or its
@@ -464,6 +559,7 @@ export function createFacultyCast(opts: CastOptions): FacultyCast {
     if (!p.relaying) return;
     p.relaying = false;
     p.relayInitNeeded = false;
+    p.pipeAge = 0; // the direct picture has no server delay to report
     if (!peers.some((x) => x.relaying)) stopRelay();
   }
 
@@ -472,9 +568,15 @@ export function createFacultyCast(opts: CastOptions): FacultyCast {
     relay = null;
     relayMimeNow = '';
     relayInit = null;
+    /* A new lecture gets the full picture again and a fresh set of judgements: a laptop that was
+       struggling with last period's slides is not presumed guilty during this one. */
+    encoderRung = 0;
+    lateRuns = 0;
+    pipeLate = 0;
     for (const p of peers) {
       p.relaying = false;
       p.relayInitNeeded = false;
+      p.pipeAge = 0;
     }
   }
 
@@ -691,8 +793,16 @@ export function createFacultyCast(opts: CastOptions): FacultyCast {
     /* The teacher is entitled to know which way the picture is travelling: the server route works,
        but it adds about a second, and if the server goes away the room loses the lesson. */
     const routed = peers.filter((p) => p.relaying);
+    /* Not "about a second", which is what this sentence used to claim about a route nobody was
+       measuring: the teacher could see ten seconds on the wall and was told a second, so he had no way
+       to tell a broken lesson from a normal one. The display itself reports what it is showing, so the
+       number here is the delay in the room. */
+    const ages = routed.map((p) => p.pipeAge).filter((a) => a > 0);
+    const worst = ages.length ? Math.max(...ages) : 0;
     const route = routed.length
-      ? ` Relaying through the server${routed.length < peers.length ? ` for ${routed.map((p) => p.name).join(', ')}` : ''} — the classroom is on a different network, so the picture goes via the server (about a second delay).`
+      ? ` Via the server${routed.length < peers.length ? ` for ${routed.map((p) => p.name).join(', ')}` : ''} — the classroom is on a different network.${
+          worst ? ` The wall is ${(Math.round(worst / 100) / 10).toFixed(1)} s behind this screen${worst > 1200 ? ' and is being trimmed back.' : '.'}` : ' Measuring the delay to the wall…'
+        }`
       : '';
     if (live.length === peers.length) {
       emit({
@@ -1021,6 +1131,17 @@ export function createFacultyCast(opts: CastOptions): FacultyCast {
            the picture is queuing up as delay rather than arriving. Smaller and faster beats sharper
            and late — a slide that shows up a second after it is clicked is what a class needs. */
         if (msg.t === 'relay-slow') relay?.squeeze();
+        /* The wall's own report of how late it is: the stamp of the newest block it has painted, which
+           this laptop put on that block as it left. Measured here, on this laptop's clock, twice — so it
+           needs no clock agreement between the two machines, and it is the first number that covers the
+           whole journey rather than the part of it this laptop can see. */
+        if (msg.t === 'relay-echo') {
+          const stamp = Number(msg.stamp) || 0;
+          const age = stamp > 0 ? Date.now() - stamp : -1;
+          /* Negative means a display with a faster clock or a stale stamp; over two minutes means the
+             same. Either way the figure is meaningless and must not be used to steer anything. */
+          if (age >= 0 && age < 120_000) { watchPipeAge(p, age); aggregate(); }
+        }
         /* The server has this display's picture in hand and nowhere to put it: the TV's own player is
            not on the server. Without this the teacher sits in front of "Waiting for the classroom
            display to answer…" for a whole lesson while the actual problem is a television sitting on
@@ -1425,6 +1546,7 @@ export function createFacultyCast(opts: CastOptions): FacultyCast {
         relaying: false,
         relayInitNeeded: false,
         displayMissing: false,
+        pipeAge: 0,
         mediaVia: '',
         phase: 'connecting' as TargetPhase,
         detail: 'starting',
@@ -1534,6 +1656,7 @@ export function createFacultyCast(opts: CastOptions): FacultyCast {
         relaying: false,
         relayInitNeeded: false,
         displayMissing: false,
+        pipeAge: 0,
         mediaVia: '',
         phase: 'connecting' as TargetPhase,
         detail: 'reconnecting',
