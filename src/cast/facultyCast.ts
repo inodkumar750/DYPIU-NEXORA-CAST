@@ -129,6 +129,9 @@ interface Peer {
   /** Fires a few seconds after an offer goes out: if the display has not confirmed the picture by
    *  then, this display gets another fresh path instead of the laptop showing "ON AIR" alone. */
   confirmTimer: number | null;
+  /** The shorter clock beside the confirmation one: it puts the picture on the server route while the
+   *  direct path is still trying, instead of waiting for it to admit defeat. See armConfirm. */
+  earlyRelayTimer: number | null;
   /** True once the far end closed this session (the display stopped it, or the server gave up). */
   sessionClosed: boolean;
   /** True while this display is being fed through the server (castRelay): either the server is
@@ -287,6 +290,8 @@ export function createFacultyCast(opts: CastOptions): FacultyCast {
     p.recoverySince = 0;
     if (p.confirmTimer !== null) window.clearTimeout(p.confirmTimer);
     p.confirmTimer = null;
+    if (p.earlyRelayTimer !== null) window.clearTimeout(p.earlyRelayTimer);
+    p.earlyRelayTimer = null;
   };
 
   /* ------------------------------------------------------------------ adaptive quality
@@ -629,8 +634,32 @@ export function createFacultyCast(opts: CastOptions): FacultyCast {
    */
   const CONFIRM_MS = 12_000;
   const NO_LIVE_TRIES = 3;
+  /* The class should not have to wait twelve seconds for a picture. Twelve seconds is the right
+     length of patience for deciding that a display is switched off, and the wrong length for deciding
+     that the direct path is merely slow: a router that drops the display's packets quietly leaves the
+     peer connection sitting in 'connecting' with nothing to report, and the teacher stands in front of
+     a blank wall watching a laptop that says ON AIR. So a second, much shorter clock runs beside the
+     confirmation one. At EARLY_RELAY_MS the picture is put on the server route as well, while the
+     direct attempt carries on underneath - the display still prefers a direct picture and says so, and
+     then the laptop stops recording its own screen. Starting the recorder early costs a little of the
+     laptop's CPU on a cast that would have gone direct anyway; it saves ten seconds of blank wall on
+     every cast that would not. */
+  const EARLY_RELAY_MS = 3_500;
+  function armEarlyRelay(p: Peer) {
+    if (p.earlyRelayTimer !== null) window.clearTimeout(p.earlyRelayTimer);
+    p.earlyRelayTimer = window.setTimeout(() => {
+      p.earlyRelayTimer = null;
+      if (finished || p.wentLive || p.sessionClosed || p.relaying || !stream) return;
+      /* A path that is already carrying frames needs nothing; everything else gets the server route
+         now, because at three and a half seconds the useful question is not why the direct path is
+         late but whether the class can see the slide. */
+      if (p.pc && p.pc.connectionState === 'connected') return;
+      startRelayFor(p);
+    }, EARLY_RELAY_MS);
+  }
   function armConfirm(p: Peer) {
     if (p.confirmTimer !== null) window.clearTimeout(p.confirmTimer);
+    armEarlyRelay(p);
     p.confirmTimer = window.setTimeout(() => {
       p.confirmTimer = null;
       if (finished || p.wentLive || p.sessionClosed || !stream) return;
@@ -1181,6 +1210,7 @@ export function createFacultyCast(opts: CastOptions): FacultyCast {
         wentLive: false,
         noLiveTries: 0,
         confirmTimer: null,
+        earlyRelayTimer: null,
         sessionClosed: false,
         relaying: false,
         relayInitNeeded: false,
@@ -1289,6 +1319,7 @@ export function createFacultyCast(opts: CastOptions): FacultyCast {
         wentLive: false,
         noLiveTries: 0,
         confirmTimer: null,
+        earlyRelayTimer: null,
         sessionClosed: false,
         relaying: false,
         relayInitNeeded: false,

@@ -82,14 +82,20 @@ const TIMESLICE_MS = 250;
  *  second, 1.5 Mbyte sitting in the socket is already a third of a second of picture per sample, and
  *  the queue could grow for six seconds before the encoder was even asked to slow down. By then the
  *  class is watching last week. A quarter-megabyte queue is about half a second of picture, which is
- *  the most this route is allowed to be behind, and it is looked at once a second. */
-const WATCH_MS = 1_000;
+ *  the most this route is allowed to be behind. How often it is looked at is explained at WATCH_MS. */
+/* Looked at more often than once a second: the queue on an uplink too thin for the capture does not
+   fill politely, it fills in a fraction of a second, and every second the encoder keeps pushing at
+   full size is another second of picture stacked up in front of the television. That stack is the lag
+   the teacher sees, not the drop in sharpness he would rather have had instead. */
+const WATCH_MS = 700;
 const BACKLOG_HIGH = 250_000;
 const BACKLOG_LOW = 50_000;
 /** How many bad samples in a row before the encoder is walked straight to the floor instead of one
  *  rung at a time. A campus uplink that is losing to a 3.6 Mbit screen capture does not recover in
  *  gentle steps; cutting the loss quickly is what keeps the wall live. */
-const BAD_RUNS = 3;
+/* Two, not three. Three samples was nearly three seconds of the encoder going on throwing picture at
+   a full stop, and the wall pays for all of it as delay. */
+const BAD_RUNS = 2;
 
 /**
  * Records `stream` and hands each block to `onSegment`. The very first block is reported as 'init'

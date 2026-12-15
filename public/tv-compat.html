@@ -197,11 +197,18 @@
     #identName { font-size: 54px; font-weight: bold; }
     #identId { font-size: 30px; margin-top: 14px; color: #FFFFFF; }
     /* A live lecture is drawn over the signage, never inside it: the schedule keeps running underneath
-       and comes straight back on its own the moment the class ends. */
+       and comes straight back on its own the moment the class ends.
+       It is pinned to the whole screen rather than to the stage on purpose. The stage stops short of
+       the schedule strip along the bottom, and a lecture squeezed into that shorter box is a picture
+       in a tall space - which is exactly what widens the black bars down the left and right of the
+       television. Pinned to the screen, the lecture uses every pixel and the strip is put back when
+       the class ends. The banner and the room-name overlay carry higher numbers, so a teacher is
+       still told what the cast said and which room this is. */
     #castLayer {
-      position: absolute; left: 0; top: 0; right: 0; bottom: 0; z-index: 35; display: none;
+      position: fixed; left: 0; top: 0; right: 0; bottom: 0; z-index: 35; display: none;
       background: #000000;
     }
+    /* object-fit is set by castFit() from the actual shape of the incoming picture. */
     #castVideo { width: 100%; height: 100%; object-fit: contain; background: #000000; }
     #castNote {
       position: absolute; left: 0; right: 0; bottom: 0; display: none; padding: 14px 22px;
@@ -992,8 +999,12 @@
 
       /* The direct path has its own jitter buffer and throws old frames away; the server route has
          nothing, so the player would happily sit half a dozen blocks behind the laptop and the class
-         would watch last minute's slide. Hurry at a third of a second behind, and cut back to the
-         newest frame when a stall put it more than a second and a half back. */
+         would watch last minute's slide. The teacher's complaint is not a soft picture, it is the gap
+         between his click and the wall changing, so the allowance is kept tight: hurry at a third of a
+         second behind, and cut straight to the newest frame past nine tenths. Nothing is thrown away
+         here but a fraction of a second - this only stops the television from sitting on a delay it
+         then plays back. The gentle rate is kept going once started (rather than restarting on every
+         wobble) because changing the speed of playback costs a stutter on the older boxes. */
       function castRelayCatch() {
         if (!castVideo || !relayMs || !relayFed) return;
         var b = castVideo.buffered, behind = 0;
@@ -1002,12 +1013,38 @@
           behind = b.end(b.length - 1) - castVideo.currentTime;
         } catch (e) { return; } // the buffer was being rebuilt under us
         if (!(behind >= 0)) return;
-        if (behind > 1.5) {
-          try { castVideo.currentTime = b.end(b.length - 1) - 0.2; castVideo.playbackRate = 1; } catch (e) {}
+        if (behind > 0.9) {
+          try { castVideo.currentTime = b.end(b.length - 1) - 0.15; castVideo.playbackRate = 1; } catch (e) {}
           return;
         }
-        var want = behind > 0.35 ? 1.25 : ((behind >= 0.15 && castVideo.playbackRate > 1) ? 1.05 : 1);
+        var want = behind > 0.3 ? 1.25 : ((behind >= 0.12 && castVideo.playbackRate > 1) ? 1.06 : 1);
         if (castVideo.playbackRate !== want) { try { castVideo.playbackRate = want; } catch (e) {} }
+      }
+
+      /* A lecture should reach the edges of the television. Whether that can be done without cutting
+         anything depends on how close the shape of the incoming picture is to the shape of the screen.
+         A modern laptop is 16:10 and the television is 16:9: filling the screen costs a sliver of
+         desktop and buys back the two black bars down the sides, which is the trade a teacher wants.
+         A genuinely square share (an old 4:3 PowerPoint window, a phone held upright) would lose a
+         third of the slide that way, so it keeps its bars and every word on it. So the choice is made
+         from the numbers the player reports, on every change of source - a teacher who moves from the
+         whole desktop to the slide window mid-lecture gets the right answer again without a refresh.
+         CAST_FILL_SLACK is the mismatch, as a share of the screen's shape, that is still worth filling
+         for: 16:10 against 16:9 is 0.06, a 4:3 window is 0.25. */
+      var CAST_FILL_SLACK = 0.12;
+      function castFit() {
+        if (!castVideo) return;
+        var vw = castVideo.videoWidth || 0, vh = castVideo.videoHeight || 0;
+        if (!vw || !vh) return; // nothing decoded yet, leave it as it is
+        var sw = castLayer.clientWidth || window.innerWidth || 0;
+        var sh = castLayer.clientHeight || window.innerHeight || 0;
+        if (!sw || !sh) return;
+        var off = Math.abs((vw / vh) - (sw / sh)) / (sw / sh);
+        var want = off <= CAST_FILL_SLACK ? 'cover' : 'contain';
+        if (castVideo.style.objectFit === want || castVideo.style.webkitObjectFit === want) return;
+        // Older engines only answer to the prefixed name; setting the plain one there is harmless.
+        try { castVideo.style.objectFit = want; } catch (e) {}
+        try { castVideo.style.webkitObjectFit = want; } catch (e) {}
       }
 
       /** The header of a media frame, as an object. Old browsers may lack TextDecoder; the header is
@@ -1092,6 +1129,9 @@
       function castCheckDrawn() {
         if (!castingActive || castLive || !castSession) return;
         if (!castVideo || castVideo.readyState < 2 || castVideo.paused) return;
+        /* Fitted here too, not only from the player's own signals: an old box does not always report a
+           change of picture size, and a lecture must not open with bars that could have been removed. */
+        castFit();
         /* Which route put the picture there matters to the laptop: it stops recording its own screen the
            moment it hears "webrtc", and keeps sending bytes while it hears "relay". */
         var via = relayFed ? 'relay' : 'webrtc';
@@ -1240,6 +1280,14 @@
         castConfigTick();
         setInterval(castConfigTick, 20000);
         setInterval(castCheckDrawn, 800);
+        /* The lecture picture is measured again when the player reports a new size and, because that
+           signal is unreliable on the older boxes, once a second while a lecture is on screen. The
+           measurement is four numbers and no drawing, so asking often costs nothing. */
+        if (castVideo && typeof castVideo.addEventListener === 'function') {
+          castVideo.addEventListener('loadedmetadata', castFit);
+          castVideo.addEventListener('resize', castFit);
+        }
+        setInterval(function () { if (castingActive) castFit(); }, 1000);
         // A browser that refuses sound on its own is asked once for leave, by a key or a click.
         /* Works for both routes: the direct one has a MediaStream, the server one has a MediaSource
            address, and the presenter's sound switch means the same thing on either of them. */

@@ -340,7 +340,15 @@ function relayMedia(ws, buf) {
     path.syncPending = false;
     notifyFaculty(sessionId, { t: 'relay-sync', sessionId });
   }
-  if (rws.bufferedAmount > 4 * 1024 * 1024) return; // the way to the TV is congested, skip a chunk
+  /* Bytes sitting in the socket on the way to the television are not lost, they are late. A picture of
+     a lecture arrives at roughly one megabyte every two seconds, so a queue allowed to reach four
+     megabytes gives the class a wall nine seconds behind the room - and it stays behind for the rest
+     of the period, because nothing brings those seconds back. That is the "I changed the slide and the
+     TV changed it some seconds later" complaint, and it is a queue, not a broken connection. Dropping
+     the newest block instead costs a quarter of a second of movement on the wall, which the television
+     never shows and the teacher cannot see; being current is worth more than being smooth, the same
+     trade the sender makes when it throws sharpness away to stop a stall. */
+  if (rws.bufferedAmount > 400 * 1024) return; // the way to the TV is congested, skip a chunk
   /* Once per session, the other half of the evidence: the picture reached the display's socket here,
      so if the wall is still blank the problem is on the TV (its player cannot play this video), not
      on the network. */

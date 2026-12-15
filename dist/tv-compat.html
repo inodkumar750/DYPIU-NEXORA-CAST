@@ -196,6 +196,24 @@
     }
     #identName { font-size: 54px; font-weight: bold; }
     #identId { font-size: 30px; margin-top: 14px; color: #FFFFFF; }
+    /* A live lecture is drawn over the signage, never inside it: the schedule keeps running underneath
+       and comes straight back on its own the moment the class ends.
+       It is pinned to the whole screen rather than to the stage on purpose. The stage stops short of
+       the schedule strip along the bottom, and a lecture squeezed into that shorter box is a picture
+       in a tall space - which is exactly what widens the black bars down the left and right of the
+       television. Pinned to the screen, the lecture uses every pixel and the strip is put back when
+       the class ends. The banner and the room-name overlay carry higher numbers, so a teacher is
+       still told what the cast said and which room this is. */
+    #castLayer {
+      position: fixed; left: 0; top: 0; right: 0; bottom: 0; z-index: 35; display: none;
+      background: #000000;
+    }
+    /* object-fit is set by castFit() from the actual shape of the incoming picture. */
+    #castVideo { width: 100%; height: 100%; object-fit: contain; background: #000000; }
+    #castNote {
+      position: absolute; left: 0; right: 0; bottom: 0; display: none; padding: 14px 22px;
+      font-size: 17px; line-height: 1.4; color: #EEE3B0; background: rgba(26, 11, 46, 0.86);
+    }
   </style>
 </head>
 <body>
@@ -211,6 +229,11 @@
       <div id="statusScreen">
         <div id="statusTitle">Connecting to NEXORA...</div>
         <div id="statusMsg">Loading DYPIU Digital Signage schedule...</div>
+      </div>
+      <!-- A live lecture from the presenter's laptop is drawn here, over the signage. -->
+      <div id="castLayer">
+        <video id="castVideo" autoplay playsinline></video>
+        <div id="castNote"></div>
       </div>
       <div id="msgBar"></div>
       <div id="identOverlay"><div id="identName"></div><div id="identId"></div></div>
@@ -443,6 +466,9 @@
       }
 
       function renderSlide() {
+        // While a lecture is on the wall the schedule keeps its timer but paints nothing:
+        // a slide appearing behind a full-screen video would only flicker at its edges.
+        if (castingActive) return;
         if (slideTimer) {
           clearTimeout(slideTimer);
           slideTimer = null;
@@ -710,7 +736,9 @@
                 var b = JSON.parse(x.responseText).build;
                 if (!b) return;
                 if (current === null) current = b;
-                else if (b !== current) window.location.reload();
+                // A reload would kill a lecture in the middle of it, so a new build waits
+                // until the wall is free again; the next minute's check applies it then.
+                else if (b !== current && !castingActive) window.location.reload();
               } catch (e) {}
             };
             x.send();
@@ -720,6 +748,559 @@
         setInterval(check, 60000);
       })();
 
+      /* ── A live lecture on a TV whose browser cannot run the React player ───────────────────────
+         This page is where an ageing television ends up when the player bundle will not render on it.
+         It kept the display Online for the dashboard, but it had no way to take a class: a cast to
+         this screen was refused with "is not connected for casting", and the room watched signage
+         through a lecture. It now speaks the same receiver protocol over the same /ws/cast socket as
+         src/cast/tvReceiver.ts, so an old TV takes a live lecture with no APK to install and nothing
+         to set up on the wall — including the server's byte route, which is what a TV on the signage
+         VLAN actually gets when the teacher is on the staff network and no direct path can open. That
+         route needs MediaSource; a set-top browser without it says so on the screen instead of
+         standing there blank. */
+      var castLayer = document.getElementById('castLayer');
+      var castVideo = document.getElementById('castVideo');
+      var castNoteEl = document.getElementById('castNote');
+      var castingActive = false;   // a lecture owns the wall right now
+      var castWs = null;           // null until this display is allowed to cast
+      var castAllowed = false;     // casting switched on for this display in CMS
+      var castSession = '';        // the lecture on the wall, or being tried for
+      var castPc = null, castStream = null, castIce = [], castQueued = [];
+      var castRemoteSet = false, castLive = false, castGaveUp = false, castStoodDown = false;
+      var castTimer = null, castPingTimer = null, castTries = 0, castStartedAt = 0;
+      var CAST_PING_MS = 12000, CAST_FAST_TRIES = 5, CAST_FAST_MS = 7000, CAST_SLOW_MS = 15000, CAST_GIVE_UP_MS = 240000;
+      var castSoundOn = true;      // the presenter's sound switch, kept so a rebuilt player obeys it
+      /* The server-routed picture, and which route really put pixels on the panel. */
+      var RELAY_MAGIC = 0xC5, RELAY_MAX_PENDING = 12;
+      var relayMs = null, relaySb = null, relayUrl = '', relayMime = '', relayPending = [];
+      var relayAppending = false, relayFed = false, relaySaid = false, relayCatchTimer = null, relayGen = 0;
+      var castDirectDrawn = false; // a direct frame is on the panel, so the server's copy of it is not wanted
+
+      function castCapable() {
+        return typeof window.RTCPeerConnection === 'function'
+          && typeof window.MediaStream === 'function'
+          && !!(castVideo && typeof castVideo.canPlayType === 'function');
+      }
+
+      function castSay(text) {
+        if (!castNoteEl) return;
+        if (!text) { castNoteEl.style.display = 'none'; return; }
+        castNoteEl.textContent = text;
+        castNoteEl.style.display = 'block';
+      }
+
+      function castSend(msg) {
+        try { if (castWs && castWs.readyState === 1) castWs.send(JSON.stringify(msg)); } catch (e) {}
+      }
+
+      /** The display's own verdict, in the words the server accepts. `via` says how the picture got
+       *  here: 'webrtc' lets the laptop stop copying bytes to the server, 'relay' tells it to keep
+       *  sending them. Empty for the statuses that are not about a picture at all. */
+      function castTell(status, reason, via) {
+        castSend({ t: 'state', sessionId: castSession, status: status, reason: reason || '', via: via || '' });
+      }
+
+      function castUrl() {
+        var scheme = window.location.protocol === 'https:' ? 'wss://' : 'ws://';
+        var u = scheme + host + (port ? ':' + port : '') + '/ws/cast?screen=' + encodeURIComponent(screenId);
+        if (deviceKey) u += '&key=' + encodeURIComponent(deviceKey);
+        // The dev server does not hold the socket: the API does, on :5000 (plain http, like apiBase).
+        if (isDevPort) u = 'ws://' + host + ':5000/ws/cast?screen=' + encodeURIComponent(screenId)
+          + (deviceKey ? '&key=' + encodeURIComponent(deviceKey) : '');
+        return u;
+      }
+
+      function castClearTimer() {
+        if (castTimer) { clearTimeout(castTimer); castTimer = null; }
+      }
+
+      // The wall belongs to the schedule again: stop the peer, drop the layer, put the playlist back.
+      function castRelease(reason) {
+        castClearTimer();
+        castSession = '';
+        castLive = false; castRemoteSet = false; castQueued = []; castTries = 0;
+        if (castPc) { try { castPc.close(); } catch (e) {} castPc = null; }
+        castStream = null;
+        castDirectDrawn = false;
+        castRelayDestroy();
+        try { castVideo.pause(); castVideo.srcObject = null; } catch (e) {}
+        castingActive = false;
+        castLayer.style.display = 'none';
+        castSay('');
+        // Kept on the console: the classroom is the only place this can be reproduced.
+        try { if (window.console && console.info) console.info('[cast] back to signage: ' + reason); } catch (e) {}
+        activeKey = '';        // forces the next poll to repaint the slide that was underneath
+        pollManifest();
+      }
+
+      function castSoon(ms, fn) {
+        castClearTimer();
+        castTimer = setTimeout(function () { castTimer = null; try { fn(); } catch (e) {} }, ms);
+      }
+
+      /** One attempt at the peer connection the presenter is offering. */
+      function castPeer(iceServers) {
+        if (castPc) { try { castPc.close(); } catch (e) {} }
+        var pc = null;
+        try { pc = new window.RTCPeerConnection({ iceServers: iceServers || [] }); } catch (e) { pc = null; }
+        if (!pc) return castFailed("this TV's browser cannot open a WebRTC connection");
+        castPc = pc;
+        pc.onicecandidate = function (ev) {
+          if (ev && ev.candidate) castSend({ t: 'signal', sessionId: castSession, data: { candidate: ev.candidate } });
+        };
+        pc.ontrack = function (ev) {
+          var stream = (ev.streams && ev.streams[0]) || null;
+          if (!stream && ev.track) { try { stream = new window.MediaStream([ev.track]); } catch (e) { stream = null; } }
+          if (!stream) return;
+          /* If the server route already has pixels on the panel, a late direct track must not take the
+             element over: the class would lose the picture it is watching for one that may never start. */
+          if (relayFed) return;
+          castStream = stream;
+          castingActive = true;
+          castLayer.style.display = 'block';
+          try { castVideo.srcObject = stream; } catch (e) { castVideo.src = window.URL ? window.URL.createObjectURL(stream) : ''; }
+          castVideo.muted = false;
+          var p = null;
+          try { p = castVideo.play(); } catch (e) { p = null; }
+          if (p && p.catch) p.catch(function () { castSoundWait(); });
+          castSay('Waiting for the first picture from the presenter...');
+        };
+        pc.onconnectionstatechange = function () {
+          var st = String(pc.connectionState || '');
+          if (st === 'failed') castRetry('the direct path to the presenter failed');
+          else if (st === 'disconnected' && !castLive) castRetry('the connection to the presenter stopped');
+        };
+        pc.oniceconnectionstatechange = function () {
+          if (String(pc.iceConnectionState || '') === 'failed') castRetry('the network path to the presenter failed');
+        };
+      }
+
+      /** Sound follows the presenter's switch. A browser that refuses unmuted playback waits for a key. */
+      function castSoundWait() {
+        castVideo.muted = true;
+        try { castVideo.play(); } catch (e) {}
+        castSay('Sound is on the TV side: press any key or click the remote once to let it play.');
+      }
+
+      /* ── The server-routed picture ───────────────────────────────────────────────────────────────
+         The direct path is always tried first. When it cannot open — a TV on the signage VLAN, a
+         teacher on the staff network, nothing between them to hop through — the laptop records its own
+         screen and the server forwards those recorded blocks down the socket this page already holds.
+         Each block is [0xC5][2-byte header length][header JSON][recorded bytes], and the header says
+         which lecture it belongs to and whether it opens a new player ("init", carrying the format) or
+         continues the one that is open ("chunk"). Blocks for another lecture are somebody else's
+         class and are ignored quietly. This mirrors src/cast/tvReceiver.ts byte for byte. */
+
+      function castRelaySay(text) {
+        if (relaySaid) return; // one honest sentence, not a line every second
+        relaySaid = true;
+        castSay(text);
+      }
+
+      /** Throws away the server-routed player: the queue, the MediaSource, the object URL. */
+      function castRelayDestroy() {
+        relayGen = relayGen + 1;
+        relayPending = [];
+        relayAppending = false;
+        relayFed = false;
+        relaySb = null;
+        relayMime = '';
+        if (relayCatchTimer) { clearInterval(relayCatchTimer); relayCatchTimer = null; }
+        if (relayMs) {
+          try {
+            if (relayMs.readyState === 'open' && typeof relayMs.endStreaming === 'function') relayMs.endStreaming();
+          } catch (e) { /* the parser was already past the end */ }
+          relayMs = null;
+        }
+        if (relayUrl) {
+          try {
+            if (castVideo && castVideo.src === relayUrl) { castVideo.pause(); castVideo.removeAttribute('src'); castVideo.load(); }
+          } catch (e) { /* element was already detached */ }
+          try { window.URL.revokeObjectURL(relayUrl); } catch (e) {}
+          relayUrl = '';
+        }
+      }
+
+      /** Opens a player for one recorded block. The first block of a recording carries the container
+       *  header, so it starts a fresh MediaSource; everything after it is appended to that one player,
+       *  in "sequence" mode — a recorded screen has no idea when this TV will receive the blocks. */
+      function castRelayOpen(mime, first) {
+        if (castDirectDrawn) return false; // a direct picture is on the wall; the copy is not needed
+        if (typeof window.MediaSource !== 'function' && typeof window.MediaSource !== 'object') {
+          castRelaySay('The lecture is coming through the server, but this TV cannot play a server-routed '
+            + 'picture - it needs MediaSource, which this browser does not have.');
+          return false;
+        }
+        var ok = false;
+        try { ok = !mime || window.MediaSource.isTypeSupported(mime); } catch (e) { ok = false; }
+        if (!ok) {
+          castRelaySay('The lecture is coming through the server, but this TV cannot play the video format '
+            + 'the laptop is sending (' + mime + ').');
+          return false;
+        }
+        castRelayDestroy();
+        var ms = null;
+        try { ms = new window.MediaSource(); } catch (e) { ms = null; }
+        if (!ms) {
+          castRelaySay('This TV could not open a player for the server-routed picture.');
+          return false;
+        }
+        relayMs = ms;
+        relayMime = mime;
+        var gen = relayGen;
+        try { relayUrl = window.URL.createObjectURL(ms); } catch (e) { relayUrl = ''; }
+        if (!relayUrl) {
+          relayMs = null;
+          castRelaySay('This TV could not open a player for the server-routed picture.');
+          return false;
+        }
+        relayPending.push(first);
+        var ready = function () {
+          if (gen !== relayGen || !relayMs) return;
+          try { relaySb = relayMs.addSourceBuffer(mime || 'video/webm'); } catch (e) { relaySb = null; }
+          if (!relaySb) { castRelaySay('This TV cannot open the video format the laptop is sending.'); return; }
+          try { relaySb.mode = 'sequence'; } catch (e) { /* an old player that only knows the default mode */ }
+          relaySb.onupdateend = function () {
+            if (gen !== relayGen) return;
+            relayAppending = false;
+            relayFed = true; // a block the TV's own parser accepted
+            castRelayPump();
+          };
+          relaySb.onerror = function () { if (gen !== relayGen) return; relayAppending = false; };
+          castRelayPump();
+        };
+        if (ms.readyState === 'open') ready();
+        else ms.addEventListener('sourceopen', ready);
+        castingActive = true;
+        castLayer.style.display = 'block';
+        castSay('Waiting for the first picture from the server...');
+        if (castVideo) {
+          try { castVideo.srcObject = null; } catch (e) {}
+          castVideo.src = relayUrl;
+          castVideo.muted = !castSoundOn; // a rebuilt player obeys the presenter's switch, not its own default
+          try { castVideo.playbackRate = 1; } catch (e) {}
+          var p = null;
+          try { p = castVideo.play(); } catch (e) { p = null; }
+          if (p && p.then) p['catch'](function () { castSoundWait(); });
+        }
+        if (!relayCatchTimer) relayCatchTimer = setInterval(castRelayCatch, 250);
+        return true;
+      }
+
+      /** Feeds the player one block at a time: MediaSource refuses a second append while one is running. */
+      function castRelayPump() {
+        if (!relaySb || relayAppending || !relayPending.length) return;
+        var block = relayPending.shift();
+        if (!block) return;
+        relayAppending = true;
+        try { relaySb.appendBuffer(block); }
+        catch (e) { relayAppending = false; } // buffer full or closed mid-append; the next block is a second later
+      }
+
+      /* The direct path has its own jitter buffer and throws old frames away; the server route has
+         nothing, so the player would happily sit half a dozen blocks behind the laptop and the class
+         would watch last minute's slide. The teacher's complaint is not a soft picture, it is the gap
+         between his click and the wall changing, so the allowance is kept tight: hurry at a third of a
+         second behind, and cut straight to the newest frame past nine tenths. Nothing is thrown away
+         here but a fraction of a second - this only stops the television from sitting on a delay it
+         then plays back. The gentle rate is kept going once started (rather than restarting on every
+         wobble) because changing the speed of playback costs a stutter on the older boxes. */
+      function castRelayCatch() {
+        if (!castVideo || !relayMs || !relayFed) return;
+        var b = castVideo.buffered, behind = 0;
+        try {
+          if (!b || !b.length) return;
+          behind = b.end(b.length - 1) - castVideo.currentTime;
+        } catch (e) { return; } // the buffer was being rebuilt under us
+        if (!(behind >= 0)) return;
+        if (behind > 0.9) {
+          try { castVideo.currentTime = b.end(b.length - 1) - 0.15; castVideo.playbackRate = 1; } catch (e) {}
+          return;
+        }
+        var want = behind > 0.3 ? 1.25 : ((behind >= 0.12 && castVideo.playbackRate > 1) ? 1.06 : 1);
+        if (castVideo.playbackRate !== want) { try { castVideo.playbackRate = want; } catch (e) {} }
+      }
+
+      /* A lecture should reach the edges of the television. Whether that can be done without cutting
+         anything depends on how close the shape of the incoming picture is to the shape of the screen.
+         A modern laptop is 16:10 and the television is 16:9: filling the screen costs a sliver of
+         desktop and buys back the two black bars down the sides, which is the trade a teacher wants.
+         A genuinely square share (an old 4:3 PowerPoint window, a phone held upright) would lose a
+         third of the slide that way, so it keeps its bars and every word on it. So the choice is made
+         from the numbers the player reports, on every change of source - a teacher who moves from the
+         whole desktop to the slide window mid-lecture gets the right answer again without a refresh.
+         CAST_FILL_SLACK is the mismatch, as a share of the screen's shape, that is still worth filling
+         for: 16:10 against 16:9 is 0.06, a 4:3 window is 0.25. */
+      var CAST_FILL_SLACK = 0.12;
+      function castFit() {
+        if (!castVideo) return;
+        var vw = castVideo.videoWidth || 0, vh = castVideo.videoHeight || 0;
+        if (!vw || !vh) return; // nothing decoded yet, leave it as it is
+        var sw = castLayer.clientWidth || window.innerWidth || 0;
+        var sh = castLayer.clientHeight || window.innerHeight || 0;
+        if (!sw || !sh) return;
+        var off = Math.abs((vw / vh) - (sw / sh)) / (sw / sh);
+        var want = off <= CAST_FILL_SLACK ? 'cover' : 'contain';
+        if (castVideo.style.objectFit === want || castVideo.style.webkitObjectFit === want) return;
+        // Older engines only answer to the prefixed name; setting the plain one there is harmless.
+        try { castVideo.style.objectFit = want; } catch (e) {}
+        try { castVideo.style.webkitObjectFit = want; } catch (e) {}
+      }
+
+      /** The header of a media frame, as an object. Old browsers may lack TextDecoder; the header is
+       *  ASCII (a session id and a mime type), so a byte-by-byte read is a faithful fallback. */
+      function castJsonFrom(bytes) {
+        if (typeof window.TextDecoder === 'function') {
+          try { return JSON.parse(new window.TextDecoder().decode(bytes)); } catch (e) { return null; }
+        }
+        var s = '', CH = 4096, i = 0;
+        try {
+          for (i = 0; i < bytes.length; i += CH) s += String.fromCharCode.apply(null, bytes.subarray(i, i + CH));
+          return JSON.parse(s);
+        } catch (e) { return null; }
+      }
+
+      function castRelayBytes(data) {
+        if (!data || !data.byteLength || data.byteLength < 3 || typeof window.DataView !== 'function') return;
+        var head = new window.DataView(data);
+        if (head.getUint8(0) !== RELAY_MAGIC) return;
+        var hlen = head.getUint16(1, false);
+        if (hlen <= 0 || data.byteLength < 3 + hlen) return;
+        var hdr = castJsonFrom(new window.Uint8Array(data, 3, hlen));
+        if (!hdr || String(hdr.s || '') !== castSession) return;
+        if (castDirectDrawn) return; // the laptop keeps copying for a moment after a direct picture starts
+        var body = data.slice(3 + hlen);
+        if (!body || !body.byteLength) return;
+        if (hdr.k === 'init') { relaySaid = false; castRelayOpen(String(hdr.m || ''), body); return; }
+        if (!relayMs || !relayMime) return; // no player open: wait for a header rather than guess one
+        /* Video two seconds old is worse for a classroom than one grey frame, so a deep queue drops
+           instead of banking delay — the same rule the server and the React player follow. */
+        if (relayPending.length >= RELAY_MAX_PENDING) return;
+        relayPending.push(body);
+        castRelayPump();
+      }
+
+      function castBegin(session, iceServers) {
+        var id = String((session && (session.id || session.sessionId)) || '');
+        if (!id) return;
+        if (id === castSession && castLive) return; // a replay for the lecture already on the wall
+        castIce = iceServers || [];
+        /* A replay of the lecture already being fed through the server keeps that player: throwing it
+           away would cost the class the picture it has, for a signaling message that changed nothing. */
+        if (id !== castSession) { castRelayDestroy(); castDirectDrawn = false; castSaid = false; relaySaid = false; }
+        castSession = id;
+        castLive = false; castRemoteSet = false; castQueued = []; castGaveUp = false;
+        if (!castStartedAt) castStartedAt = new Date().getTime();
+        castingActive = true;
+        castLayer.style.display = 'block';
+        castSay('Connecting to the lecture...');
+        castTell('Connecting');
+        castPeer(castIce);
+      }
+
+      function castHandleSignal(data) {
+        if (!data || !castPc) return;
+        if (data.sdp && data.type === 'offer') {
+          var pc = castPc;
+          try {
+            pc.setRemoteDescription(new window.RTCSessionDescription({ type: 'offer', sdp: data.sdp }))
+              .then(function () {
+                castRemoteSet = true;
+                var q = castQueued; castQueued = [];
+                for (var i = 0; i < q.length; i++) { try { pc.addIceCandidate(q[i]); } catch (e) {} }
+                return pc.createAnswer();
+              })
+              .then(function (answer) { return pc.setLocalDescription(answer); })
+              .then(function () {
+                castSend({ t: 'signal', sessionId: castSession, data: { type: 'answer', sdp: pc.localDescription.sdp } });
+              })
+              ['catch'](function (err) { castRetry('this TV could not answer the presenter (' + (err && err.name ? err.name : 'error') + ')'); });
+          } catch (e) { castRetry('this TV could not answer the presenter'); }
+          return;
+        }
+        if (data.candidate !== undefined) {
+          if (castRemoteSet) { try { castPc.addIceCandidate(data.candidate); } catch (e) {} }
+          else castQueued.push(data.candidate);
+        }
+      }
+
+      /* Only announce "Live" once a frame is actually on the panel, the same test the React player uses:
+         bytes arriving is not the class seeing a picture. */
+      function castCheckDrawn() {
+        if (!castingActive || castLive || !castSession) return;
+        if (!castVideo || castVideo.readyState < 2 || castVideo.paused) return;
+        /* Fitted here too, not only from the player's own signals: an old box does not always report a
+           change of picture size, and a lecture must not open with bars that could have been removed. */
+        castFit();
+        /* Which route put the picture there matters to the laptop: it stops recording its own screen the
+           moment it hears "webrtc", and keeps sending bytes while it hears "relay". */
+        var via = relayFed ? 'relay' : 'webrtc';
+        if (via === 'webrtc') castDirectDrawn = true;
+        castLive = true;
+        castTries = 0; castStartedAt = 0;
+        castClearTimer();
+        castSay('');
+        castTell('Live', '', via);
+      }
+
+      /** The lecture is not coming on this attempt: reopen the socket, which makes the server hand the
+       *  lecture and the presenter's offer over again. Fast tries first, then a slower pace, then stop. */
+      function castRetry(why) {
+        if (castStoodDown || castGaveUp || !castAllowed || !castSession) return;
+        var now = new Date().getTime();
+        if (!castStartedAt) castStartedAt = now;
+        if (castTries >= CAST_FAST_TRIES && now - castStartedAt > CAST_GIVE_UP_MS) {
+          return castFailed('the picture never arrived from the presenter');
+        }
+        castTries++;
+        castSay('The lecture is still trying to reach this TV (try ' + castTries + '): ' + why + '.');
+        castSoon(castTries <= CAST_FAST_TRIES ? CAST_FAST_MS : CAST_SLOW_MS, function () {
+          try { if (castPc) castPc.close(); } catch (e) {}
+          castPc = null; castRemoteSet = false; castQueued = [];
+          try { if (castWs) castWs.close(); } catch (e) {}
+        });
+      }
+
+      /** Give up honestly: the presenter is told Failed (so his panel stops spinning), the TV says why,
+       *  and the wall goes back to the schedule instead of holding a frozen frame all day. */
+      function castFailed(reason) {
+        if (castGaveUp) return;
+        castGaveUp = true;
+        castClearTimer();
+        if (castSession) castTell('Failed', reason);
+        castingActive = true;
+        castLayer.style.display = 'block';
+        castSay('This lecture could not reach this TV: ' + reason + '. The schedule comes back in a few seconds.');
+        castSoon(12000, function () { castGaveUp = false; castRelease(reason); });
+      }
+
+      /** Read the traffic and act on it, exactly as the React receiver does. */
+      function castDispatch(raw) {
+        var msg = null;
+        try { msg = JSON.parse(raw); } catch (e) { return; }
+        if (!msg || typeof msg !== 'object') return;
+        var mine = String(msg.sessionId || '') === castSession;
+        if (msg.t === 'reject') return castFailed(String(msg.reason || 'the presenter declined'));
+        if (msg.t === 'cast:start') return castBegin(msg.session, msg.iceServers || []);
+        if (msg.t === 'replaced') {
+          // Another player owns this display now. Let go and stay put — taking it back every few
+          // seconds would blink the room between signage and a half-open lecture.
+          castStoodDown = true;
+          castRelease('another player took this display');
+          try { if (castWs) castWs.close(); } catch (e) {}
+          return;
+        }
+        if (!mine) return; // a message for a lecture this TV is not in
+        if (msg.t === 'cast:stop') {
+          castTell('Ended', String(msg.reason || 'session ended'));
+          castRelease(String(msg.reason || 'the lecture ended'));
+          return;
+        }
+        if (msg.t === 'signal') return castHandleSignal(msg.data);
+        if (msg.t === 'sound') {
+          var on = msg.on !== false;
+          castSoundOn = on; // kept so a player rebuilt for the next route obeys the switch, not its own default
+          if (msg.level !== undefined && msg.level !== null) {
+            var lv = Number(msg.level);
+            if (isFinite(lv)) { try { castVideo.volume = Math.min(1, Math.max(0, lv)); } catch (e) {} }
+          }
+          castVideo.muted = !on;
+          if (on) {
+            var sp = null;
+            try { sp = castVideo.play(); } catch (e) { sp = null; }
+            if (sp && sp.catch) sp.catch(function () { castSoundWait(); });
+          }
+        }
+      }
+
+      function castSocket() {
+        if (!castAllowed || castStoodDown || castWs) return;
+        var ws = null;
+        try { ws = new WebSocket(castUrl()); } catch (e) { ws = null; }
+        if (!ws) return castSoon(15000, castSocket);
+        castWs = ws;
+        try { ws.binaryType = 'arraybuffer'; } catch (e) {}
+        ws.onopen = function () {
+          // What this browser can do; the server writes it onto the display's row, which is the
+          // evidence the portal's Ready check asks for before it lets a lecture start here.
+          castSend({ t: 'webrtc-capable', webrtc: castCapable() });
+          if (castPingTimer) clearInterval(castPingTimer);
+          castPingTimer = setInterval(function () { castSend({ t: 'ping' }); }, CAST_PING_MS);
+          castSend({ t: 'ping' });
+        };
+        ws.onmessage = function (ev) {
+          var d = ev.data;
+          if (typeof d === 'string') { castDispatch(d); return; }
+          /* The server-routed picture arrives as bytes down this same socket. A browser that ignored
+             binaryType="arraybuffer" hands the frame over as a Blob, so read that into bytes instead. */
+          if (d && typeof window.ArrayBuffer === 'function' && d instanceof window.ArrayBuffer) { castRelayBytes(d); return; }
+          if (d && typeof window.Blob === 'function' && d instanceof window.Blob && typeof window.FileReader === 'function') {
+            try {
+              var fr = new window.FileReader();
+              fr.onload = function () { castRelayBytes(fr.result); };
+              fr.readAsArrayBuffer(d);
+            } catch (e) { /* a frame this browser cannot read is dropped, as any dropped frame is */ }
+          }
+        };
+        ws.onclose = function (ev) {
+          if (castPingTimer) { clearInterval(castPingTimer); castPingTimer = null; }
+          if (castWs === ws) castWs = null;
+          if (castStoodDown || !castAllowed) return;
+          if (ev && ev.code === 4001) { castStoodDown = true; castRelease('another player took this display'); return; }
+          // The lecture on the wall may well be fine — the picture travels peer to peer, not through
+          // this socket — so put the line back and let the server replay the lecture if it still holds one.
+          castSoon(5000, castSocket);
+        };
+        ws.onerror = function () { try { ws.close(); } catch (e) {} };
+      }
+
+      /* Casting is opt-in per display in CMS, and the portal only calls a display ready when this
+         socket is open, so the flag is what opens and closes it. Re-read every 20 s: switching it on
+         in the office takes effect on the wall by itself, with nobody touching the television. */
+      function castConfigTick() {
+        if (!screenId || castStoodDown) return;
+        httpGetJson(apiBase + '/device/' + encodeURIComponent(screenId) + '/casting-config', function (err, data) {
+          var allowed = !err && data && data.success && data.castingEnabled;
+          if (allowed && !castAllowed) {
+            castAllowed = true;
+            castSocket();
+          } else if (!allowed && castAllowed) {
+            castAllowed = false;
+            if (castingActive) castRelease('casting was switched off for this display');
+            try { if (castWs) castWs.close(); } catch (e) {}
+            castWs = null;
+          }
+        });
+      }
+
+      function castStart() {
+        if (!screenId) return;
+        // Even a TV that cannot do WebRTC opens the socket and says so. The portal then names the real
+        // reason on the classroom card instead of a bare "not connected", which is what the college asks about.
+        castConfigTick();
+        setInterval(castConfigTick, 20000);
+        setInterval(castCheckDrawn, 800);
+        /* The lecture picture is measured again when the player reports a new size and, because that
+           signal is unreliable on the older boxes, once a second while a lecture is on screen. The
+           measurement is four numbers and no drawing, so asking often costs nothing. */
+        if (castVideo && typeof castVideo.addEventListener === 'function') {
+          castVideo.addEventListener('loadedmetadata', castFit);
+          castVideo.addEventListener('resize', castFit);
+        }
+        setInterval(function () { if (castingActive) castFit(); }, 1000);
+        // A browser that refuses sound on its own is asked once for leave, by a key or a click.
+        /* Works for both routes: the direct one has a MediaStream, the server one has a MediaSource
+           address, and the presenter's sound switch means the same thing on either of them. */
+        var unlock = function () {
+          if (!castingActive || !castVideo || !castVideo.muted) return;
+          castSoundOn = true;
+          castVideo.muted = false;
+          try { castVideo.play(); } catch (e) {}
+        };
+        document.addEventListener('keydown', unlock);
+        document.addEventListener('click', unlock);
+      }
+
       if (!screenId) {
         pairTick();
       } else {
@@ -727,6 +1308,9 @@
         sendHeartbeat();
         setInterval(pollManifest, 10000);
         setInterval(sendHeartbeat, 10000);
+        // A display that already knows its id never shows a pairing code, so this is the only
+        // way an old TV that cannot run the React player can take a live lecture.
+        castStart();
       }
     })();
   </script>
