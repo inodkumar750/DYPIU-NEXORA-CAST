@@ -103,6 +103,92 @@
     }
     #statusTitle { font-size: 20px; font-weight: bold; color: #EEE3B0; margin-bottom: 10px; }
     #statusMsg { font-size: 14px; color: #D7CEE0; max-width: 520px; line-height: 1.5; }
+    /* ── Pairing slate ── a TV that does not know its screen yet used to get one line of small text on a
+       blue wall. This is the same glass the React /pair page shows — university logo, the wordmark, the six
+       characters big enough to read from the back of the room, and the steps numbered — because an installer
+       standing in a classroom with a remote reads the screen from four metres away, not from a laptop.
+       It is drawn once at a fixed nominal size and then scaled as a whole by script (see layoutPairSlate):
+       a TV browser often reports a viewport much smaller than the panel, and a layout built for 1920 gets
+       its top and bottom cut off there. Scaling the finished block cannot cut anything off. */
+    #pairSlate {
+      position: absolute;
+      top: 0; left: 0; right: 0; bottom: 0;
+      z-index: 3;
+      display: none;
+      background: #0F051D;
+      overflow: hidden;
+      text-align: center;
+      color: #FFFFFF;
+      font-family: 'Segoe UI', Arial, sans-serif;
+    }
+    /* Centred by its own centre point, so any scale keeps the slate in the middle of the glass. */
+    #pairInner {
+      position: absolute;
+      left: 50%;
+      top: 50%;
+      width: 1034px;
+      -webkit-transform: translate(-50%, -50%);
+      transform: translate(-50%, -50%);
+    }
+    #pairInner > * { margin: 0 auto 18px; }
+    #pairInner > *:last-child { margin-bottom: 0; }
+    .pairLogo {
+      width: 178px;
+      background: #FFFFFF;
+      border-radius: 20px;
+      padding: 14px;
+    }
+    .pairLogo img { width: 150px; display: block; margin: 0 auto; border: 0; }
+    .pairTitle { font-size: 40px; font-weight: 800; color: #EEE3B0; letter-spacing: 3px; }
+    .pairSub { font-size: 20px; color: #FFFFFF; opacity: 0.7; }
+    .pairCode {
+      font-family: monospace;
+      font-size: 88px;
+      font-weight: 800;
+      letter-spacing: 14px;
+      color: #FFFFFF;
+      background: rgba(255, 255, 255, 0.08);
+      border: 2px solid rgba(238, 227, 176, 0.4);
+      border-radius: 18px;
+      padding: 14px 40px;
+      min-width: 480px;
+      line-height: 1.15;
+    }
+    .pairSteps { width: 970px; }
+    .pairSteps:after { content: ""; display: block; clear: both; }
+    .pairStep {
+      float: left;
+      width: 306px;
+      margin-right: 26px;
+      text-align: left;
+      vertical-align: top;
+    }
+    .pairStepLast { margin-right: 0; }
+    .pairNum {
+      float: left;
+      width: 34px;
+      height: 34px;
+      line-height: 31px;
+      margin: 2px 12px 0 0;
+      border: 2px solid rgba(238, 227, 176, 0.55);
+      border-radius: 50%;
+      color: #EEE3B0;
+      font-size: 18px;
+      font-weight: 700;
+      text-align: center;
+    }
+    .pairStepText { display: block; overflow: hidden; }
+    .pairStepText b { display: block; font-size: 19px; color: #EEE3B0; margin-bottom: 2px; }
+    .pairStepText i {
+      display: block;
+      font-style: normal;
+      font-size: 17px;
+      color: #FFFFFF;
+      opacity: 0.78;
+      line-height: 1.45;
+    }
+    .pairNote { font-size: 16px; color: #FFFFFF; opacity: 0.5; }
+    .pairFoot { font-size: 14px; color: #FFFFFF; opacity: 0.35; }
     #qrOverlay {
       position: absolute;
       right: 20px;
@@ -229,6 +315,31 @@
       <div id="statusScreen">
         <div id="statusTitle">Connecting to NEXORA...</div>
         <div id="statusMsg">Loading DYPIU Digital Signage schedule...</div>
+      </div>
+      <!-- The pairing glass: shown in place of a wall until an admin adopts this TV in the CMS. -->
+      <div id="pairSlate">
+        <div id="pairInner">
+          <div class="pairLogo"><img src="/dypiu-logo.png" alt="D.Y. Patil International University" /></div>
+          <div class="pairTitle">NEXORA TV</div>
+          <div class="pairSub">Pair this display</div>
+          <div class="pairCode" id="pairCodeText">&#183;&#183;&#183;&#183;&#183;&#183;</div>
+          <div class="pairSteps">
+            <div class="pairStep">
+              <span class="pairNum">1</span>
+              <span class="pairStepText"><b>Nothing to install</b><i>This player is already running on the TV. Nothing to download here.</i></span>
+            </div>
+            <div class="pairStep">
+              <span class="pairNum">2</span>
+              <span class="pairStepText"><b>Same Wi-Fi network</b><i>The laptop you cast from has to be on the same network as this display.</i></span>
+            </div>
+            <div class="pairStep pairStepLast">
+              <span class="pairNum">3</span>
+              <span class="pairStepText"><b>Adopt this TV</b><i>On a computer open the NEXORA CMS &gt; Control Center &gt; New TVs found on the network, name this TV and click Adopt TV.</i></span>
+            </div>
+          </div>
+          <div class="pairNote" id="pairNote">Requesting a code...</div>
+          <div class="pairFoot" id="pairFoot"></div>
+        </div>
       </div>
       <!-- A live lecture from the presenter's laptop is drawn here, over the signage. -->
       <div id="castLayer">
@@ -379,6 +490,11 @@
       var statusEl = document.getElementById('statusScreen');
       var statusTitle = document.getElementById('statusTitle');
       var statusMsg = document.getElementById('statusMsg');
+      var pairEl = document.getElementById('pairSlate');
+      var pairInner = document.getElementById('pairInner');
+      var pairCodeEl = document.getElementById('pairCodeText');
+      var pairNoteEl = document.getElementById('pairNote');
+      var pairFootEl = document.getElementById('pairFoot');
       var footerEl = document.getElementById('footerBar');
       var scrSubEl = document.getElementById('scrSub');
       var tickerAEl = document.getElementById('tickerA');
@@ -443,10 +559,77 @@
         vidEl.style.display = 'none';
         setBackdrop(null);
         try { vidEl.pause(); } catch (e) {}
+        /* A plain status line always wins over the pairing glass: "cannot reach the server" or "standby"
+           is one short sentence, and the wall has to say it instead of an instruction nobody can follow. */
+        pairVisible = false;
+        pairEl.style.display = 'none';
         statusEl.style.display = '-webkit-flex';
         statusEl.style.display = 'flex';
         statusTitle.textContent = title;
         statusMsg.textContent = msg;
+      }
+
+      /* ── The pairing glass ───────────────────────────────────────────────────────────────────────
+         Drawn at the fixed size the CSS describes, then scaled as one block into the space it is
+         actually given. Measured, never guessed: an Android TV browser happily reports a 960-pixel
+         viewport on a 1920-pixel panel, and the glass sits inside the stage, which is a strip shorter
+         than the window because the clock bar takes its share off the bottom. Either one alone is
+         enough to push the banner off the top and the last instruction off the bottom, so the fit is
+         worked out from the glass's own box and its own measured height — a remembered pixel height
+         goes stale the moment the wording makes a line wrap. */
+      var PAIR_W = 1100;
+      var PAIR_H = 700;
+      /** Whether the glass is what the room is looking at right now (the CSS default is hidden). */
+      var pairVisible = false;
+      function layoutPairSlate() {
+        if (!pairVisible) return;
+        var w = pairEl.clientWidth || window.innerWidth || 1280;
+        var h = pairEl.clientHeight || window.innerHeight || 720;
+        /* Layout size, not the on-screen size: offsetWidth/Height ignore a transform, so measuring
+           after scaling gives the same answer and the fit cannot feed on itself. */
+        var naturalH = pairInner.offsetHeight || PAIR_H;
+        var naturalW = pairInner.offsetWidth || PAIR_W;
+        var s = Math.min(1, (h * 0.96) / naturalH, (w * 0.96) / naturalW);
+        if (s < 0.3) s = 0.3;
+        var t = 'translate(-50%, -50%) scale(' + s + ')';
+        pairInner.style.webkitTransform = t;
+        pairInner.style.transform = t;
+      }
+
+      function pairSay(text) {
+        pairNoteEl.textContent = text;
+      }
+
+      function formatPairLeft(seconds) {
+        var s = Math.max(0, seconds | 0);
+        var m = Math.floor(s / 60);
+        var r = s % 60;
+        return m + ':' + (r < 10 ? '0' + r : '' + r);
+      }
+
+      function showPairSlate() {
+        statusEl.style.display = 'none';
+        imgEl.style.display = 'none';
+        vidEl.style.display = 'none';
+        try { vidEl.pause(); } catch (e) {}
+        pairFootEl.textContent = 'This display reaches the NEXORA server at ' + apiBase;
+        pairVisible = true;
+        pairEl.style.display = 'block';
+        layoutPairSlate();
+      }
+
+      /** Seconds the code on the glass has left, kept by the pairing loop; -1 = no code yet. */
+      var pairSeconds = -1;
+      window.setInterval(function () {
+        if (!pairVisible || pairSeconds < 0) return;
+        pairSeconds -= 1;
+        if (pairSeconds > 0) pairSay('Code valid for ' + formatPairLeft(pairSeconds));
+        else pairSay('Requesting a new code...');
+      }, 1000);
+
+      if (window.addEventListener) {
+        window.addEventListener('resize', layoutPairSlate, false);
+        window.addEventListener('orientationchange', layoutPairSlate, false);
       }
 
       function setTickerText(slideTitle) {
@@ -698,8 +881,15 @@
           pairRequest('POST', '/device/pair/start', function (j) {
             if (j && j.success && j.code) {
               pairCode = j.code;
-              showStatus('Pair this TV: ' + pairCode, 'On a computer open the NEXORA CMS > Control Center > New TVs found on the network, name this TV and click Adopt TV.');
+              /* The same glass the React player shows an unpaired TV: logo, wordmark, the code big,
+                 the steps numbered. The old one-line status said the same thing in 14 pixels. */
+              pairCodeEl.textContent = pairCode;
+              pairSeconds = (j.expiresInSeconds | 0) > 0 ? (j.expiresInSeconds | 0) : 600;
+              pairSay('Code valid for ' + formatPairLeft(pairSeconds));
+              showPairSlate();
             } else {
+              pairCode = '';
+              pairSeconds = -1;
               showStatus('Waiting for NEXORA Server...', 'Cannot reach ' + apiBase + '. Retrying...');
             }
             setTimeout(pairTick, 3000);
@@ -717,7 +907,13 @@
             window.location.reload();
             return;
           }
-          if (j && j.state === 'expired') pairCode = '';
+          /* The code on the glass has gone stale: say so rather than leave a dead code and a frozen
+             countdown on the screen while a new one is asked for. */
+          if (j && j.state === 'expired') {
+            pairCode = '';
+            pairSeconds = -1;
+            if (pairVisible) pairSay('Requesting a new code...');
+          }
           setTimeout(pairTick, 3000);
         });
       }
