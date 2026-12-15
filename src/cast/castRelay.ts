@@ -58,16 +58,24 @@ export function relayAvailable(): boolean {
 /**
  * A lecture wall is 1920 pixels wide and most of it is text: a slide at 1.6 Mbit is the blur the
  * back row complains about, because the encoder smears small letters rather than spending bits on
- * them. 3.6 Mbit is what a 1080p slide needs to stay readable, and audio is voice: 64 kbit.
+ * them. 2.4 Mbit keeps a 1080p slide readable, and audio is voice: 64 kbit.
  *
- * The number is a ceiling, not a promise. This picture travels up the laptop's uplink to the server
- * and back down to the TV, so if that socket starts backing up the recorder is told to spend less
- * (see the congestion watch below) — a softer picture that arrives now beats a sharp one that
- * arrives two seconds late.
+ * The number is a ceiling, not a promise, and it used to be 3.6 Mbit. That asked more of the uplink
+ * than a classroom network can hand over, and a capture the link cannot carry does not arrive at
+ * reduced quality — it arrives late, because everything the socket cannot send is picture the room
+ * has not seen yet. On a machine that was coping at 1.6 Mbit the same lecture went from in step to
+ * several seconds behind the moment the ceiling went up. 2.4 Mbit is the compromise: sharp enough to
+ * read from the back row, small enough that a ordinary campus uplink carries it without a queue.
+ *
+ * This picture travels up the laptop's uplink to the server and back down to the TV, so if that
+ * socket starts backing up the recorder is told to spend less (see the congestion watch below) — a
+ * softer picture that arrives now beats a sharp one that arrives two seconds late.
  */
-const VIDEO_BITS = 3_600_000;
-/** What the encoder is allowed to be starved down to before the picture is simply unusable. */
-const VIDEO_BITS_FLOOR = 1_200_000;
+const VIDEO_BITS = 2_400_000;
+/** What the encoder is allowed to be starved down to before the picture is simply unusable.
+ *  Deliberately low: with the sender dropping blocks to stay in step, spending bits the link does not
+ *  have buys nothing at all, so the encoder is allowed to go soft rather than hold the queue open. */
+const VIDEO_BITS_FLOOR = 900_000;
 const AUDIO_BITS = 64_000;
 /**
  * A block every quarter second. Each block has to be written, uploaded, forwarded and appended
@@ -83,15 +91,19 @@ const TIMESLICE_MS = 250;
  *  where the "my desktop appears on the wall three seconds after I move it" came from: at 3.6 Mbit a
  *  second, 1.5 Mbyte sitting in the socket is already a third of a second of picture per sample, and
  *  the queue could grow for six seconds before the encoder was even asked to slow down. By then the
- *  class is watching last week. A quarter-megabyte queue is about half a second of picture, which is
- *  the most this route is allowed to be behind. How often it is looked at is explained at WATCH_MS. */
+ *  class is watching last week. How small the queue is kept, and how often it is looked at, is in the
+ *  two marks below. */
 /* Looked at more often than once a second: the queue on an uplink too thin for the capture does not
    fill politely, it fills in a fraction of a second, and every second the encoder keeps pushing at
    full size is another second of picture stacked up in front of the television. That stack is the lag
    the teacher sees, not the drop in sharpness he would rather have had instead. */
-const WATCH_MS = 700;
-const BACKLOG_HIGH = 250_000;
-const BACKLOG_LOW = 50_000;
+const WATCH_MS = 500;
+/* Both marks sit below the point where the sender starts throwing blocks away (RELAY_QUEUE_BUDGET in
+   facultyCast, 140 Kbyte): the watch is meant to be the gentle control that keeps the queue short by
+   spending bits, and the dropped blocks the emergency brake behind it. Asking for the smaller picture
+   only once 250 Kbyte had piled up meant the brake had already been on for a second by then. */
+const BACKLOG_HIGH = 90_000;
+const BACKLOG_LOW = 25_000;
 /** How many bad samples in a row before the encoder is walked straight to the floor instead of one
  *  rung at a time. A campus uplink that is losing to a 3.6 Mbit screen capture does not recover in
  *  gentle steps; cutting the loss quickly is what keeps the wall live. */

@@ -1131,8 +1131,24 @@
         castPeer(castIce);
       }
 
+      /* An offer is proof the presenter is offering the screen again, and on this campus he usually
+         offers it on a BRAND NEW connection: the laptop rebuilds its peer whenever this TV never
+         reported a picture (rebuildPeer in facultyCast), because restarting ICE on a path that carried
+         nothing buys nothing. Feeding that new offer to the old, already-answered receiver is what an
+         older TV engine answers with an OperationError, and the wall then sits in a retry loop showing
+         "could not answer the presenter" instead of the lecture. The React player meets every re-offer
+         with a live connection (ensureLivePc in tvReceiver); this page has to do the same. */
+      function castLivePc() {
+        var pc = castPc;
+        if (pc && pc.signalingState !== 'closed' && pc.connectionState !== 'failed' && pc.connectionState !== 'closed') return pc;
+        castPeer(castIce); // it closes the dead one and hands over a fresh receiver
+        return castPc;
+      }
+
       function castHandleSignal(data) {
-        if (!data || !castPc) return;
+        if (!data) return;
+        if (data.sdp && data.type === 'offer') castLivePc();
+        if (!castPc) return;
         if (data.sdp && data.type === 'offer') {
           var pc = castPc;
           try {
@@ -1180,6 +1196,12 @@
        *  lecture and the presenter's offer over again. Fast tries first, then a slower pace, then stop. */
       function castRetry(why) {
         if (castStoodDown || castGaveUp || !castAllowed || !castSession) return;
+        /* The lecture is already on the wall, coming through the server. A direct path that opens and
+           fails beside it is not news and must not be written over the class's screen, nor is it worth
+           reopening anything: the presenter keeps offering, and castLivePc answers each offer on a
+           fresh receiver. Every retry used to close the socket below — the same socket those server
+           bytes arrive on — which blanked a wall that was working. */
+        if (relayFed) return;
         var now = new Date().getTime();
         if (!castStartedAt) castStartedAt = now;
         if (castTries >= CAST_FAST_TRIES && now - castStartedAt > CAST_GIVE_UP_MS) {
@@ -1190,6 +1212,11 @@
         castSoon(castTries <= CAST_FAST_TRIES ? CAST_FAST_MS : CAST_SLOW_MS, function () {
           try { if (castPc) castPc.close(); } catch (e) {}
           castPc = null; castRemoteSet = false; castQueued = [];
+          /* Reopening the socket is the point of a retry: it makes the server hand the lecture and a new
+             offer over again. Not while bytes from the presenter are already on their way to this TV —
+             dropping them costs the room the header and the next keyframe, which is several seconds of
+             blank wall paid for a direct attempt that is being tried underneath anyway. */
+          if (relaySb || relayMs || (relayPending && relayPending.length)) return;
           try { if (castWs) castWs.close(); } catch (e) {}
         });
       }

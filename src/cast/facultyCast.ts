@@ -202,6 +202,31 @@ export function createFacultyCast(opts: CastOptions): FacultyCast {
   let relayInit: Uint8Array | null = null;
   /** Said once per cast, not once per retry, that this browser cannot do the server route. */
   let relayBlocked = false;
+  /**
+   * How many bytes this laptop is allowed to leave waiting for the server.
+   *
+   * Whatever sits in that queue is picture that already happened and has not been shown yet — it is
+   * not stored, it is delay. A lecture capture produces picture faster than a campus uplink drains it
+   * whenever the two are not matched, and the gap between them does not shrink on its own: every
+   * second of a 2 Mbit capture over a 1 Mbit link leaves another 125 Kbyte in the socket, so after
+   * five seconds the wall is five seconds behind. Nothing downstream can undo that. The television
+   * already jumps to the newest thing it has actually received, and the server already trims its own
+   * short queue toward the TV — the backlog the teacher sees is sitting here, on the laptop, in front
+   * of both of them.
+   *
+   * So once the queue passes this budget the laptop stops feeding it and throws the new block away
+   * instead. Throwing away picture is the whole point: a slightly older, complete frame that arrives
+   * now is worth more than a perfect frame that arrives four seconds late. 140 Kbyte is a third of a
+   * second of picture at full quality — the most this route is allowed to run behind.
+   */
+  const RELAY_QUEUE_BUDGET = 140_000;
+  /** Below this the gate opens again and the recording is started afresh, so the wall's next frame is
+   *  built from a keyframe rather than from frames whose starting point was thrown away. */
+  const RELAY_QUEUE_CLEAR = 25_000;
+  /** True while the laptop is refusing to queue more picture. */
+  let relayGated = false;
+  /** The "the network cannot carry this" notice is said once in a while, not once per stall. */
+  let relayGateNoticedAt = 0;
 
   /** [0xC5][header length, 2 bytes][header JSON][video bytes] — what castSignaling forwards verbatim. */
   function sendRelay(sessionId: string, kind: RelaySegment, bytes: Uint8Array): boolean {
@@ -220,8 +245,42 @@ export function createFacultyCast(opts: CastOptions): FacultyCast {
     return true;
   }
 
+  /** Decides whether this block is still worth sending. Returns true when it must be thrown away.
+   *
+   *  A block that joins the back of a long queue does not make the wall better in any way — the room
+   *  will see it several seconds from now, and in the meantime it pushes everything else back further.
+   *  Dropping it costs one quarter of a second of picture, and the recording is started again as soon
+   *  as the socket has drained, so the wall comes back on a keyframe instead of freezing.
+   */
+  function relayGate(): boolean {
+    if (!ws || ws.readyState !== WebSocket.OPEN) return false;
+    const queued = Math.max(0, Number(ws.bufferedAmount) || 0);
+    if (queued > RELAY_QUEUE_BUDGET) {
+      if (!relayGated) {
+        relayGated = true;
+        /* Ask for a smaller picture at once: the queue drains faster when less is pushed into it, and
+           by the time it has drained the encoder is already matched to the link. */
+        relay?.squeeze();
+        const now = Date.now();
+        if (now - relayGateNoticedAt > 30_000) {
+          relayGateNoticedAt = now;
+          opts.onNotice?.('The network to the classroom cannot carry the picture at this quality, so frames are being dropped to keep the wall in step with this screen.', 'info');
+        }
+      }
+      return true;
+    }
+    if (relayGated && queued <= RELAY_QUEUE_CLEAR) {
+      relayGated = false;
+      restartRelay();
+    }
+    return false;
+  }
+
   function onRelaySegment(kind: RelaySegment, bytes: Uint8Array) {
     if (kind === 'init') relayInit = bytes;
+    /* The header is tiny and the television is useless without it, so it always goes through; only
+       video is subject to the queue. */
+    if (kind === 'chunk' && relayGate()) return;
     for (const p of peers) {
       if (!p.relaying || !p.sessionId) continue;
       /* A display that lost its player has to be handed the header before anything else, or its
@@ -835,8 +894,12 @@ export function createFacultyCast(opts: CastOptions): FacultyCast {
           p.relayInitNeeded = true;
           p.displayMissing = false;
           /* The wall asked to start over, so start the recording over — a header alone is not a start.
-             Done after the flag so the peer is back in the relaying list first. */
-          restartRelay();
+             Done after the flag so the peer is back in the relaying list first.
+             Not while the laptop is holding back picture on purpose: a fresh recording would join the
+             same full queue and be dropped like the rest, churning the encoder for nothing. The gate
+             starts the recording by itself the moment the socket has drained, and that start carries
+             this display its header. */
+          if (!relayGated) restartRelay();
         }
         /* The wire to this television is full: it is being handed less than this laptop is pushing, so
            the picture is queuing up as delay rather than arriving. Smaller and faster beats sharper

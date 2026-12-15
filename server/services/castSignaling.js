@@ -306,6 +306,13 @@ const mediaPaths = new Map(); // sessionId -> { flowing, syncPending, rekeyAt, s
  *  to a condition that lasts seconds, so reacting faster only turns one hiccup into a visible blink. */
 const REKEY_COOLDOWN_MS = 4_000;
 const SQUEEZE_COOLDOWN_MS = 12_000;
+/** Congestion gets asked to start over less often than a television that plainly asks for it. A
+ *  restart throws the display's player away and rebuilds it, which the room sees as the screen going
+ *  dark for a moment; on a link that is congested for half a minute that blink used to arrive every
+ *  four seconds, and a wall that blinks looks more broken than a wall that holds its last frame.
+ *  Eight seconds still recovers from a real stall, and the presenter has been asked to send a smaller
+ *  picture in the meantime. */
+const CONGESTION_REKEY_MS = 8_000;
 
 function relayMedia(ws, buf) {
   if (ws.__castRole !== 'faculty' || buf.length < 5 || buf[0] !== MEDIA_FRAME) return;
@@ -352,8 +359,14 @@ function relayMedia(ws, buf) {
      TV changed it some seconds later" complaint, and it is a queue, not a broken connection. Dropping
      the newest block instead costs a quarter of a second of movement on the wall, which the television
      never shows and the teacher cannot see; being current is worth more than being smooth, the same
-     trade the sender makes when it throws sharpness away to stop a stall. */
-  if (rws.bufferedAmount > 400 * 1024) {
+     trade the sender makes when it throws sharpness away to stop a stall.
+
+     The mark used to be four times higher. A presenter whose uplink is short now holds picture back
+     before it leaves the laptop (RELAY_QUEUE_BUDGET in facultyCast), so anything still piling up here
+     belongs to the last stretch of the route - the way to the television itself - and is worth less
+     than the moment it shows. 200 Kbyte is well under a second of picture at the rate the presenter
+     sends now. */
+  if (rws.bufferedAmount > 200 * 1024) {
     /* Skipping the newest block is the right call, but throwing away a block in the middle of a stream
        is not free: the blocks after it are painted from the one that was just dropped, so the
        television keeps showing the frame it already had - the wall stays on last slide while the
@@ -367,7 +380,7 @@ function relayMedia(ws, buf) {
        Both are rate-limited: a congested link is congested for seconds at a time, and nothing is
        gained by asking five times a second. */
     const now = Date.now();
-    if (now - (path.rekeyAt || 0) > REKEY_COOLDOWN_MS) {
+    if (now - (path.rekeyAt || 0) > CONGESTION_REKEY_MS) {
       path.rekeyAt = now;
       path.syncPending = true;
     }
