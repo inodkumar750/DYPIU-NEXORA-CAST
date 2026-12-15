@@ -300,7 +300,12 @@ async function applyReceiverState(ws, msg) {
 const MEDIA_FRAME = 0xc5;
 /* Per session: whether bytes reached the display on the last chunk we saw, and whether a display has
    gone missing since (so it must be given a fresh start, not the middle of the stream). */
-const mediaPaths = new Map(); // sessionId -> { flowing: boolean, syncPending: boolean }
+const mediaPaths = new Map(); // sessionId -> { flowing, syncPending, rekeyAt, squeezeAt, needAt }
+/** How often one display may be told to start its picture again, and how often the presenter may be
+ *  told to make the picture smaller, when the way to the television is congested. Both are reactions
+ *  to a condition that lasts seconds, so reacting faster only turns one hiccup into a visible blink. */
+const REKEY_COOLDOWN_MS = 4_000;
+const SQUEEZE_COOLDOWN_MS = 12_000;
 
 function relayMedia(ws, buf) {
   if (ws.__castRole !== 'faculty' || buf.length < 5 || buf[0] !== MEDIA_FRAME) return;
@@ -348,7 +353,31 @@ function relayMedia(ws, buf) {
      the newest block instead costs a quarter of a second of movement on the wall, which the television
      never shows and the teacher cannot see; being current is worth more than being smooth, the same
      trade the sender makes when it throws sharpness away to stop a stall. */
-  if (rws.bufferedAmount > 400 * 1024) return; // the way to the TV is congested, skip a chunk
+  if (rws.bufferedAmount > 400 * 1024) {
+    /* Skipping the newest block is the right call, but throwing away a block in the middle of a stream
+       is not free: the blocks after it are painted from the one that was just dropped, so the
+       television keeps showing the frame it already had - the wall stays on last slide while the
+       teacher has moved on, which is far worse than the missing quarter second. So a skip also asks
+       for a clean restart: the presenter begins its recording again and the television opens a new
+       player on a header plus a keyframe it can paint by itself. Being behind is then cured in one
+       frame instead of waiting for a keyframe that may be seconds away.
+       A link that is genuinely too thin for this picture needs it to be SMALLER, not only newer, so
+       the presenter is told to spend fewer bits as well; on its own a restart every half second would
+       just blink, and on its own fewer bits would not catch up with what is already queued.
+       Both are rate-limited: a congested link is congested for seconds at a time, and nothing is
+       gained by asking five times a second. */
+    const now = Date.now();
+    if (now - (path.rekeyAt || 0) > REKEY_COOLDOWN_MS) {
+      path.rekeyAt = now;
+      path.syncPending = true;
+    }
+    if (now - (path.squeezeAt || 0) > SQUEEZE_COOLDOWN_MS) {
+      path.squeezeAt = now;
+      notifyFaculty(sessionId, { t: 'relay-slow', sessionId });
+    }
+    mediaPaths.set(sessionId, path);
+    return;
+  }
   /* Once per session, the other half of the evidence: the picture reached the display's socket here,
      so if the wall is still blank the problem is on the TV (its player cannot play this video), not
      on the network. */
@@ -544,6 +573,25 @@ async function authConnection(ws, url, req) {
     if (msg.t === 'state' && ws.__castRole === 'receiver') {
       const m = await resolveSession(msg.sessionId);
       if (m) { m.lastActivity = Date.now(); await applyReceiverState(ws, msg); }
+      return;
+    }
+    /* "My picture has stopped moving." A display can be perfectly connected, still being handed every
+       chunk, and still paint the same slide for twenty seconds: the block it needed to start a new
+       picture from was dropped on a congested stretch of wire, so the decoder keeps repeating its last
+       good frame and no amount of further chunks can help. The only cure is a fresh start from a
+       keyframe, which is what syncPending asks the presenter for. Rate-limited so a television that
+       complains every half second cannot make the laptop restart its recorder every half second. */
+    if (msg.t === 'relay-need' && ws.__castRole === 'receiver') {
+      const sessionId = String(msg.sessionId || '');
+      const m = sessionMembers.get(sessionId);
+      if (!m || m.screenId !== ws.__castScreen) return;
+      const path = mediaPaths.get(sessionId) || { flowing: false, syncPending: false };
+      const now = Date.now();
+      if (now - (path.needAt || 0) > REKEY_COOLDOWN_MS) {
+        path.needAt = now;
+        path.syncPending = true;
+      }
+      mediaPaths.set(sessionId, path);
       return;
     }
     if (msg.t === 'webrtc-capable') {

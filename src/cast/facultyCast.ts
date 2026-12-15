@@ -263,6 +263,27 @@ export function createFacultyCast(opts: CastOptions): FacultyCast {
     p.relayInitNeeded = true;
   }
 
+  /** Begin the recording again, so that the next thing a display is handed is a container header and a
+   *  keyframe — the only two things it can start from on its own.
+   *
+   *  This is what a stalled wall needs. The recovery used to be "send the header again", but a header
+   *  without a keyframe opens a player that then waits for one the encoder may not produce for many
+   *  seconds, and every block in between is painted from frames that were never sent. That is the
+   *  teacher clicking through his deck while the television sits on the slide it already had.
+   *  Re-starting the recorder costs a fraction of a second of picture and buys a wall that answers.
+   */
+  function restartRelay() {
+    if (finished || !stream || !relay) return;
+    const wanting = peers.filter((p) => p.relaying);
+    if (!wanting.length) return;
+    stopRelay(); // clears `relaying` on every peer and stops the current recorder
+    wanting.forEach((p) => startRelayFor(p));
+    /* The recording that just started carries its own header, and onRelaySegment hands it to every
+       relaying display, so none of them needs the stored one. Leaving the flag set would hand the TV
+       two headers in a row and make it rebuild its player twice — a visible blink for nothing. */
+    wanting.forEach((p) => { p.relayInitNeeded = false; });
+  }
+
   /** The direct path carried the picture, so this display no longer needs the server's copy. When
    *  no display needs it any more the recorder stops too — recording costs the laptop CPU. */
   function stopRelayFor(p: Peer) {
@@ -810,7 +831,17 @@ export function createFacultyCast(opts: CastOptions): FacultyCast {
         }
         /* The display's player was thrown away while its link to the server was down, and it is
            listening again: it needs the container header before any further video means anything. */
-        if (msg.t === 'relay-sync') { p.relayInitNeeded = true; p.displayMissing = false; }
+        if (msg.t === 'relay-sync') {
+          p.relayInitNeeded = true;
+          p.displayMissing = false;
+          /* The wall asked to start over, so start the recording over — a header alone is not a start.
+             Done after the flag so the peer is back in the relaying list first. */
+          restartRelay();
+        }
+        /* The wire to this television is full: it is being handed less than this laptop is pushing, so
+           the picture is queuing up as delay rather than arriving. Smaller and faster beats sharper
+           and late — a slide that shows up a second after it is clicked is what a class needs. */
+        if (msg.t === 'relay-slow') relay?.squeeze();
         /* The server has this display's picture in hand and nowhere to put it: the TV's own player is
            not on the server. Without this the teacher sits in front of "Waiting for the classroom
            display to answer…" for a whole lesson while the actual problem is a television sitting on

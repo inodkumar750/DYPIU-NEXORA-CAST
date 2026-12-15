@@ -774,6 +774,9 @@
       var RELAY_MAGIC = 0xC5, RELAY_MAX_PENDING = 12;
       var relayMs = null, relaySb = null, relayUrl = '', relayMime = '', relayPending = [];
       var relayAppending = false, relayFed = false, relaySaid = false, relayCatchTimer = null, relayGen = 0;
+      /* The catch-up clocks: when the picture last moved, when it last jumped forward, and when this
+         TV last asked for a fresh start. See castRelayCatch. */
+      var relayPaintAt = 0, relayJumpAt = 0, relayAskedAt = 0, relayLastTime = -1;
       var castDirectDrawn = false; // a direct frame is on the panel, so the server's copy of it is not wanted
 
       function castCapable() {
@@ -971,6 +974,9 @@
         };
         if (ms.readyState === 'open') ready();
         else ms.addEventListener('sourceopen', ready);
+        /* A player that has just been built gets a full grace period before the stall check below
+           starts counting, otherwise the seconds it spends opening would look like a frozen picture. */
+        relayPaintAt = +new Date; relayLastTime = -1;
         castingActive = true;
         castLayer.style.display = 'block';
         castSay('Waiting for the first picture from the server...');
@@ -1005,15 +1011,42 @@
          here but a fraction of a second - this only stops the television from sitting on a delay it
          then plays back. The gentle rate is kept going once started (rather than restarting on every
          wobble) because changing the speed of playback costs a stutter on the older boxes. */
+      /* Two rules the first version of this got wrong, both learned from a wall that would not change
+         when the teacher clicked.
+
+         1. A forward jump costs more on these boxes than the delay it saves. Seeking throws away what
+            the decoder was building and starts again from the nearest keyframe, which on an old
+            television is a visible freeze of a second or more - and the check ran four times a second,
+            so a queue that wavered around the threshold thrashed the player. Now: hurry instead of
+            jumping whenever the gap is anything a slightly faster playback can close, and jump only
+            when the gap is clearly unworkable and at most once every two seconds.
+
+         2. Being behind is not the same as being stuck. A wall that repeats its last good frame has
+            an empty buffer and a currentTime that no longer moves: blocks still arrive, but the one
+            that would have started a new picture went missing on a busy stretch of wire, so the
+            decoder has nothing to reference. No amount of catching up fixes that - the laptop has to
+            send a whole new picture, which is what the message below asks for through the server. */
+      var RELAY_JUMP_MS = 2000;
+      var RELAY_STALL_MS = 4000;
+      var RELAY_ASK_MS = 6000;
+
       function castRelayCatch() {
         if (!castVideo || !relayMs || !relayFed) return;
+        var now = +new Date, t = -1;
+        try { t = Number(castVideo.currentTime) || 0; } catch (e) { return; }
+        if (t !== relayLastTime) { relayLastTime = t; relayPaintAt = now; }
+        else if (relayPaintAt && !castVideo.paused && now - relayPaintAt > RELAY_STALL_MS && now - relayAskedAt > RELAY_ASK_MS) {
+          relayAskedAt = now;
+          castSend({ t: 'relay-need', sessionId: castSession });
+        }
         var b = castVideo.buffered, behind = 0;
         try {
           if (!b || !b.length) return;
-          behind = b.end(b.length - 1) - castVideo.currentTime;
+          behind = b.end(b.length - 1) - t;
         } catch (e) { return; } // the buffer was being rebuilt under us
         if (!(behind >= 0)) return;
-        if (behind > 0.9) {
+        if (behind > 1.2 && now - relayJumpAt > RELAY_JUMP_MS) {
+          relayJumpAt = now;
           try { castVideo.currentTime = b.end(b.length - 1) - 0.15; castVideo.playbackRate = 1; } catch (e) {}
           return;
         }

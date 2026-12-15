@@ -20,6 +20,8 @@ export type RelaySegment = 'init' | 'chunk';
 export interface CastRelay {
   /** The container/codec the TV has to be able to play; also what the server is told in each frame. */
   readonly mime: string;
+  /** Make the picture smaller at once: somewhere downstream said it cannot carry this one. */
+  squeeze(): void;
   stop(): void;
 }
 
@@ -96,6 +98,10 @@ const BACKLOG_LOW = 50_000;
 /* Two, not three. Three samples was nearly three seconds of the encoder going on throwing picture at
    a full stop, and the wall pays for all of it as delay. */
 const BAD_RUNS = 2;
+/** How long a squeeze asked for from outside holds off the watch's slow climb back up. Without it the
+ *  watch would undo the squeeze a second later, because the queue it looks at has already been
+ *  measured as short — the congestion it is reacting to is further down the line, past this socket. */
+const SQUEEZE_HOLD_MS = 10_000;
 
 /**
  * Records `stream` and hands each block to `onSegment`. The very first block is reported as 'init'
@@ -165,6 +171,31 @@ export function startCastRelay(
   /** The queue as of the previous look, and how many looks in a row it has been both high and growing. */
   let lastQueued = 0;
   let bad = 0;
+  /** Until when the watch must leave the bitrate alone (see SQUEEZE_HOLD_MS). */
+  let holdUntil = 0;
+
+  /** Ask the running encoder for the bitrate in `bits`. Returns false when this browser cannot
+   *  re-tune a running recorder at all, which is the caller's cue to stop watching the queue.
+   *
+   *  setOptions is in the spec and in Chrome, but missing from TypeScript's DOM types and from some
+   *  older browsers, so it is looked for rather than assumed. */
+  const retune = (): boolean => {
+    const setOptions = (rec as unknown as { setOptions?: (o: { videoBitsPerSecond: number }) => void }).setOptions;
+    if (typeof setOptions !== 'function') return false;
+    try {
+      setOptions.call(rec, { videoBitsPerSecond: bits });
+      return true;
+    } catch {
+      return false; // this browser will not re-tune a running recorder
+    }
+  };
+
+  /** Used by both the watch and the handle, so a browser without setOptions stops being watched once. */
+  const giveUpTuning = () => {
+    if (watch !== null) window.clearInterval(watch);
+    watch = null;
+    tunable = false;
+  };
   if (tunable && backlog) {
     watch = window.setInterval(() => {
       if (stopped) return;
@@ -187,24 +218,14 @@ export function startCastRelay(
           : Math.max(VIDEO_BITS_FLOOR, Math.round(bits * 0.5));
       } else if (queued < BACKLOG_LOW) {
         bad = 0;
-        want = Math.min(VIDEO_BITS, Math.round(bits * 1.2));
+        /* A short queue is normally the cue to climb back. Not while a squeeze is being held: the
+           congestion that asked for it is on the way to the television, which this socket cannot see,
+           so climbing back would put the same picture back on a wire that just said it is full. */
+        if (Date.now() >= holdUntil) want = Math.min(VIDEO_BITS, Math.round(bits * 1.2));
       }
       if (want === bits) return;
       bits = want;
-      /* setOptions is in the spec and in Chrome, but missing from TypeScript's DOM types and from
-         some older browsers, so it is looked for rather than assumed. */
-      const retune = (rec as unknown as { setOptions?: (o: { videoBitsPerSecond: number }) => void }).setOptions;
-      if (typeof retune !== 'function') {
-        if (watch !== null) window.clearInterval(watch);
-        watch = null;
-        return;
-      }
-      try {
-        retune.call(rec, { videoBitsPerSecond: bits });
-      } catch {
-        if (watch !== null) window.clearInterval(watch);
-        watch = null; // this browser will not re-tune a running recorder
-      }
+      if (!retune()) giveUpTuning();
     }, WATCH_MS);
   }
 
@@ -223,7 +244,19 @@ export function startCastRelay(
       /* already finished */
     }
   }
-  handle = { mime, stop };
+  /* Somebody downstream — the server, looking at the wire to the television — says this picture is
+     too big for the way it has to travel. Go straight to the floor instead of waiting for the watch
+     to notice over the next couple of seconds: the delay is already sitting in front of the TV, and
+     a soft picture that arrives now is the whole point of this route. */
+  function squeeze() {
+    if (stopped) return;
+    holdUntil = Date.now() + SQUEEZE_HOLD_MS;
+    bad = 0;
+    if (bits === VIDEO_BITS_FLOOR || !tunable) return;
+    bits = VIDEO_BITS_FLOOR;
+    if (!retune()) giveUpTuning();
+  }
+  handle = { mime, squeeze, stop };
 
   try {
     rec.start(TIMESLICE_MS);
