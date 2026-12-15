@@ -280,8 +280,12 @@ async function retireStaleSiblings(roomId, screen, actor = {}) {
       }
     }
     await pool.query('DELETE FROM cast_classroom_screens WHERE classroom_id = ? AND screen_id = ?', [roomId, s.id]);
-    await pool.query('UPDATE screens SET name = ? WHERE id = ?',
-      [`${s.name} (kept, never connected)`.slice(0, 255), s.id]);
+    /* The marker is written once. A retired row keeps the room number in its own name, so the next pass
+       files it back in by that number and retires it a second time — and the note used to stack:
+       "306 R-TV (kept, never connected) (kept, never connected)", growing on every pass. Whatever is
+       already on the end comes off before the note is put back, so the name says it once. */
+    const marked = `${String(s.name).replace(/(?: \(kept, never connected\))+$/, '')} (kept, never connected)`;
+    await pool.query('UPDATE screens SET name = ? WHERE id = ?', [marked.slice(0, 255), s.id]);
   }
   await pool.query('UPDATE cast_classrooms SET screen_id = NULL WHERE id = ? AND screen_id NOT IN (SELECT screen_id FROM cast_classroom_screens WHERE classroom_id = ?)', [roomId, roomId]);
   await castLog({
