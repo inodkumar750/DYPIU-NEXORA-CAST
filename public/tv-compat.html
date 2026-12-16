@@ -1051,7 +1051,13 @@
         if (castPc) { try { castPc.close(); } catch (e) {} }
         var pc = null;
         try { pc = new window.RTCPeerConnection({ iceServers: iceServers || [] }); } catch (e) { pc = null; }
-        if (!pc) return castFailed("this TV's browser cannot open a WebRTC connection");
+        if (!pc) {
+          /* No peer connection is the normal state of these televisions on this network, not a failed
+             lecture: the server route needs none of it. Only a wall the server is not feeding either
+             has anything to report. */
+          if (castServerCarrying()) return;
+          return castFailed("this TV's browser cannot open a WebRTC connection");
+        }
         castPc = pc;
         pc.onicecandidate = function (ev) {
           if (ev && ev.candidate) castSend({ t: 'signal', sessionId: castSession, data: { candidate: ev.candidate } });
@@ -1262,15 +1268,25 @@
 
       function castRelayCatch() {
         if (!castVideo || !relayMs) return;
-        var now = +new Date, t = -1;
+        var now = +new Date, t = -1, behind = 0, stalled = false, haveBuf = false;
+        try { t = Number(castVideo.currentTime) || 0; } catch (e) { t = -1; }
+        try {
+          var buf = castVideo.buffered;
+          if (buf && buf.length && t >= 0) { behind = buf.end(buf.length - 1) - t; haveBuf = true; }
+        } catch (e) { haveBuf = false; } // the buffer was being rebuilt under us
+        if (!(behind >= 0)) behind = 0;
         /* Tell the laptop how far into the lesson this wall has actually got, once a second. It is the
            only number that covers the whole journey — the laptop's own encoder queue, the uplink, the
            server, this TV's queue — every one of which looks empty from where the laptop sits, and all
            of which together are what the teacher counts as the delay. Only sent when a block really
-           arrived with a moment attached, so an old laptop that stamps nothing is never read as instant. */
+           arrived with a moment attached, so an old laptop that stamps nothing is never read as instant.
+           The seconds still sitting in this player are taken off, because the number the teacher feels
+           is the moment being shown, not the moment of the newest block to arrive: with a queue here,
+           the newest block is exactly that many seconds ahead of what the class can see, and reporting
+           it plain made a wall four seconds behind look perfectly in step, so the laptop was never told. */
         if (relayPaintedStamp && now - relayEchoAt >= RELAY_ECHO_MS) {
           relayEchoAt = now;
-          castSend({ t: 'relay-echo', sessionId: castSession, stamp: relayPaintedStamp });
+          castSend({ t: 'relay-echo', sessionId: castSession, stamp: Math.max(0, relayPaintedStamp - behind * 1000) });
         }
         if (!relayFed) {
           /* relayPaintAt was stamped when this player was built, so the seconds it spends opening are
@@ -1282,21 +1298,30 @@
           }
           return;
         }
-        try { t = Number(castVideo.currentTime) || 0; } catch (e) { return; }
+        if (t < 0) return;
         if (t !== relayLastTime) { relayLastTime = t; relayPaintAt = now; }
-        else if (relayPaintAt && !castVideo.paused && now - relayPaintAt > RELAY_STALL_MS && now - relayAskedAt > RELAY_ASK_MS) {
-          relayAskedAt = now;
-          castSend({ t: 'relay-need', sessionId: castSession });
+        else if (relayPaintAt && !castVideo.paused && now - relayPaintAt > RELAY_STALL_MS) {
+          /* The hand has stopped moving. That is not the wall being lazy about a queue — it is out of
+             pictures it can decode, because the one that would have carried the next frame's whole
+             picture never arrived or arrived damaged. Nothing in this player's own queue can cure it,
+             so the laptop is asked for a whole new one. Sent at most once a second here, and the
+             server keeps its own cooldown on top, so a wall cannot make the laptop restart its
+             recorder every quarter second. */
+          stalled = true;
+          if (now - relayAskedAt > RELAY_ASK_MS) {
+            relayAskedAt = now;
+            castSend({ t: 'relay-need', sessionId: castSession });
+          }
         }
-        var b = castVideo.buffered, behind = 0;
-        try {
-          if (!b || !b.length) return;
-          behind = b.end(b.length - 1) - t;
-        } catch (e) { return; } // the buffer was being rebuilt under us
-        if (!(behind >= 0)) return;
-        if (behind > 1.2 && now - relayJumpAt > RELAY_JUMP_MS) {
+        if (!haveBuf) return;
+        /* A jump is not free: this box goes blank while it waits for the next whole picture, so it is
+           done at most once every RELAY_JUMP_MS. While the hand has stopped it is not done at all —
+           jumping cannot fix a decoder with nothing to decode, and it threw away the very queue the
+           number above reports, which is how a wall ended up stuck on a frozen frame instead of
+           catching up. */
+        if (behind > 1.2 && !stalled && now - relayJumpAt > RELAY_JUMP_MS) {
           relayJumpAt = now;
-          try { castVideo.currentTime = b.end(b.length - 1) - 0.15; castVideo.playbackRate = 1; } catch (e) {}
+          try { castVideo.currentTime = buf.end(buf.length - 1) - 0.15; castVideo.playbackRate = 1; } catch (e) {}
           return;
         }
         var want = behind > 0.3 ? 1.25 : ((behind >= 0.12 && castVideo.playbackRate > 1) ? 1.06 : 1);
@@ -1454,6 +1479,16 @@
         castTell('Live', '', via);
       }
 
+      /* Is the server route carrying this lecture to this wall? On this campus the laptops and the
+         televisions sit on different networks and the direct path is dropped by the network on the way,
+         which is exactly why the server carries the picture instead. So a direct attempt that cannot
+         open is not a failed lecture, and must never be treated as one while the server route is alive:
+         until now both of the give-up calls below could hand a working room back to its schedule in the
+         middle of a lesson, which is the most visible way a cast here could break. */
+      function castServerCarrying() {
+        return Boolean(relayFed || relaySb || relayMs || (relayPending && relayPending.length));
+      }
+
       /** The lecture is not coming on this attempt: reopen the socket, which makes the server hand the
        *  lecture and the presenter's offer over again. Fast tries first, then a slower pace, then stop. */
       function castRetry(why) {
@@ -1467,9 +1502,18 @@
         var now = new Date().getTime();
         if (!castStartedAt) castStartedAt = now;
         if (castTries >= CAST_FAST_TRIES && now - castStartedAt > CAST_GIVE_UP_MS) {
+          /* The direct path never opened. That only ends the lecture if nothing else is bringing the
+             picture: while the server route is alive the class is watching, so stop pestering for a
+             direct connection and leave the working one alone. */
+          if (castServerCarrying()) {
+            castSay('The direct path is blocked on this network, so the lecture comes through the server.');
+            return;
+          }
           return castFailed('the picture never arrived from the presenter');
         }
         castTries++;
+        /* Only said while the wall is genuinely dark — this runs after the checks above, so a wall with
+           the lecture on it never sees it. */
         castSay('The lecture is still trying to reach this TV (try ' + castTries + '): ' + why + '.');
         castSoon(castTries <= CAST_FAST_TRIES ? CAST_FAST_MS : CAST_SLOW_MS, function () {
           try { if (castPc) castPc.close(); } catch (e) {}

@@ -23,7 +23,7 @@ import {
   updateCastSession,
   type SkippedScreen,
 } from '../api/castingApi';
-import { relayAvailable, startCastRelay, type CastRelay, type RelaySegment } from './castRelay';
+import { relayAvailable, startCastRelay, TIMESLICE_MS, type CastRelay, type RelaySegment } from './castRelay';
 
 export type CastPhase =
   | 'idle'
@@ -312,6 +312,26 @@ export function createFacultyCast(opts: CastOptions): FacultyCast {
   let lateRuns = 0;
   const LATE_MS = 700; // 250 ms asked for, twice over, and still nothing
   const LATE_RUNGS = 2;
+
+  /* A recorder that is late in a way no single block reveals.
+   *
+   *  LATE_MS only fires when one block takes more than twice as long as it was asked for. A laptop
+   *  doing PowerPoint and a browser at the same time often does not do that: it hands over each
+   *  quarter-second of picture every 0.45 s, steadily, forever. No block looks late, so nothing above
+   *  ever fired — yet the room is 0.2 s further from the teacher's actual screen after every single
+   *  block, which is ten seconds inside a minute and exactly the "sometimes five seconds, sometimes a
+   *  whole minute" a teacher reports. The honest question is not "was this block late?" but "how much
+   *  picture was the recorder asked for, against how much time it actually had?" — the difference
+   *  between those two, added up, is the delay being manufactured on this laptop, and the wall's own
+   *  report cannot see it because the stamp is written when the block comes OUT of the recorder. */
+  let encoderAge = 0;
+  let encoderFixAt = 0;
+  /** One long pause (garbage collection, a slide being redrawn) is a hiccup, not a state, so a single
+   *  block is only allowed to add this much to the debt. A shortfall in every block still reaches the
+   *  threshold in about six blocks, which is a second and a half of teaching. */
+  const GAP_COUNTED_MAX_MS = TIMESLICE_MS * 3;
+  const ENCODER_TRIM_MS = 1200;
+
   /** How far this file has already walked the capture down on its own account. */
   let encoderRung = 0;
   /** When the wall was last pulled back by starting its recording again. */
@@ -343,6 +363,20 @@ export function createFacultyCast(opts: CastOptions): FacultyCast {
     const gap = segAt ? now - segAt : 0;
     segAt = now;
     if (relayGated) { lateRuns = 0; return; } // the wire is already being held back, not the encoder
+    /* The quiet case, block by block: what was asked for against what this machine actually had. It
+       pays itself back when the recorder runs ahead again, and it is cleared when the recording is
+       started over, because starting over is what throws the backlog away. */
+    if (gap) encoderAge = Math.max(0, encoderAge + Math.min(gap, GAP_COUNTED_MAX_MS) - TIMESLICE_MS);
+    if (encoderAge >= ENCODER_TRIM_MS) {
+      encoderAge = 0;
+      if (now >= encoderFixAt) {
+        encoderFixAt = now + PIPE_FIX_MS;
+        const smaller = stepDownCapture();
+        const rebuilt = relieveRelay(now);
+        if (smaller || rebuilt) opts.onNotice?.('This laptop could not draw the picture as fast as it was asked, so the wall has been made lighter and started again to bring it back in step.', 'info');
+      }
+      return;
+    }
     if (gap > LATE_MS) lateRuns += 1;
     else if (lateRuns) lateRuns -= 1;
     if (lateRuns < LATE_RUNGS) return;
@@ -633,6 +667,11 @@ export function createFacultyCast(opts: CastOptions): FacultyCast {
     relay = null;
     relayMimeNow = '';
     relayInit = null;
+    /* A new recorder starts with nothing owing: the point of starting it again was to hand over the
+       backlog. The block interval starts fresh too, or the first block of the new recording would be
+       measured against the last block of the old one and look like a two-second hiccup. */
+    segAt = 0;
+    encoderAge = 0;
     if (relayRetryTimer !== null) { window.clearTimeout(relayRetryTimer); relayRetryTimer = null; }
     /* The judgements and the capture rung are NOT reset here.
        This function runs on every restart of the recorder, and it used to clear them — which made the
@@ -885,7 +924,11 @@ export function createFacultyCast(opts: CastOptions): FacultyCast {
        to tell a broken lesson from a normal one. The display itself reports what it is showing, so the
        number here is the delay in the room. */
     const ages = routed.map((p) => p.pipeAge).filter((a) => a > 0);
-    const worst = ages.length ? Math.max(...ages) : 0;
+    /* What the wall reports and what this laptop owes are two different stretches of the same journey:
+       the wall cannot see the picture still being encoded here, because a block is stamped when it
+       LEAVES the recorder, however long the recorder took to make it. Adding the two is the only way to
+       tell the teacher the delay he is actually standing in. */
+    const worst = Math.max(routed.length ? encoderAge : 0, ages.length ? Math.max(...ages) : 0);
     const route = routed.length
       ? ` Via the server${routed.length < peers.length ? ` for ${routed.map((p) => p.name).join(', ')}` : ''} — the classroom is on a different network.${
           worst ? ` The wall is ${(Math.round(worst / 100) / 10).toFixed(1)} s behind this screen${worst > 1200 ? ' and is being trimmed back.' : '.'}` : ' Measuring the delay to the wall…'

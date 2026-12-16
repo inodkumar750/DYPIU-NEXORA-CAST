@@ -238,6 +238,18 @@ export function createTvReceiver(opts: ReceiverOptions): TvReceiver {
   const RELAY_ASK_MS = 1000;
   /** When the ask was last sent. */
   let relayNeedAt = 0;
+  /** How long the picture may sit on the same frame before this wall calls itself stuck rather than
+   *  late. Longer than a normal frame gap, shorter than the two or three seconds a teacher will
+   *  accept before saying the wall has frozen. */
+  const RELAY_STALL_MS = 4000;
+  /** How often this wall may throw its queue away and jump to the newest picture. A jump costs a
+   *  re-decode from the nearest whole picture, which on a weak box is a visible blank, so one every
+   *  two seconds is already more than a class can stand. */
+  const RELAY_JUMP_MS = 2000;
+  /** When the last jump was made, and where the hand was when we last looked. */
+  let relayJumpAt = 0;
+  let relayLastTime = -1;
+  let relayPaintAt = 0;
 
   /** Is the class looking at a picture that came through the server right now? */
   const relayFeeding = () => Boolean(ms) && relayFed;
@@ -444,32 +456,52 @@ export function createTvReceiver(opts: ReceiverOptions): TvReceiver {
    */
   function catchUp() {
     if (!ms) return;
+    const now = Date.now();
+    /* Seconds of picture this wall holds and has not shown yet: the newest moment in the buffer minus
+       the moment being displayed. Everything inside that gap has already arrived and is only waiting,
+       which makes it the part of the delay a teacher feels and the laptop cannot see. -1 when there is
+       nothing to read. */
+    const behind = relayAhead();
     /* Once a second, tell the laptop how far into the lesson this wall has actually got. It is the one
        number that covers the whole journey — the laptop's encoder queue, its uplink, the server, and
        this TV's own buffer — every part of which looks empty from the laptop alone, and all of which
        together are what a teacher counts as the delay. Nothing is sent until a block really arrived
-       with a moment attached, so an old laptop that stamps nothing is never read as instant. Sent
+       with a moment attached, so an old laptop that stamps nothing is never read as instant. The
+       seconds still waiting in this player come off first, because the lesson the class can see is
+       that much older than the newest block to arrive: reporting the newest block plain called a wall
+       four seconds behind perfectly in step, so the laptop was never told to make itself lighter. Sent
        before the checks below: a wall that has stopped moving is exactly the one worth reporting. */
-    if (paintedStamp && Date.now() - echoAt >= ECHO_MS) {
-      echoAt = Date.now();
-      send({ t: 'relay-echo', sessionId: state.sessionId, stamp: paintedStamp });
+    if (paintedStamp && now - echoAt >= ECHO_MS) {
+      echoAt = now;
+      send({ t: 'relay-echo', sessionId: state.sessionId, stamp: Math.max(0, paintedStamp - behind * 1000) });
     }
     if (!video || !relayFed) return;
-    let behind = 0;
-    try {
-      const b = video.buffered;
-      if (!b.length) return;
-      behind = b.end(b.length - 1) - video.currentTime;
-    } catch {
-      return; // the buffer was being rebuilt under us
+    if (behind < 0) return; // nothing buffered, or a rewound buffer
+    /* Is the hand actually moving? A wall that has run out of pictures it can decode is not late, it
+       is stuck: the block carrying the next frame's whole picture never arrived intact, and nothing
+       already sitting in this queue can supply it. So the laptop is asked for a fresh one. Before
+       this, a wall in that state just held the same frame and the teacher watched the lecture stop. */
+    const time = Number(video.currentTime) || 0;
+    const stalled = now - relayPaintAt > RELAY_STALL_MS;
+    if (time !== relayLastTime) { relayLastTime = time; relayPaintAt = now; }
+    else if (stalled && !video.paused && now - relayNeedAt >= RELAY_ASK_MS) {
+      relayNeedAt = now;
+      send({ t: 'relay-need', sessionId: state.sessionId });
     }
-    if (!(behind >= 0)) return; // NaN or a rewound buffer
     if (behind > BEHIND_JUMP) {
-      try {
-        video.currentTime = b0(video) - 0.2;
-        video.playbackRate = 1;
-      } catch {
-        /* a seek while appending can fail; the next tick tries again */
+      /* A jump is held back until the slow route has plainly failed, then repeated at most once every
+         RELAY_JUMP_MS — one blank every two seconds is already more than a class can stand, and the
+         uncounted version jumped on every tick, which is what made the wall flicker. While the hand
+         has stopped it is not done at all: a seek cannot feed a decoder that has run dry, and it
+         threw away the very queue the number above is made of. */
+      if (!stalled && now - relayJumpAt >= RELAY_JUMP_MS) {
+        relayJumpAt = now;
+        try {
+          video.currentTime = b0(video) - 0.2;
+          video.playbackRate = 1;
+        } catch {
+          /* a seek while appending can fail; the next tick tries again */
+        }
       }
       return;
     }
@@ -489,6 +521,21 @@ export function createTvReceiver(opts: ReceiverOptions): TvReceiver {
   function b0(v: HTMLVideoElement): number {
     const b = v.buffered;
     return b.length ? b.end(b.length - 1) : NaN;
+  }
+
+  /** How many seconds of picture this wall holds but has not shown, or -1 when there is nothing to
+   *  read — no player yet, an empty buffer, a buffer being rebuilt mid-append, or a position that is
+   *  not a number. Callers treat -1 as "do not act on it". */
+  function relayAhead(): number {
+    if (!video) return -1;
+    try {
+      const b = video.buffered;
+      if (!b.length) return -1;
+      const ahead = b.end(b.length - 1) - video.currentTime;
+      return ahead >= 0 ? ahead : -1;
+    } catch {
+      return -1;
+    }
   }
 
   const stopCatchUp = () => {
