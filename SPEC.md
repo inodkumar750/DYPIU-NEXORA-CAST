@@ -1345,3 +1345,49 @@ wake-on-LAN is off must come back as `refused` with the setting named — not as
 - [ ] The certificate is nowhere in the repo (`git status` clean after running the tool) and nowhere in
       chat.
 - [x] SPEC written before code, and no CMS button shipped before the thing behind it exists.
+
+---
+
+## 5n. A classroom is three boxes and nothing else (supersedes the picking list in 5l)
+
+**Why.** 5l let a tick grab "any display filed under no classroom" and, failing that, write a row on
+paper. Both made rows he never asked for: a TV from another room moved without being told, and a
+"700 Projector" that had never reported in sat under the room reading *Offline · never reported in*.
+Under the boxes the editor then laid a second list — "Or pick a display that is already paired" plus
+"Show the 13 other registered displays" — so the same room appeared twice, once as slots and once as
+machines, with an online/offline column the teacher can do nothing about. His words: tick Projector,
+L-TV, R-TV and it casts there; nothing extra to add, no pairing code.
+
+**What a tick means now.** Ticking a part books **the address of that part** — `<ROOM>-PROJ`,
+`<ROOM>-LTV`, `<ROOM>-RTV`, the ids `roleScreenId()` already generates — and nothing else. Never a
+display: the editor no longer reaches into the register and moves a machine that belongs to another
+room, and it no longer refuses because "every display is already filed". A cast to the room reaches
+exactly the addresses booked there.
+
+**How a display takes an address, with no pairing code.** The address is typed once, on the display,
+by whoever mounts it. `public/tv-compat.html` already reads `?screen=<id>` / `?tv=<id>` and keeps it in
+`nexora_screen_id`, so a browser kiosk set to `?screen=700-LTV` *is* 700 L-TV for as long as the
+bookmark lives; the heartbeat at `POST /device/:screenId/heartbeat` then marks that same row Online.
+The address on the box is the string to type — the teacher never pairs, never types, and sees no code.
+
+**What the box says.** A booked address that has never reported reads "Booked · set this TV to
+`700-LTV` once" — a booking waiting for hardware, not a broken screen. Once the display phones home the
+box shows the machine that answered it (`700 L-TV · online now`, or `seen 2 h ago`). Displays filed
+under the room that are not one of the three parts get one quiet line — `Also in this room:
+DYPIU-TV-9201` — with no checkbox list under it; that register stays in Screen Management.
+
+**Files.** `src/components/smartcast/CastTimetable.tsx` (`toggleRole` on-branch, `adoptLooseDisplay`
+removed, picker list removed from the classroom editor, box wording). No server change: the address has
+always been the row the heartbeat needs (`server/services/castClassrooms.js` requires an active screen
+row, which is why booking a row on paper is correct — labelling it was the bug).
+
+## 3n. Acceptance checklist (this change)
+
+- [ ] Ticking L-TV in a room with a spare TV registered elsewhere does **not** move that TV; it books
+      `<ROOM>-LTV` and says so in the box.
+- [ ] A classroom editor with 20 registered displays shows three boxes and one quiet "also in this
+      room" line — no picker list, no "Show the N other registered displays".
+- [ ] `?screen=<id>` on the compat player takes the address with no pairing code and the row goes
+      Online within a heartbeat.
+- [ ] Unticking releases only that address; the other two boxes keep what they stood for.
+- [x] `npx tsc --noEmit` clean, `npm run build` exit 0.
