@@ -6,7 +6,6 @@ export const ALL_ADMIN_MENUS: { id: PageRoute; label: string; description: strin
   { id: 'playlists', label: 'Playlists', description: 'Build & preview TV / Standy loops' },
   { id: 'campaigns', label: 'Campaigns', description: 'Schedule & manage signage campaigns' },
   { id: 'screens', label: 'Screen Management', description: 'Register displays & launch player' },
-  { id: 'groups', label: 'Screen Groups', description: 'Manage floor & building groups' },
   { id: 'publishing', label: 'Publishing', description: 'Push sync jobs & retry queue' },
   { id: 'monitoring', label: 'Monitoring', description: 'Live screen health & heartbeats' },
   { id: 'control', label: 'Control Center', description: 'Command all screens on the network at once' },
@@ -20,7 +19,7 @@ export const ALL_ADMIN_MENUS: { id: PageRoute; label: string; description: strin
 
 export const DEFAULT_MENUS_BY_ROLE: Record<UserRole, PageRoute[]> = {
   'Super Administrator': ALL_ADMIN_MENUS.map((m) => m.id),
-  'IT Administrator': ['dashboard', 'screens', 'groups', 'publishing', 'monitoring', 'control', 'notifications', 'reports', 'settings', 'smartcast'],
+  'IT Administrator': ['dashboard', 'screens', 'publishing', 'monitoring', 'control', 'notifications', 'reports', 'settings', 'smartcast'],
   'Content Manager': ['dashboard', 'media', 'playlists', 'campaigns', 'publishing', 'notifications'],
   'Monitoring User': ['dashboard', 'monitoring', 'reports'],
   // A teacher gets the portal and nothing else; App.tsx turns that single menu into the portal

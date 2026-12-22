@@ -475,10 +475,10 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
               </div>
               <button
                 type="button"
-                onClick={() => onNavigate('groups')}
+                onClick={() => onNavigate('screens')}
                 className="text-[13px] font-semibold text-[#500071] hover:text-[#8A2A78] shrink-0"
               >
-                Groups →
+                Screens →
               </button>
             </div>
             <HorizontalBarChart items={buildingBars} unit=" online" />
