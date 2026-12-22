@@ -208,7 +208,7 @@ export const CampaignPerformanceChart: React.FC<{ data: PerformancePoint[] }> = 
       <div className="rounded-xl border border-dashed border-[#E6E0EC] bg-[#FAF8FC] px-6 py-10 text-center">
         <p className="type-card-title text-[#290044]">No playback data yet</p>
         <p className="type-support text-[#645573] mt-1">
-          This chart fills in automatically once paired screens start playing content.
+          This chart fills in automatically once connected screens start playing content.
         </p>
       </div>
     );

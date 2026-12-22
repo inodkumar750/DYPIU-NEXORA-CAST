@@ -1391,3 +1391,37 @@ row, which is why booking a row on paper is correct — labelling it was the bug
       Online within a heartbeat.
 - [ ] Unticking releases only that address; the other two boxes keep what they stood for.
 - [x] `npx tsc --noEmit` clean, `npm run build` exit 0.
+
+## 5o. Pairing codes are gone — a TV connects directly (December 2026)
+
+The student's call: "remove that pairing with code system, it should connect directly… show waiting
+for connection with the logo in the center." A display is now known only by its **Screen ID**
+(`<ROOM>-PROJ` / `<ROOM>-LTV` / `<ROOM>-RTV`, or anything the IT desk registers). Whoever mounts the
+TV types that ID once into the Nexora app (or a `?screen=` URL); the TV reports in by itself on the
+next poll. Nothing on any screen ever shows a six-character code again.
+
+- A TV with no Screen ID set shows the **waiting slate**: logo centred on the dark wall, "Waiting for
+  connection", the room's address spelled out, and where to file it. It is passive — no API calls —
+  so it renders even when the server is unreachable, and it posts nothing to the DYPIU OS loader so
+  BACK still goes home.
+- `?pair=1` keeps its URL but means **forget the stored id** (the loader's repair path). It clears
+  `nexora_screen_id` / `nexora_device_key` and shows the slate.
+- Removed end-to-end: `/device/pair/start`, `/control/pending-pairings`, `/screens/pair-verify`,
+  `/me/pair`, `server/services/pairing.js`, `PairingSlate` / `DisplayCodeChip` / `TvPairingPage`,
+  the Faculty Portal pair-by-code card, Control Center's "New TVs found" section, and Screen
+  Management's "Pair a TV" button + modal. The `pairing_requests` table stays (migration 004, kept
+  as history); nothing reads it.
+- The TV's visible screen is the server-served player, so **no APK rebuild is needed** for any of
+  this. The APK's first-run hint strings still mention a pairing code; cleaning those needs a
+  CI-signed release build and is deliberately deferred.
+
+## 3o. Acceptance checklist (this change)
+
+- [x] `npx tsc --noEmit` clean; `npm run build` exit 0; every touched server file passes `node --check`.
+- [x] No caller of any deleted pairing route remains in `src/` or `server/` (grep-verified).
+- [ ] A fresh TV app with no id shows the waiting slate with the logo centred — no code anywhere.
+- [ ] Setting the TV's Screen ID to a filed address (e.g. `313-LTV`) makes it join within seconds and
+      the classroom's box goes Online.
+- [ ] `/tv?…&pair=1` forgets the id and returns to the waiting slate.
+- [ ] A screen row registered but never connected reads "Not connected yet / Waiting to connect",
+      never a pairing code.

@@ -3,7 +3,6 @@ import {
   BellRing,
   CalendarClock,
   History,
-  KeyRound,
   MonitorCheck,
   MonitorOff,
   ScreenShare,
@@ -14,14 +13,10 @@ import {
   ClassroomOption,
   CastLecture,
   CastSession,
-  DisplayState,
   FacultyPortal,
   getCastSecurePort,
   getFacultyPortal,
   getMyCastHistory,
-  getMyDisplay,
-  pairDisplayByCode,
-  PairedDisplay,
 } from '../api/castingApi';
 import { CastState, createFacultyCast, FacultyCast } from '../cast/facultyCast';
 import { useFacultyAlerts } from '../cast/facultyAlerts';
@@ -133,19 +128,6 @@ const needsSecureAddress = () => {
 
 /** How a room reads in the dropdown: the number on the door first (that is what the teacher looks
     for), then how many displays it holds and how many of them could take the cast right now. */
-/* The pairing box wants one code per display, but a room usually has several screens in it and walking
-   between the laptop and each television is nobody's job. So the box takes as many codes as it is given —
-   six characters per display, run together or separated by anything at all, because the TV paints its code
-   in two groups of three and a space inside one code is not a break between two of them. */
-const PAIR_CODE_LEN = 6;
-const PAIR_MAX_CODES = 8;
-const pairChars = (raw: string) =>
-  raw.toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, PAIR_CODE_LEN * PAIR_MAX_CODES);
-const pairCodesOf = (chars: string) =>
-  (chars.match(/.{1,6}/g) || []).filter((c) => c.length === PAIR_CODE_LEN);
-/** Shown in six-character groups so it is visible where one display's code ends and the next begins. */
-const pairCharsShown = (chars: string) => chars.replace(/(.{6})(?=.)/g, '$1 ');
-
 function roomChoiceLabel(c: ClassroomOption) {
   if (c.screens.length === 0) return `${c.name} — no display linked yet`;
   const plural = c.screens.length === 1 ? '' : 's';
@@ -165,13 +147,6 @@ export const FacultyPortalPage: React.FC<Props> = ({ pushToast }) => {
      it; a display the admin has not filed under any classroom is still picked by itself. Exactly one
      of these two is set at a time. */
   const [classroomId, setClassroomId] = useState('');
-  /* The displays from the last PAIR press, kept as a group. A room number is the normal way to say
-     "all of them", but it only exists once the classroom list knows that room and these screens are
-     filed under it — and a teacher who has just paired a projector and two TVs in a room the list has
-     never heard of has no such option. Rather than fall back to the last code alone (which is what
-     left two of his three screens dark), the batch is held here and a cast goes to every one of them
-     in the same press. Cleared when he picks a room or a single display himself. */
-  const [castGroup, setCastGroup] = useState<{ screenId: string; name: string }[]>([]);
   const [lectureId, setLectureId] = useState('');
   /* "This class is not on today's list" — the deliberate second way to start a cast (a substitute
      period, a lecture moved to another day). Off by default, turned off again by picking a real
@@ -190,16 +165,9 @@ export const FacultyPortalPage: React.FC<Props> = ({ pushToast }) => {
   /* In the Nexora window the reminder setup starts folded away (the app already delivers reminders);
      this is flipped by the two buttons on the one-line strip below. */
   const [remindersOpen, setRemindersOpen] = useState(false);
-  /* Pairing by the code on the TV's screen. `paired` holds the display that was just adopted so its
-     card appears immediately — the portal list is only refreshed by the next poll, and a TV needs a
-     few seconds to notice it has been paired, so `paired` is re-read on its own until it is ready. */
-  const [pairCode, setPairCode] = useState('');
-  const [pairBusy, setPairBusy] = useState(false);
-  const [pairError, setPairError] = useState('');
-  const [pairNote, setPairNote] = useState('');
-  const [paired, setPaired] = useState<DisplayState | null>(null);
-  const [pairWatching, setPairWatching] = useState(false);
-  const pairWatch = useRef<number | null>(null);
+  /* Pairing codes are gone: a classroom's displays connect directly by their Screen IDs
+     (313-PROJ, 313-LTV, 313-RTV), which the IT desk files under Smart Cast → Timetable →
+     Classrooms. The portal only needs to pick the room; nothing is adopted from here. */
   /* Server clock ↔ this machine's clock, re-anchored by every successful portal poll. */
   const clockAnchor = useRef<{ campus: number; local: number } | null>(null);
   /* True after the portal has suggested a classroom/display for the first time this visit. */
@@ -335,164 +303,18 @@ export const FacultyPortalPage: React.FC<Props> = ({ pushToast }) => {
 
   const casting = castState.phase !== 'idle';
 
-  /* Stop watching a just-paired display when the page goes away. */
-  useEffect(
-    () => () => {
-      if (pairWatch.current) window.clearInterval(pairWatch.current);
-    },
-    []
-  );
-
-  /**
-   * Re-read a display that was just paired until it says it is ready.
-   * The TV asks about its code every three seconds, so the wait is normally one or two rounds; twelve
-   * rounds is long enough to cover a slow network, after which the card simply shows what the display
-   * really reports (offline, or no WebRTC) instead of hanging on "waiting".
-   */
-  const watchPaired = useCallback((id: string) => {
-    if (pairWatch.current) window.clearInterval(pairWatch.current);
-    setPairWatching(true);
-    let tries = 0;
-    const stop = () => {
-      if (pairWatch.current) window.clearInterval(pairWatch.current);
-      pairWatch.current = null;
-      setPairWatching(false);
-    };
-    pairWatch.current = window.setInterval(async () => {
-      tries += 1;
-      let d: DisplayState | null = null;
-      try {
-        d = await getMyDisplay(id);
-      } catch {
-        /* the display cannot answer yet: keep the card as it is and try again */
-      }
-      if (d) setPaired(d);
-      if ((d && d.ready) || tries >= 12) stop();
-    }, 3000);
-  }, []);
-
-  /** Any typing is reduced to code characters — spaces, commas and line breaks are all welcome. */
-  const setPairChars = (raw: string) => {
-    setPairCode(pairChars(raw));
-    setPairError('');
-  };
-
-  /**
-   * Pair every whole code in the box, one after another, in one press.
-   *
-   * Three televisions in one classroom is the normal case, not the exception, and the old box held exactly
-   * six characters: pair one, clear, walk to the next TV, read its number, pair it, walk again — while the
-   * first code is running out. So the box now holds up to eight codes and PAIR works through them in order.
-   * One at a time is still what happens on the server (a code stands for one display), but the teacher only
-   * has to act once, and a code that fails is named with its reason while the others still go through.
-   */
-  const pairByCode = async () => {
-    const codes = pairCodesOf(pairCode);
-    if (!codes.length) {
-      setPairError('Each code on a TV is six characters long.');
-      return;
-    }
-    setPairBusy(true);
-    setPairError('');
-    setPairNote('');
-    /* The room he has already chosen (or the room today's lecture names) travels with each code, so the
-       server files the display there instead of guessing from the timetable and often filing nothing.
-       A room only exists to the server by its name on the classroom list; a lecture's typed room name is
-       offered too — the server ignores a name it does not know rather than mis-filing the display. */
-    const roomName =
-      (portal?.classrooms || []).find((c) => c.classroomId === classroomId)?.name ||
-      (portal?.todayLectures || []).find((l) => l.id === lectureId)?.roomName ||
-      '';
-    const ok: PairedDisplay[] = [];
-    const failed: string[] = [];
-    for (const code of codes) {
-      try {
-        ok.push(await pairDisplayByCode(code, roomName || undefined));
-      } catch (err: any) {
-        failed.push(`${code} — ${err?.message || 'that code did not pair'}`);
-      }
-    }
-    setPairBusy(false);
-    if (!ok.length) {
-      setPairError(failed.join(' · ') || 'Those codes did not pair. Check the characters each TV is showing.');
-      return;
-    }
-    const last = ok[ok.length - 1];
-    /* Picking what the server just created also stops the portal from suggesting a different room on
-       the next poll. The refreshed list decides how it is picked: displays the server filed under a
-       classroom are chosen as that classroom (the teacher casts a room, not one of its TVs), displays it
-       left unfiled are kept as the batch he just paired, so one START CASTING still reaches all of them. */
-    autoPicked.current = true;
-    setPaired(last.display);
-    setPairCode('');
-    watchPaired(last.screenId);
-    const fresh = await load();
-    const mine = new Set(ok.map((r) => r.screenId));
-    const filed =
-      (fresh?.classrooms || []).sort(
-        (a, b) =>
-          b.screens.filter((s) => mine.has(s.screenId)).length - a.screens.filter((s) => mine.has(s.screenId)).length,
-      ).find((c) => c.screens.some((s) => mine.has(s.screenId))) || null;
-    /* Which of the batch the chosen target actually covers. A room reaches only the screens filed under
-       it, so anything the pairing left outside that room is named in the note instead of silently
-       staying dark during the lesson. */
-    /* The pairing answer carries the display's own state, but a code that had already been adopted can
-       come back without it, so a name is taken from whatever the server did send. */
-    const nameOf = (r: PairedDisplay) => r.display?.name || r.screenId;
-    const covered = new Set(filed ? filed.screens.map((s) => s.screenId) : []);
-    const outside = ok.filter((r) => !covered.has(r.screenId));
-    if (filed && !outside.length) {
-      /* The room holds every display he just paired: cast the room, which is the normal thing and also
-         reaches any other screen in that room he did not have to pair himself. */
-      setClassroomId(filed.classroomId);
-      setScreenId('');
-      setCastGroup([]);
-    } else if (ok.length > 1) {
-      /* The room misses at least one of them (or there is no room at all yet). Then the batch itself is
-         the target: one press reaches every screen he gave a code for, which is what he asked for, and
-         the note says why the room number was not used. */
-      setClassroomId('');
-      setScreenId('');
-      setCastGroup(ok.map((r) => ({ screenId: r.screenId, name: nameOf(r) })));
-    } else {
-      setClassroomId(filed ? filed.classroomId : '');
-      setScreenId(filed ? '' : last.screenId);
-      setCastGroup([]);
-    }
-    const groupNote =
-      !filed && ok.length > 1
-        ? ` — a cast now goes to all ${ok.length} of them together${roomName ? ` (they are not filed under ${roomName} on the classroom list yet)` : ''}. If it says you are not scheduled there, tick “This class is not on today’s list” and press START CASTING again`
-        : filed && outside.length
-        ? ` — ${outside.map(nameOf).join(', ')} ${outside.length === 1 ? 'is' : 'are'} not on ${filed.name}'s display list yet, so the cast goes to all ${ok.length} you paired; the admin can add ${outside.length === 1 ? 'it' : 'them'} under Smart Cast → Timetable → Classrooms`
-        : filed
-        ? ` — they are filed under ${filed.name}, so a cast to this room reaches all of them at once`
-        : '';
-    const summary = ok.length === 1 ? last.message : `${ok.length} displays paired${groupNote}.`;
-    setPairNote(failed.length ? `${summary} Not paired: ${failed.join('; ')}.` : summary);
-    pushToast(summary, 'success');
-  };
-
-  /* Whole codes sitting in the box right now: one per display he means to add with this press. */
-  const pairQueue = pairCodesOf(pairCode);
-
-  /* A named group only speaks when no room was chosen: a room is the wider instruction and the server
-     takes one instruction per press. Fewer than two screens is not a group, it is a single display. */
-  const groupScreens = classroomId || castGroup.length < 2 ? [] : castGroup.map((g) => g.screenId);
-
   const begin = async () => {
-    if (!screenId && !classroomId && !groupScreens.length) {
+    if (!screenId && !classroomId) {
       pushToast('Choose the classroom first.', 'error');
       return;
     }
     setBusy(true);
     try {
       /* One press, every display in the room: the server answers with one session per screen, and
-         any screen that could not take it (TV off, another cast running) is reported separately.
-         With no room number to speak of, the same thing happens to the displays he named by code. */
+         any screen that could not take it (TV off, another cast running) is reported separately. */
       await engine.start({
         classroomId: classroomId || undefined,
-        screenId: classroomId || groupScreens.length ? undefined : screenId,
-        screenIds: groupScreens.length ? groupScreens : undefined,
+        screenId: classroomId ? undefined : screenId,
         lectureId: lectureId || undefined,
         audio,
         /* Only meaningful when no lecture is tied to the cast — the server treats it as the faculty
@@ -536,7 +358,6 @@ export const FacultyPortalPage: React.FC<Props> = ({ pushToast }) => {
   const pickLecture = (l: CastLecture) => {
     setLectureId(l.id);
     setUnscheduled(false);   // this one *is* on today's list, so the off-timetable claim is off
-    setCastGroup([]);        // a new class is a new target; the last pairing batch is not carried into it
     // A lecture whose classroom is only typed text has no display to switch to: the current pick is
     // kept and the reason is said out loud, instead of silently blanking the display box.
     const room =
@@ -556,13 +377,9 @@ export const FacultyPortalPage: React.FC<Props> = ({ pushToast }) => {
     }
   };
 
-  /* A display paired by its code is not in the polled list yet (the portal refreshes every 20 s and the
-     TV itself needs a few seconds), so the freshly-read state stands in until the list catches up. */
   const display = useMemo(
-    () =>
-      (portal?.displays || []).find((d) => d.screenId === screenId)
-      || (screenId && paired && paired.screenId === screenId ? paired : null),
-    [portal, screenId, paired]
+    () => (portal?.displays || []).find((d) => d.screenId === screenId) || null,
+    [portal, screenId]
   );
 
   /** The chosen room, with its displays. */
@@ -574,34 +391,20 @@ export const FacultyPortalPage: React.FC<Props> = ({ pushToast }) => {
   /** Displays the classroom list does not cover — a projector never filed under a room number. */
   const looseScreens = useMemo(() => {
     const filed = new Set((portal?.classrooms || []).flatMap((c) => c.screens.map((s) => s.screenId)));
-    const list = (portal?.displays || []).filter((d) => !filed.has(d.screenId));
-    /* A display paired by its code a moment ago is not in the polled list yet — the portal refreshes
-       every 20 s — and on a day with no lecture it is not filed under a classroom either, so it had no
-       option at all. The pairing had already chosen it (and START CASTING was enabled), but the box
-       fell back to "Choose a classroom…": the right television selected, and nothing to show it. Its
-       own entry stands in until the poll catches up. */
-    if (screenId && !classroomId && paired && paired.screenId === screenId && !filed.has(screenId)
-        && !list.some((d) => d.screenId === screenId)) {
-      list.push(paired);
-    }
-    return list;
-  }, [portal, screenId, classroomId, paired]);
+    return (portal?.displays || []).filter((d) => !filed.has(d.screenId));
+  }, [portal]);
 
   /* Floors in the same order every other classroom list uses (1st, then 7th down to 2nd, unnumbered rooms
      under Ground Floor), so a teacher hunting for room 700 looks in the same place here as in the console. */
   const roomOptions = sortClassrooms(portal?.classrooms || []);
   /* Rooms come in two kinds now. "Today" are the ones this teacher's timetable names for today; the
      others are every classroom on the classroom list that has a display filed under it, which the
-     server used to leave out — so a teacher standing in front of a paired TV could see a dropdown with
+     server used to leave out — so a teacher standing in front of a connected TV could see a dropdown with
      no room numbers in it at all. They are kept apart by heading so an exam invigilation or a swapped
      room is clearly not one of today's own classes (the "not on today's list" switch below covers it). */
   const myRooms = roomOptions.filter((c) => c.scheduledToday !== false);
   const otherRooms = roomOptions.filter((c) => c.scheduledToday === false);
-  const pickedLabel = room
-    ? room.name
-    : castGroup.length > 1
-    ? `All ${castGroup.length} displays just paired`
-    : display?.name || '';
+  const pickedLabel = room ? room.name : display?.name || '';
 
   // Today's rooms that are only a name so far: their lectures show on the left, but there is no
   // screen to pick. Listed once each, in timetable order.
@@ -866,25 +669,13 @@ export const FacultyPortalPage: React.FC<Props> = ({ pushToast }) => {
             </StepBlock>
 
             <StepBlock n={2} title="Classroom" note="Pick the room the class is in. The lesson goes to every display filed under that room number.">
-              {/* Two ways to say where the lesson goes, one under the other because they are the same
-                  decision: pick a room the timetable already knows, or hand over the code a TV that
-                  nobody has registered yet is showing. */}
+              {/* Where the lesson goes: one room choice. A TV reaches this list by itself once the IT
+                  desk files its Screen ID under the room — there is no code to hand over from here. */}
               <div className="space-y-2">
               <select
-                value={classroomId ? `room:${classroomId}` : castGroup.length > 1 ? 'group:' : screenId ? `scr:${screenId}` : ''}
+                value={classroomId ? `room:${classroomId}` : screenId ? `scr:${screenId}` : ''}
                 onChange={(e) => {
                   const v = e.target.value;
-                  setPairNote('');
-                  setPairError('');
-                  if (v === 'group:') {
-                    /* He went back to the batch he paired after looking at the room list: the group is
-                       still what he means, so only the room/single pick is cleared. */
-                    setClassroomId('');
-                    setScreenId('');
-                    return;
-                  }
-                  /* Any other choice is him naming the target himself, which retires the batch. */
-                  setCastGroup([]);
                   if (v.startsWith('room:')) {
                     setClassroomId(v.slice(5));
                     setScreenId('');
@@ -900,14 +691,6 @@ export const FacultyPortalPage: React.FC<Props> = ({ pushToast }) => {
                 className="w-full px-4 py-3 rounded-lg border border-[#D8CEDF] bg-white text-[16px] text-[#1A1025] focus:outline-none focus:ring-2 focus:ring-[#8A2A78] focus:border-[#8A2A78]"
               >
                 <option value="">Choose a classroom…</option>
-                {/* The batch he paired a moment ago, offered as one target: the room number that would
-                    say the same thing does not exist yet, and picking them one at a time would mean a
-                    cast per screen. Naming them in the label keeps it clear what one press reaches. */}
-                {castGroup.length > 1 && (
-                  <option value="group:">
-                    {`All ${castGroup.length} displays just paired (${castGroup.map((g) => g.name).join(', ')})`}
-                  </option>
-                )}
                 {/* The number on the door is the whole choice: a room with a projector and two TVs is
                     one option and the lesson goes to all three. Below it, the rare display that no
                     room number covers yet. */}
@@ -959,86 +742,6 @@ export const FacultyPortalPage: React.FC<Props> = ({ pushToast }) => {
                 </p>
               )}
                 </div>
-
-                {/* The TV-side half of the same choice: a freshly installed player sits on its code
-                    screen with nowhere to type the code, because the page that used to take it is an
-                    admin page. The server registers the screen, switches casting on for it and files it
-                    under the room this teacher is teaching in today. */}
-                <div className="mx-auto w-full max-w-2xl rounded-xl border-2 border-[#500071]/25 bg-[#FAF7FC] p-5 sm:p-6 space-y-3.5">
-                  <span className="flex items-center justify-center gap-2.5 text-[19px] font-bold text-[#290044]">
-                    <KeyRound className="w-5 h-5 shrink-0" /> Pair this room&apos;s displays
-                  </span>
-                  <input
-                    value={pairCharsShown(pairCode)}
-                    onChange={(e) => setPairChars(e.target.value)}
-                    onKeyDown={(e) => {
-                      if (e.key !== 'Enter') return;
-                      e.preventDefault();
-                      if (!pairBusy) pairByCode();
-                    }}
-                    placeholder="Codes from the TVs, one after another"
-                    aria-label="Pairing codes shown on the TVs, six characters each"
-                    autoComplete="off"
-                    autoCapitalize="characters"
-                    spellCheck={false}
-                    maxLength={PAIR_CODE_LEN * PAIR_MAX_CODES + PAIR_MAX_CODES}
-                    className="mx-auto block w-full max-w-md px-4 py-3.5 rounded-lg border-2 border-[#D8CEDF] bg-white text-center text-[26px] font-bold uppercase tracking-[0.35em] text-[#1A1025] placeholder:font-normal placeholder:normal-case placeholder:tracking-normal placeholder:text-[15px] placeholder:text-[#A99BB5] focus:outline-none focus:ring-2 focus:ring-[#8A2A78] focus:border-[#8A2A78]"
-                  />
-                  <button
-                    type="button"
-                    onClick={pairByCode}
-                    disabled={pairBusy || pairQueue.length === 0}
-                    className="mx-auto flex w-full max-w-md items-center justify-center gap-2 px-6 py-3 rounded-lg bg-[#500071] hover:bg-[#8A2A78] active:bg-[#290044] text-white text-[16px] font-bold tracking-wide focus:outline-none focus-visible:ring-2 focus-visible:ring-[#EEE3B0] disabled:opacity-50 transition-colors"
-                  >
-                    {pairBusy
-                      ? 'Pairing…'
-                      : pairQueue.length > 1
-                        ? `PAIR ALL ${pairQueue.length}`
-                        : 'PAIR'}
-                  </button>
-                  {pairError && (
-                    <p className="flex items-start gap-1.5 text-[14px] text-red-700 leading-snug">
-                      <TriangleAlert className="w-4 h-4 mt-0.5 shrink-0" /> {pairError}
-                    </p>
-                  )}
-                </div>
-
-              {/* The same three steps the TV itself lists, from this end: a teacher reading either one
-                  gets the same answer. Shown while nothing is chosen yet. */}
-              {!room && !display && !pairNote && (
-                <ol className="mx-auto max-w-2xl list-decimal list-inside space-y-1 text-[14px] text-[#645573] leading-relaxed">
-                  <li>Switch the TV on and open the Nexora player — it shows a six-character code.</li>
-                  <li>Put this laptop on the same Wi-Fi network as the TV.</li>
-                  <li>
-                    Type those six characters in the box above and press PAIR. More than one screen in
-                    the room? Read all of their codes into the same box and press PAIR once.
-                  </li>
-                </ol>
-              )}
-              {pairNote && (
-                <p className="flex items-start gap-2 text-[15px] text-emerald-700 leading-snug">
-                  <MonitorCheck className="w-5 h-5 mt-0.5 shrink-0" /> {pairNote}
-                </p>
-              )}
-              {/* A room usually has more than one screen in it, and the card is singular ("Pair a
-                  display"), so after the first one a teacher with three TVs reasonably concludes the
-                  other two belong somewhere else. The box now takes every code at once, so say that
-                  here — and say the part that is actually on his mind: after this there is no code to
-                  type at cast time, only the room. */}
-              {pairNote && (
-                <p className="text-[14px] text-[#645573] leading-snug">
-                  More displays in this room? Their codes go in the same box, one after another, and one
-                  press of PAIR pairs all of them — each display is paired once, ever. After that there
-                  is nothing to type while casting: pick this classroom and the lecture reaches every
-                  screen filed under it together. A code is good for ten minutes, so use the ones the
-                  TVs are showing right now.
-                </p>
-              )}
-              {pairWatching && (
-                <p className="text-[14px] text-[#645573] leading-snug">
-                  Waiting for the display to come online — this line updates by itself.
-                </p>
-              )}
 
               {/* The room the teacher picked, screen by screen: a class of thirty finds out fast that
                   one of the three TVs is dark, so say it here, before the lecture starts. */}
@@ -1114,7 +817,7 @@ export const FacultyPortalPage: React.FC<Props> = ({ pushToast }) => {
             <button
               type="button"
               onClick={begin}
-              disabled={busy || !portal.canCast || (!screenId && !classroomId && !groupScreens.length)}
+              disabled={busy || !portal.canCast || (!screenId && !classroomId)}
               className="inline-flex items-center gap-2.5 px-8 py-4 rounded-xl bg-[#500071] text-white text-[17px] font-bold tracking-wide hover:bg-[#8A2A78] active:bg-[#290044] transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#EEE3B0] disabled:opacity-50"
             >
               <ScreenShare className="w-6 h-6" />

@@ -79,9 +79,8 @@ import { NotificationsPage } from './pages/NotificationsPage';
 import { UserManagementPage } from './pages/UserManagementPage';
 import { SettingsPage } from './pages/SettingsPage';
 import { TvPlayerPage } from './pages/TvPlayerPage';
-import { DisplayCodeChip } from './components/tv/DisplayCodeChip';
 import { LoginPage } from './pages/LoginPage';
-import { TvPairingPage } from './pages/TvPairingPage';
+import { TvWaitingPage } from './pages/TvWaitingPage';
 import { SmartCastPage } from './pages/SmartCastPage';
 import { FacultyPortalPage } from './pages/FacultyPortalPage';
 import { FacultyPortalHeader } from './components/smartcast/FacultyPortalHeader';
@@ -106,7 +105,7 @@ export default function App() {
   const [activeRoute, setActiveRoute] = useState<PageRoute>(
     isPlayerUrl ? 'player' : isPortalUrl ? 'faculty' : 'dashboard'
   );
-  // A kiosk TV remembers the screen it was paired with; with none (or ?pair=1) it shows a pairing code instead.
+  // A kiosk TV remembers its Screen ID; with none (or ?pair=1, which forgets it) it shows the waiting slate instead.
   const storedScreenId = (() => {
     try {
       return window.localStorage.getItem('nexora_screen_id') || '';
@@ -294,9 +293,9 @@ export default function App() {
       if (feed.groups) setGroups(feed.groups);
       if (feed.settings) setSettings(feed.settings);
     } catch (err: any) {
-      // Only "this display is not in Screen Management" justifies a new pairing. Forget the pairing
-      // we hold, then hand the wall a fresh code for the IT team to adopt; the old Android app cannot
-      // clear its own copy of the id, so the URL says ?pair=1 as well.
+      // Only "this Screen ID is not in Screen Management" justifies giving up on it. Forget the id
+      // we hold and show the waiting slate until the IT desk files a display for this room; the old
+      // Android app cannot clear its own copy of the id, so the URL says ?pair=1 (forget) as well.
       if (err?.status === 404) {
         try {
           window.localStorage.removeItem('nexora_screen_id');
@@ -1004,15 +1003,11 @@ export default function App() {
   const offlineCount = screens.filter((s) => s.connectionStatus === 'Offline').length;
   const totalMediaCount = mediaAssets.length;
 
-  if (needsPairing) return <TvPairingPage />;
+  if (needsPairing) return <TvWaitingPage />;
 
   if (activeRoute === 'player') {
     return (
       <>
-      {/* A paired display still has to be reachable: the code it shows is its own, so the app never
-          needs reinstalling to cast again. Rendered before the player and left below the cast layer
-          (z-70 against the layer's z-85), so a live lecture hides it without any coordination. */}
-      {launchKioskMode && launchScreenId ? <DisplayCodeChip screenId={launchScreenId} /> : null}
       <TvPlayerPage
         screens={screens}
         playlists={playlists}
@@ -1302,13 +1297,13 @@ export default function App() {
       >
         <div className="space-y-4 text-xs text-[#645573] leading-relaxed">
           <p>
-            <strong className="text-[#290044]">Live server data:</strong> Media uploads, playlists, campaigns, schedules, pairing codes and publishing all persist to the NEXORA API (MySQL + the dynamic uploads folder). Empty lists mean nothing has been created yet — add content and it appears on the paired TVs.
+            <strong className="text-[#290044]">Live server data:</strong> Media uploads, playlists, campaigns, schedules and publishing all persist to the NEXORA API (MySQL + the dynamic uploads folder). Empty lists mean nothing has been created yet — add content and it appears on the connected TVs.
           </p>
           <div className="p-3.5 rounded-xl bg-[#FAF8FC] border border-[#E8E2EE] space-y-1.5">
             <p className="font-semibold text-[#290044]">First steps:</p>
             <ul className="list-disc pl-4 space-y-1">
               <li>Upload posters and videos under <strong>Media Library</strong>, then build <strong>Playlists</strong></li>
-              <li>Register TVs under <strong>Screen Management</strong> with a pairing code (the Screen ID is suggested serially and can be typed in by hand)</li>
+              <li>Register TVs under <strong>Screen Management</strong> — a TV connects directly with its Screen ID (ticking a classroom creates its IDs like 313-LTV; the Screen ID is suggested serially and can be typed in by hand)</li>
               <li>Set your university name, campus locations and playback defaults under <strong>Settings</strong></li>
             </ul>
           </div>

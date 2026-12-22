@@ -134,7 +134,7 @@ export function formatMediaUrl(url?: string | null): string {
 
 /* ───────────────────── KIOSK / TV DEVICE FEED ───────────────────── */
 
-/** Everything one display needs to play, in a single call addressed by its pairing. */
+/** Everything one display needs to play, in a single call addressed by the credentials it already holds. */
 export interface DeviceFeed {
   unchanged: boolean;
   version: string;
@@ -148,32 +148,14 @@ export interface DeviceFeed {
 }
 
 /**
- * `GET /device/:id/feed` using the pairing the TV already holds (screen id + device key), so a
+ * `GET /device/:id/feed` using the credentials the TV already holds (screen id + device key), so a
  * classroom display needs no login. The version is echoed back as `?v=`, which turns an unchanged
  * schedule into a few bytes instead of a full copy of the library.
  *
  * The HTTP status travels on the thrown error on purpose: only a 404 ("this display is not
- * registered") is allowed to send a TV back to a pairing code. A dead network or a restarting
- * server must never do that, or every Wi-Fi blip would un-pair a working screen.
+ * registered") is allowed to send a TV back to the waiting slate. A dead network or a restarting
+ * server must never do that, or every Wi-Fi blip would disconnect a working screen.
  */
-/**
- * A code for a display that is already registered, asked for with the pairing the TV already holds.
- *
- * A first-launch TV gets an anonymous code and waits to be adopted. A display that has been adopted
- * needs a number on its screen too — otherwise the app has to be reinstalled to cast again — so it
- * asks for one that carries its own id. Typing it in the Faculty Portal selects this display instead
- * of registering a second screen for the same television.
- */
-export async function startScreenPairingApi(
-  screenId: string
-): Promise<{ code: string; expiresInSeconds: number }> {
-  const json = await request('/device/pair/start', {
-    method: 'POST',
-    headers: { 'X-Screen-Id': screenId, 'X-Device-Key': getDeviceKey() },
-  });
-  return { code: String(json?.code || ''), expiresInSeconds: Number(json?.expiresInSeconds) || 600 };
-}
-
 export async function getDeviceFeed(screenId: string, version = ''): Promise<DeviceFeed> {
   const query = version ? `?v=${encodeURIComponent(version)}` : '';
   const json = await request(`/device/${encodeURIComponent(screenId)}/feed${query}`, {
@@ -251,34 +233,16 @@ export interface CommandRecord {
   createdAt: string;
 }
 
-export interface PendingPairing {
-  code: string;
-  ipAddress: string;
-  userAgent: string;
-  secondsLeft: number;
-}
-
 export async function sendCommandApi(
   screenIds: string[],
   command: RemoteCommand,
   extra: { text?: string; durationSec?: number; style?: 'info' | 'urgent' } = {}
-): Promise<{ queued: number; unknown: string[]; message: string }> {
+): Promise<{ queued: number; unknown: string[]; online?: number; offline?: number; message: string }> {
   return request('/control/commands', { method: 'POST', body: { screenIds, command, ...extra } });
 }
 
 export async function getCommandHistory(): Promise<CommandRecord[]> {
   return (await request('/control/commands')).data || [];
-}
-
-export async function getPendingPairings(): Promise<PendingPairing[]> {
-  return (await request('/control/pending-pairings')).data || [];
-}
-
-export async function adoptPairingApi(
-  pairingCode: string,
-  details: { screenName: string; building: string; floor: string; location: string }
-): Promise<{ screenId: string; boundToTv: boolean }> {
-  return request('/screens/pair-verify', { method: 'POST', body: { pairingCode, ...details } });
 }
 
 /* ───────────────────────── MEDIA ───────────────────────── */

@@ -16,7 +16,6 @@ import {
   Plus,
   Power,
   QrCode,
-  RefreshCw,
   Search,
   Trash2,
   Tv,
@@ -26,13 +25,7 @@ import { StatusBadge } from '../components/ui/StatusBadge';
 import { Modal } from '../components/ui/Modal';
 import { MediaThumbnail, formatDuration } from '../components/ui/MediaThumbnail';
 import { resolveActiveCampaignForScreen } from '../utils/campaignSchedule';
-import {
-  adoptPairingApi,
-  getClassroomOptions,
-  getPendingPairings,
-  ClassroomOption,
-  PendingPairing,
-} from '../api/signageApi';
+import { getClassroomOptions, ClassroomOption } from '../api/signageApi';
 import { BASE_FLOORS } from '../data/floors';
 import { sortClassrooms } from '../utils/classroomOrder';
 
@@ -60,9 +53,9 @@ interface ScreenManagementPageProps {
   onToggleActiveScreen: (id: string) => void;
   onDeleteScreen?: (id: string) => void;
   onLaunchPlayer?: (screenId: string, mode: 'kiosk' | 'cast') => void;
-  /** Toast helper from App — used by the live pairing modal. */
+  /** Toast helper from App — used when registering or editing screens. */
   pushToast?: (text: string, tone?: 'info' | 'success' | 'error') => void;
-  /** Reload screens from the server right after a TV is adopted. */
+  /** Reload screens from the server right after a save. */
   onRefreshScreens?: () => Promise<void> | void;
 }
 
@@ -84,8 +77,6 @@ export const ScreenManagementPage: React.FC<ScreenManagementPageProps> = ({
   onToggleActiveScreen,
   onDeleteScreen,
   onLaunchPlayer,
-  pushToast,
-  onRefreshScreens,
 }) => {
   const [search, setSearch] = useState('');
   const [buildingFilter, setBuildingFilter] = useState('All');
@@ -94,12 +85,8 @@ export const ScreenManagementPage: React.FC<ScreenManagementPageProps> = ({
 
   // Modals
   const [addOpen, setAddOpen] = useState(false);
-  const [pairingOpen, setPairingOpen] = useState(false);
-  // Live pairing requests from TVs — codes the server issued, polled while the modal is open.
-  const [pendingPairings, setPendingPairings] = useState<PendingPairing[]>([]);
-  const [pairingError, setPairingError] = useState('');
-  const [adoptBusy, setAdoptBusy] = useState(false);
-  const [adoptForm, setAdoptForm] = useState<Record<string, { name: string; building: string; floor: string }>>({});
+  /* Pairing codes are gone: a TV connects directly with its Screen ID (set by the IT desk under
+     Screen Management, or created by ticking a classroom), so there is nothing to adopt here. */
   const [locationsOpen, setLocationsOpen] = useState(false);
   const [newLocation, setNewLocation] = useState('');
   const [locationError, setLocationError] = useState('');
@@ -138,23 +125,6 @@ export const ScreenManagementPage: React.FC<ScreenManagementPageProps> = ({
       openAddModal();
     }
   }, [openAddSignal]);
-
-  // While the pairing modal is open, poll the server for TVs waiting to be adopted.
-  const refreshPendingPairings = useCallback(async () => {
-    try {
-      setPendingPairings(await getPendingPairings());
-      setPairingError('');
-    } catch (err) {
-      setPairingError(err instanceof Error ? err.message : 'Cannot reach the server.');
-    }
-  }, []);
-
-  useEffect(() => {
-    if (!pairingOpen) return;
-    refreshPendingPairings();
-    const t = window.setInterval(refreshPendingPairings, 4000);
-    return () => window.clearInterval(t);
-  }, [pairingOpen, refreshPendingPairings]);
 
   // Master location list first, plus anything a screen currently uses.
   const buildings = [
@@ -423,40 +393,6 @@ export const ScreenManagementPage: React.FC<ScreenManagementPageProps> = ({
     setEditScreen(null);
   };
 
-  const toast = (text: string, tone?: 'info' | 'success' | 'error') => pushToast?.(text, tone);
-  const buildingOptions = buildings.filter((b) => b !== 'All');
-
-  // Real pairing: the TV already asked the server for this code. Claiming it calls
-  // /screens/pair-verify, which creates the screen row server-side and links the TV to it.
-  const adoptPendingTv = async (p: PendingPairing) => {
-    const f = adoptForm[p.code] || { name: '', building: buildingOptions[0] || '', floor: '' };
-    if (!f.name.trim()) {
-      toast('Give the screen a name first.', 'error');
-      return;
-    }
-    if (!f.building.trim()) {
-      toast('Choose or type a building for this screen.', 'error');
-      return;
-    }
-    setAdoptBusy(true);
-    try {
-      const res = await adoptPairingApi(p.code, {
-        screenName: f.name.trim(),
-        building: f.building.trim(),
-        floor: f.floor,
-        location: '',
-      });
-      toast(`${f.name.trim()} adopted as ${res.screenId}. The TV will connect within a few seconds.`, 'success');
-      onAddBuilding?.(f.building.trim());
-      await refreshPendingPairings();
-      await onRefreshScreens?.();
-    } catch (err) {
-      toast(err instanceof Error ? err.message : 'Could not adopt this TV.', 'error');
-    } finally {
-      setAdoptBusy(false);
-    }
-  };
-
   return (
     <div className="space-y-6">
       {/* Header Row */}
@@ -466,7 +402,7 @@ export const ScreenManagementPage: React.FC<ScreenManagementPageProps> = ({
             Campus screen fleet
           </h2>
           <p className="type-support text-[#645573]">
-            Register Smart TVs, assign playlists, inspect device health, and pair new Android TV players.
+            Register Smart TVs, assign playlists, and inspect device health. A TV connects directly with its Screen ID.
           </p>
         </div>
 
@@ -479,14 +415,6 @@ export const ScreenManagementPage: React.FC<ScreenManagementPageProps> = ({
             <Download className="w-4 h-4" />
             Download TV APK
           </a>
-          <button
-            type="button"
-            onClick={() => setPairingOpen(true)}
-            className="inline-flex items-center gap-2 px-4 py-2.5 rounded-lg border border-[#500071] text-[#500071] bg-white type-button hover:bg-[#FAF8FC] transition-colors whitespace-nowrap"
-          >
-            <QrCode className="w-4 h-4" />
-            Pair a TV
-          </button>
           <button
             type="button"
             onClick={() => {
@@ -624,7 +552,7 @@ export const ScreenManagementPage: React.FC<ScreenManagementPageProps> = ({
                   </td>
                   <td className="py-3 px-4 whitespace-nowrap">
                     {/* A display that has never reported in is not an offline television — the row was typed
-                        in and its TV has not been paired with this server yet, and "Offline · Never" read
+                        in and its TV has not connected to this server yet, and "Offline · Never" read
                         as a fault on a screen nobody could find. Standby still wins: an admin switched that
                         one off on purpose. */}
                     <StatusBadge
@@ -632,7 +560,7 @@ export const ScreenManagementPage: React.FC<ScreenManagementPageProps> = ({
                     />
                   </td>
                   <td className="py-3 px-4 font-mono tabular-nums text-[#645573] whitespace-nowrap">
-                    {scr.isActive && scr.hasConnected === false ? 'Waiting to pair' : scr.lastSeen}
+                    {scr.isActive && scr.hasConnected === false ? 'Waiting to connect' : scr.lastSeen}
                   </td>
                   <td className="py-3 px-4">
                     {(() => {
@@ -953,102 +881,12 @@ export const ScreenManagementPage: React.FC<ScreenManagementPageProps> = ({
         </form>
       </Modal>
 
-      {/* Pair a TV Modal — live pairing requests from the server */}
-      <Modal
-        isOpen={pairingOpen}
-        onClose={() => setPairingOpen(false)}
-        title="Pair Android TV Signage Player"
-        subtitle="The TV asks the server for a pairing code and shows it on screen — adopt that request below."
-        size="md"
-      >
-        <div className="space-y-3 py-1">
-          {pairingError && (
-            <div className="p-3 rounded-lg bg-rose-50 border border-rose-200 text-xs text-rose-800">
-              {pairingError}
-            </div>
-          )}
-
-          {pendingPairings.length === 0 ? (
-            <div className="p-6 rounded-xl bg-[#FAF8FC] border border-[#E8E2EE] text-center space-y-3">
-              <p className="text-sm font-semibold text-[#290044]">No TV is requesting a pairing right now</p>
-              <p className="text-xs text-[#645573] leading-relaxed">
-                Open CampusCast Player on the campus Android TV — it asks the server for a pairing code and shows
-                it on screen. The request appears here within a few seconds and expires after 10 minutes. To
-                register a display without a TV in front of you, use “Add Screen” and type the Screen ID manually.
-              </p>
-              <button
-                type="button"
-                onClick={refreshPendingPairings}
-                className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg border border-[#E8E2EE] text-xs font-semibold text-[#290044] hover:bg-white"
-              >
-                <RefreshCw className="w-3.5 h-3.5" />
-                Check again
-              </button>
-            </div>
-          ) : (
-            pendingPairings.map((p) => {
-              const f = adoptForm[p.code] || { name: '', building: buildingOptions[0] || '', floor: '' };
-              const set = (patch: Partial<typeof f>) =>
-                setAdoptForm((cur) => ({ ...cur, [p.code]: { ...f, ...patch } }));
-              return (
-                <div key={p.code} className="p-3 rounded-xl border border-amber-200 bg-[#FFFBEB] space-y-2">
-                  <p className="text-xs text-[#645573]">
-                    Pairing code <span className="font-mono font-bold text-[#290044]">{p.code}</span> from{' '}
-                    <span className="font-mono">{p.ipAddress || 'unknown IP'}</span> · {p.secondsLeft}s left
-                  </p>
-                  <div className="flex flex-wrap items-center gap-2">
-                    <input
-                      value={f.name}
-                      onChange={(e) => set({ name: e.target.value })}
-                      placeholder="Screen name (e.g. Hallway TV 2)"
-                      className="flex-1 min-w-40 px-3 py-2 text-xs bg-white border border-[#E8E2EE] rounded-lg focus:outline-none focus:border-[#8A2A78]"
-                    />
-                    <select
-                      value={f.building}
-                      onChange={(e) => set({ building: e.target.value })}
-                      className="w-40 px-3 py-2 text-xs bg-white border border-[#E8E2EE] rounded-lg focus:outline-none focus:border-[#8A2A78]"
-                    >
-                      {Array.from(
-                        new Set([...buildingOptions, f.building].filter(Boolean))
-                      ).map((b) => (
-                        <option key={b} value={b}>
-                          {b}
-                        </option>
-                      ))}
-                    </select>
-                    <input
-                      value={f.floor}
-                      onChange={(e) => set({ floor: e.target.value })}
-                      placeholder="Floor (leave empty if not sure)"
-                      className="w-44 px-3 py-2 text-xs bg-white border border-[#E8E2EE] rounded-lg focus:outline-none focus:border-[#8A2A78]"
-                    />
-                    <button
-                      type="button"
-                      disabled={adoptBusy}
-                      onClick={() => adoptPendingTv(p)}
-                      className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-[#500071] text-white text-xs font-semibold hover:bg-[#8A2A78] disabled:opacity-60"
-                    >
-                      <Tv className="w-3.5 h-3.5" />
-                      Adopt TV
-                    </button>
-                  </div>
-                </div>
-              );
-            })
-          )}
-
-          <p className="text-[11px] text-[#8A7D96]">
-            This list refreshes automatically every few seconds while the window is open.
-          </p>
-        </div>
-      </Modal>
-
       {/* Manage Campus Locations Modal */}
       <Modal
         isOpen={locationsOpen}
         onClose={() => setLocationsOpen(false)}
         title="Manage campus locations"
-        subtitle="Buildings and floors added here appear in every location and floor dropdown — on screen forms, filters, groups and the TV pairing flow."
+        subtitle="Buildings and floors added here appear in every location and floor dropdown — on screen forms, filters and groups."
       >
         <div className="space-y-4">
           <form
@@ -1305,7 +1143,7 @@ export const ScreenManagementPage: React.FC<ScreenManagementPageProps> = ({
                 <p className="font-mono font-semibold text-[#290044] mt-0.5">
                   IP {detailScreen.ipAddress} ·{' '}
                   {detailScreen.hasConnected === false
-                    ? 'Has never connected — pair the TV from the Faculty Portal or Screen Management'
+                    ? 'Has never connected — open the Nexora app on the TV and set its Screen ID to this id (the waiting slate shows where)'
                     : `Last heartbeat ${detailScreen.lastHeartbeat}`}
                 </p>
               </div>

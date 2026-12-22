@@ -14,13 +14,10 @@ import {
 } from 'lucide-react';
 import { ScreenDevice, ScreenGroup } from '../types/signage';
 import {
-  adoptPairingApi,
   CommandRecord,
   getCommandHistory,
   getOsSettings,
-  getPendingPairings,
   OsSettings,
-  PendingPairing,
   saveOsSettings,
   RemoteCommand,
   sendCommandApi,
@@ -63,8 +60,6 @@ const STATUS_STYLE: Record<CommandRecord['status'], string> = {
 export const ControlCenterPage: React.FC<ControlCenterPageProps> = ({
   screens,
   groups,
-  campusBuildings = [],
-  onAddBuilding,
   onRefreshScreens,
   pushToast,
 }) => {
@@ -75,8 +70,8 @@ export const ControlCenterPage: React.FC<ControlCenterPageProps> = ({
   const [msgDuration, setMsgDuration] = useState(300);
   const [msgUrgent, setMsgUrgent] = useState(false);
   const [history, setHistory] = useState<CommandRecord[]>([]);
-  const [pending, setPending] = useState<PendingPairing[]>([]);
-  const [adoptForm, setAdoptForm] = useState<Record<string, { name: string; building: string; floor: string }>>({});
+  /* TVs no longer announce themselves with pairing codes: displays are registered under Screen
+     Management (or by ticking a classroom), so this page only commands screens that exist. */
 
   // DYPIU OS settings shared by every TV (staff PIN and timings)
   const [os, setOs] = useState<OsSettings | null>(null);
@@ -103,13 +98,12 @@ export const ControlCenterPage: React.FC<ControlCenterPageProps> = ({
   };
 
   const online = screens.filter((s) => s.connectionStatus === 'Online').length;
+  const selectedOnline = screens.filter((s) => selected.includes(s.id) && s.connectionStatus === 'Online').length;
 
-  // Live data: command history + TVs waiting to be adopted.
+  // Live data: command history.
   const refreshLive = useCallback(async () => {
     try {
-      const [h, p] = await Promise.all([getCommandHistory(), getPendingPairings()]);
-      setHistory(h);
-      setPending(p);
+      setHistory(await getCommandHistory());
     } catch {
       /* the global handler already reports connectivity / auth problems */
     }
@@ -143,21 +137,6 @@ export const ControlCenterPage: React.FC<ControlCenterPageProps> = ({
     return [...map.entries()];
   }, [screens]);
 
-  // Building names offered when adopting a TV: master location list + what screens use.
-  const locationOptions = useMemo(
-    () =>
-      Array.from(new Set([...campusBuildings, ...buildings.map(([b]) => b)]))
-        .filter((b) => b && b !== 'Unassigned building')
-        .sort((a, b) => a.localeCompare(b)),
-    [campusBuildings, buildings]
-  );
-
-  // Prefill adopt floor with one the campus already uses instead of inventing a new one.
-  const defaultFloor = useMemo(
-    () => Array.from(new Set(screens.map((s) => s.floor).filter(Boolean)))[0] || 'Ground Floor',
-    [screens]
-  );
-
   const visible = screens.filter((s) => {
     const q = query.trim().toLowerCase();
     return !q || `${s.name} ${s.id} ${s.building} ${s.floor} ${s.ipAddress}`.toLowerCase().includes(q);
@@ -176,32 +155,15 @@ export const ControlCenterPage: React.FC<ControlCenterPageProps> = ({
     setBusy(true);
     try {
       const res = await sendCommandApi(selected, command, extra);
-      pushToast(res.message, 'success');
+      /* Standby/Wake are applied by the server itself, so offline screens still take them.
+         Player commands (refresh, identify, message) only land on screens that are Online now. */
+      const deliveredLive = command !== 'standby' && command !== 'resume';
+      pushToast(res.message, deliveredLive && res.online === 0 && res.queued > 0 ? 'error' : 'success');
       await Promise.all([refreshLive(), onRefreshScreens()]);
     } catch (err) {
       pushToast(err instanceof Error ? err.message : 'Command failed.', 'error');
     } finally {
       setBusy(false);
-    }
-  };
-
-  const adopt = async (p: PendingPairing) => {
-    const f = adoptForm[p.code] || { name: '', building: locationOptions[0] || '', floor: defaultFloor };
-    if (!f.name.trim()) {
-      pushToast('Give the screen a name first.', 'error');
-      return;
-    }
-    if (!f.building.trim()) {
-      pushToast('Choose or type a building for this screen.', 'error');
-      return;
-    }
-    try {
-      const res = await adoptPairingApi(p.code, { screenName: f.name.trim(), building: f.building.trim(), floor: f.floor, location: '' });
-      pushToast(`${f.name} adopted as ${res.screenId}. The TV will connect within a few seconds.`, 'success');
-      onAddBuilding?.(f.building.trim());
-      await Promise.all([refreshLive(), onRefreshScreens()]);
-    } catch (err) {
-      pushToast(err instanceof Error ? err.message : 'Could not adopt this TV.', 'error');
     }
   };
 
@@ -230,69 +192,14 @@ export const ControlCenterPage: React.FC<ControlCenterPageProps> = ({
             <Radio className="w-6 h-6 text-[#8A2A78]" /> Control Center
           </h1>
           <p className="text-sm text-[#645573] mt-1">
-            Command every screen on your campus network from here. Commands reach each TV within about 10 seconds.
+            Command every screen on your campus network from here. An <span className="font-semibold text-emerald-700">Online</span> screen reacts
+            within about 10 seconds; an Offline screen cannot receive anything until its player reconnects.
           </p>
         </div>
         <div className="text-sm text-[#645573]">
           <span className="font-semibold text-emerald-600">{online}</span> online of {screens.length} screens
         </div>
       </div>
-
-      {/* TVs waiting to be adopted */}
-      {pending.length > 0 && (
-        <section className="bg-[#FFFBEB] border border-amber-200 rounded-xl p-4 space-y-3">
-          <h2 className="text-sm font-bold text-[#290044] flex items-center gap-2">
-            <Tv className="w-4 h-4 text-amber-600" /> New TVs found on the network ({pending.length})
-          </h2>
-          {pending.map((p) => {
-            const f = adoptForm[p.code] || { name: '', building: locationOptions[0] || '', floor: defaultFloor };
-            const set = (patch: Partial<typeof f>) => setAdoptForm((cur) => ({ ...cur, [p.code]: { ...f, ...patch } }));
-            return (
-              <div key={p.code} className="flex flex-col lg:flex-row lg:items-center gap-2 bg-white border border-amber-100 rounded-lg p-3">
-                <div className="text-xs text-[#645573] lg:w-56">
-                  <div className="font-mono font-bold text-[#290044] text-sm">{p.code}</div>
-                  <div>
-                    {p.ipAddress || 'unknown IP'} · {networkOf(p.ipAddress)} · {p.secondsLeft}s left
-                  </div>
-                </div>
-                <input
-                  value={f.name}
-                  onChange={(e) => set({ name: e.target.value })}
-                  placeholder="Screen name, e.g. Library Entrance"
-                  className="flex-1 px-3 py-2 text-xs bg-[#FAF8FC] border border-[#E8E2EE] rounded-lg focus:outline-none focus:border-[#8A2A78]"
-                />
-                <select
-                  value={f.building}
-                  onChange={(e) => set({ building: e.target.value })}
-                  className="lg:w-40 px-3 py-2 text-xs bg-[#FAF8FC] border border-[#E8E2EE] rounded-lg focus:outline-none focus:border-[#8A2A78]"
-                >
-                  {!f.building && <option value="">Choose a building…</option>}
-                  {Array.from(new Set([...locationOptions, f.building].filter(Boolean))).map(
-                    (b) => (
-                      <option key={b} value={b}>
-                        {b}
-                      </option>
-                    )
-                  )}
-                </select>
-                <input
-                  value={f.floor}
-                  onChange={(e) => set({ floor: e.target.value })}
-                  placeholder="Floor"
-                  className="lg:w-32 px-3 py-2 text-xs bg-[#FAF8FC] border border-[#E8E2EE] rounded-lg focus:outline-none focus:border-[#8A2A78]"
-                />
-                <button
-                  type="button"
-                  onClick={() => adopt(p)}
-                  className="px-4 py-2 rounded-lg bg-[#500071] text-white text-xs font-semibold hover:bg-[#8A2A78]"
-                >
-                  Adopt TV
-                </button>
-              </div>
-            );
-          })}
-        </section>
-      )}
 
       <div className="grid grid-cols-1 xl:grid-cols-3 gap-6">
         {/* Screen picker */}
@@ -361,7 +268,18 @@ export const ControlCenterPage: React.FC<ControlCenterPageProps> = ({
         {/* Actions */}
         <section className="bg-white border border-[#E8E2EE] rounded-xl p-4 space-y-4 self-start">
           <div className="text-sm font-bold text-[#290044]">
-            {selected.length === 0 ? 'No screens selected' : `${selected.length} screen${selected.length === 1 ? '' : 's'} selected`}
+            {selected.length === 0 ? (
+              'No screens selected'
+            ) : (
+              <>
+                {selected.length} screen{selected.length === 1 ? '' : 's'} selected{' '}
+                {selectedOnline === 0 ? (
+                  <span className="text-[11px] font-semibold text-rose-600">— none online, commands cannot arrive</span>
+                ) : (
+                  <span className="text-[11px] font-semibold text-emerald-700">— {selectedOnline} online</span>
+                )}
+              </>
+            )}
           </div>
 
           <div className="grid grid-cols-2 gap-2">

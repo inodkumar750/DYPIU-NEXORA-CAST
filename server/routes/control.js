@@ -4,7 +4,6 @@ import { requireMenu } from '../middleware/auth.js';
 import { asyncHandler } from '../utils/http.js';
 import { buildCommand, normalizeTargets, PLAYER_COMMANDS } from '../utils/commands.js';
 import { enqueueCommand, recentCommands, recordDone } from '../services/commands.js';
-import { listPendingPairings } from '../services/pairing.js';
 import { logActivity } from '../services/audit.js';
 import { getOsConfig, saveOsConfig } from '../services/osConfig.js';
 
@@ -17,15 +16,6 @@ router.get(
   canControl,
   asyncHandler(async (req, res) => {
     res.json({ success: true, data: await recentCommands(60) });
-  })
-);
-
-/** TVs on the network that are showing a pairing code, waiting to be adopted. */
-router.get(
-  '/pending-pairings',
-  canControl,
-  asyncHandler(async (req, res) => {
-    res.json({ success: true, data: await listPendingPairings() });
   })
 );
 
@@ -45,8 +35,17 @@ router.post(
     let queued = 0;
     let unknown = [];
 
+    let online = 0;
+    let offline = 0;
+
     if (PLAYER_COMMANDS.includes(command)) {
       ({ queued, unknown } = await enqueueCommand({ screenIds, command, payload, ttlSec, actor }));
+      /* Tell the operator the truth: a command to a screen that is Offline sits in the queue for
+         ttlSec and then expires unseen. Saying only "sent to 16 screens" while every TV sits on the
+         waiting slate is how this page earned its reputation for "not working". */
+      const [states] = await pool.query('SELECT connection_status FROM screens WHERE id IN (?)', [screenIds]);
+      online = states.filter((r) => r.connection_status === 'Online').length;
+      offline = queued - online;
     } else {
       const [known] = await pool.query('SELECT id FROM screens WHERE id IN (?)', [screenIds]);
       const ids = known.map((r) => r.id);
@@ -66,12 +65,20 @@ router.post(
     }
 
     await logActivity('control', `Remote command: ${command}`, `${queued} screen(s)${payload?.text ? ` – "${payload.text}"` : ''}`, actor);
-    res.json({
-      success: true,
-      queued,
-      unknown,
-      message: queued === 0 ? 'No matching screens.' : `${command.replace('_', ' ')} sent to ${queued} screen${queued === 1 ? '' : 's'}.`,
-    });
+    const label = command.replace('_', ' ');
+    let message;
+    if (queued === 0) {
+      message = 'No matching screens.';
+    } else if (!PLAYER_COMMANDS.includes(command)) {
+      message = `${label} applied to ${queued} screen${queued === 1 ? '' : 's'}.`;
+    } else if (offline === 0) {
+      message = `${label} sent to ${queued} screen${queued === 1 ? '' : 's'} — they react within about 10 seconds.`;
+    } else if (online === 0) {
+      message = `All ${queued} selected screen${queued === 1 ? ' is' : 's are'} Offline, so nothing can receive it right now. It stays queued for ${Math.round((ttlSec || 600) / 60)} min in case a screen reconnects — a screen that is always Offline here is not running the signage player with its Screen ID set.`;
+    } else {
+      message = `${label} sent to ${online} online screen${online === 1 ? '' : 's'}; queued for ${offline} offline screen${offline === 1 ? '' : 's'} (they receive it only if they reconnect within ${Math.round((ttlSec || 600) / 60)} min).`;
+    }
+    res.json({ success: true, queued, unknown, online, offline, message });
   })
 );
 

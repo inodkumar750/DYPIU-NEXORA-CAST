@@ -4,7 +4,6 @@ import { requireMenu } from '../middleware/auth.js';
 import { asyncHandler, badRequest, conflict, notFound, SCREEN_ID_RE, str } from '../utils/http.js';
 import { listScreens } from '../services/serializers.js';
 import { deviceKeyFor } from '../utils/auth.js';
-import { adoptPairingCode } from '../services/pairing.js';
 import { assignScreenClassroom, classroomOptions } from '../services/castClassrooms.js';
 
 const router = Router();
@@ -189,41 +188,9 @@ router.patch(
   })
 );
 
-/**
- * Pair a TV. If `pairingCode` matches a code a TV generated via POST /device/pair/start, that TV is bound to the
- * new screen record and receives its id + device key. Unknown codes fall back to manual registration so admins can
- * still pre-create screens.
- */
-router.post(
-  '/pair-verify',
-  canEdit,
-  asyncHandler(async (req, res) => {
-    const b = req.body || {};
-    const pairingCode = str(b.pairingCode, { field: 'Pairing code', max: 10, required: true }).toUpperCase();
-
-    // Allocating the id, registering the screen and claiming the code all live in one service function
-    // now, because the Faculty Portal adopts the very same codes and the two copies had already drifted
-    // apart (see adoptPairingCode).
-    const { screenId, deviceKey, boundToTv } = await adoptPairingCode({
-      pairingCode,
-      screenName: str(b.screenName, { max: 255 }),
-      building: str(b.building, { max: 100, fallback: 'Unassigned building' }),
-      // Neither the floor nor the spot is invented any more: the adopt form asks for a name and a
-      // building, so anything else stays blank rather than filing the TV on a floor or in a corridor
-      // that was never mentioned.
-      floor: str(b.floor, { max: 100, fallback: '' }),
-      location: str(b.location, { max: 255, fallback: '' }),
-    });
-    res.json({
-      success: true,
-      screenId,
-      deviceKey,
-      boundToTv,
-      message: boundToTv
-        ? 'TV paired and activated.'
-        : 'Screen registered. Enter this screen id on the TV (no pending pairing code matched).',
-    });
-  })
-);
+/* The old POST /pair-verify took the six-character code a TV showed and bound it to a new screen
+   row. Pairing codes are gone: admins register a display under Screen Management (or by ticking the
+   classroom, which files <ROOM>-PROJ / <ROOM>-LTV / <ROOM>-RTV), and the TV is simply pointed at
+   that Screen ID — it reports in by itself. */
 
 export default router;

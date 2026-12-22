@@ -683,36 +683,8 @@ export const getMyDisplay = (screenId: string) =>
   call<{ display: DisplayState }>(`/me/display/${encodeURIComponent(screenId)}`).then((r) => r.display);
 export const getMyLectures = () => call<{ lectures: CastLecture[] }>('/me/lectures').then((r) => r.lectures || []);
 
-/**
- * Pair the display showing this six-character code, from the cast card.
- *
- * The server registers the screen, switches casting on for it and files it under the classroom this
- * teacher is teaching in today, so the answer is the display exactly as `/me/display/:id` reports it —
- * usually still "offline", because the TV needs a few seconds to notice it has been adopted. Callers
- * watch it with `getMyDisplay` until it says ready.
- *
- * A wrong or expired code rejects with the server's own sentence (`ApiError`), which is the wording the
- * card shows: it names what to look at on the TV rather than "invalid input".
- */
-export interface PairedDisplay {
-  screenId: string;
-  display: DisplayState | null;
-  classroom: string;
-  /* False when the code had already been adopted (IT paired this TV a minute ago): the existing
-     display comes back instead of a second registration for the same TV. */
-  created: boolean;
-  message: string;
-}
-
-/**
- * `classroom` is the room the teacher is standing in, when the portal knows it — the room he picked, or
- * the room of the class he has selected. It is worth sending: the server files the display under that
- * room, and a cast to the room then reaches it. Left out, the server has to work the room out from
- * today's timetable, and a teacher with no class booked at that hour pairs three televisions that
- * belong to no group — after which a cast can only go to one of them.
- */
-export const pairDisplayByCode = (code: string, classroom?: string) =>
-  call<PairedDisplay>('/me/pair', { method: 'POST', body: classroom ? { code, classroom } : { code } });
+/* Pairing codes are gone: a TV connects directly with its Screen ID, registered by the IT desk
+   (Screen Management, or by ticking a classroom). The portal just picks the room or display. */
 export const getMyCastHistory = () => call<{ sessions: CastSession[] }>('/me/history').then((r) => r.sessions || []);
 
 /* ─────────────────── Faculty portal: real Web Push ─────────────────── */

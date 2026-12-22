@@ -13,7 +13,6 @@ import { HttpError } from '../utils/http.js';
 import { parseHeartbeatMs } from '../utils/heartbeat.js';
 import { castId, castLog, parseCastingReport, roomKey } from './castCore.js';
 import { receiverPresence } from './castSignaling.js';
-import { normaliseRole, roleFromText } from './screenRoles.js';
 
 const NAME_MAX = 120;
 
@@ -365,48 +364,6 @@ async function paperScreensNamingRoom(name, exceptId = '') {
     const fields = [r.name, r.location, r.building, `${r.name} ${r.location}`];
     return keys.some((key) => fields.some((field) => namesRoom(field, key)));
   });
-}
-
-/**
- * A display the admin registered for a room that is still waiting for its first connection. The
- * Faculty Portal checks here before registering a newly paired TV: binding the TV's code to that row
- * (claimPairingCode) means one row for one television, and the admin's name and classroom survive.
- * A row registered for the room but never grouped under it counts too — that is the row on the door.
- */
-export async function waitingScreenInRoom(name, role = '') {
-  const raw = String(name || '').trim();
-  if (!raw) return null;
-  const wanted = normaliseRole(role);
-  const [rows] = await pool.query(
-    `SELECT s.id, s.name, s.role
-       FROM cast_classrooms c
-       JOIN cast_classroom_screens cs ON cs.classroom_id = c.id
-       JOIN screens s ON s.id = cs.screen_id AND s.is_active = 1
-      WHERE c.room_key = ? AND s.last_heartbeat IS NULL
-      ORDER BY s.name`,
-    [keyOf(raw)]
-  );
-  /* The room can hold three waiting rows — the projector and the two televisions IT typed in. When the
-     teacher says which one he is standing in front of, that is the row his television takes over. When he
-     says nothing, a row already carrying a role is passed over in favour of an unlabelled one, because
-     binding the row called "700 Projector" to what turns out to be the left television mislabels the room
-     for everybody who reads the list afterwards.
-     And when he names a role that no waiting row wears, nothing is handed over at all: pairing then
-     registers a fresh display carrying that role, rather than renaming somebody else's projector. A row
-     IT labelled by hand carries its role in its name even when the column is still blank, so the name is
-     read as well and the teacher choosing "Projector" lands on the right row either way. */
-  const roleOf = (row) => normaliseRole(row.role) || roleFromText(row.name, row.location);
-  const paper = await Promise.all((await paperScreensNamingRoom(raw))
-    .map(async (r) => ({ ...r, role: await screenRole(r.id) })));
-  const candidates = [...rows, ...paper];
-  if (wanted) return candidates.find((r) => roleOf(r) === wanted) || candidates.find((r) => !roleOf(r)) || null;
-  return candidates.find((r) => !roleOf(r)) || candidates[0] || null;
-}
-
-/** The role stored on a display row ('' when it carries none). */
-async function screenRole(screenId) {
-  const [rows] = await pool.query('SELECT role FROM screens WHERE id=? LIMIT 1', [screenId]);
-  return rows[0]?.role ? normaliseRole(rows[0].role) : '';
 }
 
 /**

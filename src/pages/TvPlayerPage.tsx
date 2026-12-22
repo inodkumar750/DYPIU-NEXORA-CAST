@@ -1112,12 +1112,10 @@ export const TvPlayerPage: React.FC<TvPlayerPageProps> = ({
     }
   };
 
-  /* Tell the pairing chip whether the glass is free, so the code can be large while nothing is on the
-     screen and get out of the way the moment signage or a lecture arrives. Only a display whose own
-     screen row was found counts: before that the player is still working out which screen it is, and a
-     card flashing over the loading screen is worse than no card. A screen that has been switched off in
-     Screen Management is left alone too — the server refuses to issue it a code, and the standby notice
-     is the correct thing for a person to read. */
+  /* Tell the server whether the glass is free, so idle screens can be spotted campus-wide. Only a
+     display whose own screen row was found counts: before that the player is still working out which
+     screen it is. A screen that has been switched off in Screen Management is left alone too — the
+     standby notice is the correct thing for a person to read there. */
   useEffect(() => {
     const freeOfOwnContent = Boolean(activeScreen)
       && activeScreen.isActive !== false
