@@ -22,6 +22,7 @@ import { CastState, createFacultyCast, FacultyCast } from '../cast/facultyCast';
 import { useFacultyAlerts } from '../cast/facultyAlerts';
 import { lectureState } from '../cast/lectureTiming';
 import { CastControls } from '../components/smartcast/CastControls';
+import { TeachingCalendar } from '../components/faculty/TeachingCalendar';
 import { CastButton, CastCard, CastPill, EmptyNote, ErrorNote, StepBlock, shortTime } from '../components/smartcast/castUi';
 import { ReminderSetup } from '../components/smartcast/ReminderSetup';
 import { inAppWindow } from '../cast/portalApp';
@@ -912,6 +913,8 @@ export const FacultyPortalPage: React.FC<Props> = ({ pushToast }) => {
           )}
         </CastCard>
       )}
+
+      <TeachingCalendar />
 
       <div className="grid grid-cols-1 xl:grid-cols-2 gap-5">
         <CastCard title="Today's timetable" subtitle="Materialised from the timetable published by the admin."

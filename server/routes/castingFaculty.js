@@ -659,10 +659,53 @@ router.get('/me/history', asyncHandler(async (req, res) => {
   const [rows] = await pool.query(
     `SELECT ${SESSION_COLS}, s.name AS screenName, l.subject, l.class_label AS classLabel
        FROM cast_sessions cs JOIN screens s ON s.id = cs.screen_id LEFT JOIN lectures l ON l.id = cs.lecture_id
-      WHERE cs.faculty_user_id = ? ORDER BY cs.started_at DESC LIMIT 40`,
+      WHERE cs.faculty_user_id = ? ORDER BY cs.started_at DESC LIMIT 300`,
     [req.user.id]
   );
   res.json({ success: true, sessions: rows });
+}));
+
+/**
+ * One month of this faculty's own teaching, for the portal calendar: every timetable lecture in
+ * the month (whatever happened to it — planned, cast, missed) plus every cast actually made.
+ * ?month=YYYY-MM; defaults to the current month. The portal colours each day from these two
+ * lists, so the teacher sees where they taught, when, and for how long without asking anyone.
+ */
+router.get('/me/calendar', asyncHandler(async (req, res) => {
+  await requireFaculty(req);
+  const month = /^\d{4}-\d{2}$/.test(String(req.query.month || ''))
+    ? String(req.query.month)
+    : zonedToday().slice(0, 7);
+  const [y, m] = month.split('-').map(Number);
+  const lastDay = new Date(Date.UTC(y, m, 0)).getUTCDate(); // day count of that month, pure calendar maths
+  const from = `${month}-01`;
+  const to = `${month}-${String(lastDay).padStart(2, '0')}`;
+  await ensureDayLectures(zonedToday());
+  const [lectures] = await pool.query(
+    `SELECT l.id, l.status, l.room_label AS roomLabel,
+       COALESCE(NULLIF(cc.name,''), NULLIF(l.room_label,''), s.name) AS roomName,
+       l.subject, l.class_label AS classLabel, l.lecture_date AS lectureDate,
+       DATE_FORMAT(l.start_at,'%H:%i') AS startTime, DATE_FORMAT(l.end_at,'%H:%i') AS endTime,
+       TIMESTAMPDIFF(MINUTE, l.start_at, l.end_at) AS plannedMin,
+       EXISTS(SELECT 1 FROM cast_sessions cs WHERE cs.lecture_id = l.id) AS wasCast
+       FROM lectures l ${CLASSROOM_JOIN}
+       LEFT JOIN screens s ON s.id = ${EFFECTIVE_SCREEN}
+      WHERE l.faculty_user_id = ? AND l.lecture_date BETWEEN ? AND ? AND l.status <> 'Cancelled'
+      ORDER BY l.start_at LIMIT 400`,
+    [req.user.id, from, to]
+  );
+  const [sessions] = await pool.query(
+    `SELECT cs.id, cs.lecture_id AS lectureId, cs.status, cs.end_reason AS endReason,
+       DATE_FORMAT(cs.started_at,'%Y-%m-%d') AS day,
+       DATE_FORMAT(cs.started_at,'%H:%i') AS startTime,
+       TIMESTAMPDIFF(MINUTE, cs.started_at, COALESCE(cs.ended_at, ?)) AS minutes,
+       s.name AS screenName, l.subject, l.class_label AS classLabel
+       FROM cast_sessions cs JOIN screens s ON s.id = cs.screen_id LEFT JOIN lectures l ON l.id = cs.lecture_id
+      WHERE cs.faculty_user_id = ? AND DATE(cs.started_at) BETWEEN ? AND ?
+      ORDER BY cs.started_at LIMIT 600`,
+    [zonedNowSql(), req.user.id, from, to]
+  );
+  res.json({ success: true, month, from, to, lectures, sessions });
 }));
 
 /* ─────────────────── Faculty portal: real Web Push ─────────────────── */

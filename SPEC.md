@@ -1425,3 +1425,31 @@ next poll. Nothing on any screen ever shows a six-character code again.
 - [ ] `/tv?…&pair=1` forgets the id and returns to the waiting slate.
 - [ ] A screen row registered but never connected reads "Not connected yet / Waiting to connect",
       never a pairing code.
+
+## 5p. Reports learns to read lectures (December 2026)
+
+The Reports page was pure signage and showed almost nothing real. It now opens with what the
+campus actually does on these screens: **faculty teaching lectures through Smart Cast**.
+
+- Data comes from the existing admin feed `GET /cast/sessions` (limit 200, `cast_sessions` joined
+  to users/screens/lectures) — no new endpoint, no schema change. The existing 7d/14d/30d chips
+  filter the sessions by start date.
+- **Stat tiles** (in range): lectures cast, total teaching time on screen (a Live session counts
+  up to now; a session that never carried picture counts 0), distinct faculty, busiest room.
+- **Two bar charts**: most sessions by faculty, rooms that hosted lectures (top 5 each).
+- **Lecture Cast History table**: when, faculty, lecture (subject + class, or "Ad-hoc cast"),
+  room + screen id, duration, status (Live/Ended/Failed/Waiting mapped onto the existing badges)
+  and the end reason ("lost connection", "terminated by admin"…). Newest 50 shown, scrollable.
+- **Cast CSV** button exports the filtered sessions; the old signage Export CSV/PDF are untouched.
+- Empty state when nothing was cast in the period; the page still opens if the cast API is down.
+- All signage sections (campaign chart, availability, media usage, publishing history, device
+  cache) stay exactly as they were, below the cast report.
+
+## 3p. Acceptance checklist (this change)
+
+- [x] `npx tsc --noEmit` clean, `npm run build` exit 0.
+- [ ] With real cast sessions in the DB, the tiles/charts/table show them; durations match
+      started_at→ended_at.
+- [ ] A TV in the middle of a live lecture reads "Live" and its minutes grow on reload.
+- [ ] Cast CSV downloads rows for exactly the selected range.
+- [ ] Signage sections unchanged below the new report.

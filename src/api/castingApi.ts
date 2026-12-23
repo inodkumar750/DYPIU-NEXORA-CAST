@@ -687,6 +687,44 @@ export const getMyLectures = () => call<{ lectures: CastLecture[] }>('/me/lectur
    (Screen Management, or by ticking a classroom). The portal just picks the room or display. */
 export const getMyCastHistory = () => call<{ sessions: CastSession[] }>('/me/history').then((r) => r.sessions || []);
 
+/** One timetable lecture inside the calendar month — planned, cast, missed or done. */
+export interface CalendarLecture {
+  id: string;
+  status: 'Scheduled' | 'Ongoing' | 'Completed' | 'Missed';
+  roomName: string | null;
+  subject: string;
+  classLabel: string | null;
+  lectureDate: string; // YYYY-MM-DD
+  startTime: string; // HH:MM
+  endTime: string; // HH:MM
+  plannedMin: number;
+  wasCast: 0 | 1;
+}
+
+/** One cast actually made inside the calendar month. */
+export interface CalendarSession {
+  id: string;
+  lectureId: string | null;
+  status: 'Waiting' | 'Connecting' | 'Live' | 'Ended' | 'Failed';
+  endReason: string | null;
+  day: string; // YYYY-MM-DD
+  startTime: string; // HH:MM
+  minutes: number;
+  screenName: string | null;
+  subject: string | null;
+  classLabel: string | null;
+}
+
+/** A whole month of this faculty's teaching: lectures + the casts that happened. */
+export interface MyCalendar {
+  month: string; // YYYY-MM
+  lectures: CalendarLecture[];
+  sessions: CalendarSession[];
+}
+
+export const getMyCalendar = (month: string) =>
+  call<MyCalendar>(`/me/calendar?month=${encodeURIComponent(month)}`);
+
 /* ─────────────────── Faculty portal: real Web Push ─────────────────── */
 
 /**
