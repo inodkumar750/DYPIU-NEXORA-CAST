@@ -92,16 +92,19 @@ const VIDEO_BITS_FLOOR = 900_000;
 const LINK_FLOOR = 220_000;
 const AUDIO_BITS = 64_000;
 /**
- * A block every quarter second. Each block has to be written, uploaded, forwarded and appended
+ * A block every 150 ms. Each block has to be written, uploaded, forwarded and appended
  * before the TV can show it, so a one-second block alone adds half a second on average to every
- * slide change — the "I clicked and the TV showed it a second later" complaint. Four blocks a
- * second is nothing for the server and cuts that wait to about 125 ms.
+ * slide change — the "I clicked and the TV showed it a second later" complaint. At the old quarter
+ * second the slicing itself contributed ~125 ms before the laptop's queue, the server and three
+ * separate TV buffers added their share on top; with three walls to feed every millisecond of
+ * standing delay is multiplied, not added, so the slice came down again. ~7 blocks a second is
+ * still nothing for the server.
  *
  * Exported because the caller counts blocks to work out whether the encoder is keeping up with the
- * lesson: a block is only worth 250 ms of the teacher's screen if that is really how often one
+ * lesson: a block is only worth 150 ms of the teacher's screen if that is really how often one
  * appears, and every block that arrives later than that is the recorder falling behind.
  */
-export const TIMESLICE_MS = 250;
+export const TIMESLICE_MS = 150;
 /** How often the congestion watch looks at the socket, and the backlog that means "this uplink is
  *  carrying less than we are pushing into it".
  *
@@ -117,10 +120,11 @@ export const TIMESLICE_MS = 250;
    the teacher sees, not the drop in sharpness he would rather have had instead. */
 const WATCH_MS = 500;
 /* Both marks sit below the point where the sender starts throwing blocks away (RELAY_QUEUE_BUDGET in
-   facultyCast, 140 Kbyte): the watch is meant to be the gentle control that keeps the queue short by
-   spending bits, and the dropped blocks the emergency brake behind it. Asking for the smaller picture
-   only once 250 Kbyte had piled up meant the brake had already been on for a second by then. */
-const BACKLOG_HIGH = 90_000;
+   facultyCast, 60 Kbyte): the watch is meant to be the gentle control that keeps the queue short by
+   spending bits, and the dropped blocks the emergency brake behind it. With three walls on one socket
+   the queue grows three times as fast, so the marks came down with the budget — every byte allowed to
+   wait here is picture the class sees late on all three walls at once. */
+const BACKLOG_HIGH = 45_000;
 const BACKLOG_LOW = 25_000;
 /** How many bad samples in a row before the encoder is walked straight to the floor instead of one
  *  rung at a time. A campus uplink that is losing to a 3.6 Mbit screen capture does not recover in

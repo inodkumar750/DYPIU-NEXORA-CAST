@@ -225,10 +225,13 @@ export function createFacultyCast(opts: CastOptions): FacultyCast {
    *
    * So once the queue passes this budget the laptop stops feeding it and throws the new block away
    * instead. Throwing away picture is the whole point: a slightly older, complete frame that arrives
-   * now is worth more than a perfect frame that arrives four seconds late. 140 Kbyte is a third of a
-   * second of picture at full quality — the most this route is allowed to run behind.
+   * now is worth more than a perfect frame that arrives four seconds late. It came down from 140
+   * Kbyte because this one queue carries the copy for EVERY wall in the room: with three screens the
+   * bytes leave three times as slowly per wall, so 140 Kbyte waiting here was already half a second
+   * of the lesson held back from all three at once. 60 Kbyte is roughly an eighth of a second at
+   * full quality — the most this route is allowed to run behind.
    */
-  const RELAY_QUEUE_BUDGET = 140_000;
+  const RELAY_QUEUE_BUDGET = 60_000;
   /** Below this the gate opens again and the recording is started afresh, so the wall's next frame is
    *  built from a keyframe rather than from frames whose starting point was thrown away. */
   const RELAY_QUEUE_CLEAR = 25_000;
@@ -268,7 +271,7 @@ export function createFacultyCast(opts: CastOptions): FacultyCast {
    *
    *  A block that joins the back of a long queue does not make the wall better in any way — the room
    *  will see it several seconds from now, and in the meantime it pushes everything else back further.
-   *  Dropping it costs one quarter of a second of picture, and the recording is started again as soon
+   *  Dropping it costs one block (150 ms) of picture, and the recording is started again as soon
    *  as the socket has drained, so the wall comes back on a keyframe instead of freezing.
    */
   function relayGate(): boolean {
@@ -300,25 +303,25 @@ export function createFacultyCast(opts: CastOptions): FacultyCast {
      really falls behind on an ordinary laptop: inside the recorder. Encoding 1920x1080 thirty times a
      second is more than a small CPU can do while it is also running PowerPoint and a browser, and when
      it cannot, MediaRecorder does not complain — it simply takes longer and longer to hand over each
-     quarter-second block, so the blocks still arrive in order, still in time for each other, and the
+     150 ms block, so the blocks still arrive in order, still in time for each other, and the
      picture they carry gets further and further behind the teacher's actual screen. Nothing on the
      socket shows it: the queue is short, because the blocks are small and are going out as fast as
      they are made. The room just watches something that happened ten seconds ago.
-     The recorder's own cadence is the only witness. Ask it for a block every 250 ms, and if the blocks
+     The recorder's own cadence is the only witness. Ask it for a block every 150 ms, and if the blocks
      are arriving a second apart while the wire is not being throttled, the delay is being manufactured
      here, and the only cure is to ask for less picture to encode. */
   let segAt = 0;
   /** Consecutive late blocks. One late block is a garbage-collection pause; three is a state. */
   let lateRuns = 0;
-  const LATE_MS = 700; // 250 ms asked for, twice over, and still nothing
+  const LATE_MS = 500; // 150 ms asked for, more than three times over, and still nothing
   const LATE_RUNGS = 2;
 
   /* A recorder that is late in a way no single block reveals.
    *
    *  LATE_MS only fires when one block takes more than twice as long as it was asked for. A laptop
    *  doing PowerPoint and a browser at the same time often does not do that: it hands over each
-   *  quarter-second of picture every 0.45 s, steadily, forever. No block looks late, so nothing above
-   *  ever fired — yet the room is 0.2 s further from the teacher's actual screen after every single
+   *  150 ms of picture every 0.27 s, steadily, forever. No block looks late, so nothing above
+   *  ever fired — yet the room is 0.12 s further from the teacher's actual screen after every single
    *  block, which is ten seconds inside a minute and exactly the "sometimes five seconds, sometimes a
    *  whole minute" a teacher reports. The honest question is not "was this block late?" but "how much
    *  picture was the recorder asked for, against how much time it actually had?" — the difference
@@ -459,6 +462,14 @@ export function createFacultyCast(opts: CastOptions): FacultyCast {
   const LINK_SAMPLE_MS = 1_000;
   /** One second must be a real second before a rate is believed. */
   const LINK_MIN_SAMPLE_MS = 500;
+  /* The first seconds of a fresh socket measure short no matter how wide the wire is: the path is
+     still ramping up and the smoothing starts from the very first (lowest) sample. Shrinking the
+     picture on those readings is what made a cast open soft and only sharpen later — so for this
+     long the measurement may RAISE the picture back up but never take it down. A genuinely thin
+     link is still caught the moment the grace ends, and the queue watch spends bits in the meantime. */
+  const LINK_GRACE_MS = 8_000;
+  /** When the current link watch started (0 = never armed). */
+  let linkArmedAt = 0;
   /** Where the queue, the byte count and the clock stood at the start of the current sample. */
   let linkSampleAt = 0;
   let linkSampleSent = 0;
@@ -558,7 +569,11 @@ export function createFacultyCast(opts: CastOptions): FacultyCast {
     /* Four fifths of it: the signalling on this same socket and the road to the television have to eat
        too, and a rate the encoder is only just allowed to reach is a rate that stays queued. */
     relay.target(Math.round(linkBits * 0.8));
-    void applyRelayCapture(rungFor(linkBits));
+    /* The measurement may hand the picture back or take it down — except in the first seconds of a
+       fresh watch (see LINK_GRACE_MS), where a short reading is normal and only sharpening is allowed. */
+    const wantRung = rungFor(linkBits);
+    const takingItDown = wantRung > (captureRung < 0 ? 0 : captureRung);
+    if (!takingItDown || now - linkArmedAt >= LINK_GRACE_MS) void applyRelayCapture(wantRung);
     if (linkBits < 500_000 && now - linkNoticedAt > 60_000) {
       linkNoticedAt = now;
       opts.onNotice?.(
@@ -602,6 +617,7 @@ export function createFacultyCast(opts: CastOptions): FacultyCast {
       linkSampleAt = Date.now();
       linkSampleSent = relaySent;
       linkSampleQueued = 0;
+      linkArmedAt = Date.now(); // the grace window (see LINK_GRACE_MS) starts with the watch
       linkTimer = window.setInterval(measureLink, LINK_SAMPLE_MS);
     }
   }
@@ -723,6 +739,17 @@ export function createFacultyCast(opts: CastOptions): FacultyCast {
      shortfall is taken out of pixels instead (see degradationPreference in applyQuality). */
   const FRAME_LADDER = [30, 24, 20, 20];
   const TUNE_MS = 2_500;
+  /* No step-downs for this long after the cast starts. The first ~10 seconds of a cast are the
+     noisiest the wire will ever see: three displays are handshaking, the encoder is warming up on
+     its first keyframes, and availableOutgoingBitrate is still an estimate — so the very first
+     tuneQuality windows routinely "see" congestion that is only the cast being born. Acting on it
+     dropped a freshly started cast onto a softer rung before the teacher had shown a single slide,
+     which is exactly the "starting it showing blurry screen" complaint. A real disaster in that
+     window is caught by the peer recovery paths anyway (a wall with no frames gets its own relay
+     within seconds); this grace only stops the ladder from reacting to the birth pangs. */
+  const TUNE_GRACE_MS = 12_000;
+  /** When the current cast's quality watch started (0 = never armed). */
+  let qualityArmedAt = 0;
   let qualityTimer: number | null = null;
   let qualityStep = 0;
   /** Per display: the last stats reading, so each check can measure what happened since then. */
@@ -806,7 +833,7 @@ export function createFacultyCast(opts: CastOptions): FacultyCast {
          uplink recovered, never reached 2x, and the room read the rest of the lecture in soft focus. */
       if (limited !== 'none' || refused > 0.02 || (avail > 0 && avail < cap * 1.3)) everyOneGood = false;
     }
-    if (worstDown && qualityStep < BITRATE_LADDER.length - 1) {
+    if (worstDown && Date.now() - qualityArmedAt >= TUNE_GRACE_MS && qualityStep < BITRATE_LADDER.length - 1) {
       qualityStep += 1;
       await applyQuality();
       opts.onNotice?.('Slowing the picture slightly to stop it stalling — the network cannot carry it at full quality.', 'info');
@@ -1722,6 +1749,7 @@ export function createFacultyCast(opts: CastOptions): FacultyCast {
          asks for 8 Mbps and loses it in pieces, which the room sees as a freeze. */
       void applyQuality();
       if (qualityTimer !== null) window.clearInterval(qualityTimer);
+      qualityArmedAt = Date.now(); // the grace window (see TUNE_GRACE_MS) starts with the cast
       qualityTimer = window.setInterval(() => void tuneQuality(), TUNE_MS);
     },
 

@@ -435,15 +435,18 @@ export function createTvReceiver(opts: ReceiverOptions): TvReceiver {
   /* These three used to be 0.6 / 3 / 0.25 seconds, and the middle number is the one a teacher felt: a
      picture allowed to drift three seconds back before anything corrected it is exactly the "I clicked
      and the wall did it four seconds later" he is describing, because the drift happened slowly and the
-     correction never seemed to arrive. They are pulled in to match what the laptop is now allowed to
-     queue on its way out (see BACKLOG_HIGH in castRelay.ts): the wall holds roughly a quarter of a
-     second of picture, hurries at a third of a second, and cuts itself back to the newest frame at
-     a second and a half — a small visible stutter, which reads as a live picture, instead of a smooth
-     recording of the last few seconds. */
-  const BEHIND_HURRY = 0.35;
+     correction never seemed to arrive. They were first pulled in to a quarter of a second, and now to
+     under a tenth: the laptop ships picture in 150 ms blocks with at most 60 Kbyte waiting on its way
+     out (see RELAY_QUEUE_BUDGET in facultyCast), so a wall holding more than ~0.1 s is holding delay
+     this player chose for itself — and with three walls in the room, chosen delay is also drift between
+     them. The jump at a second and a half stays: a small visible stutter reads as a live picture. */
+  const BEHIND_HURRY = 0.25;
   const BEHIND_JUMP = 1.5;
-  /** A server-routed slide show should never sit more than this far back; below it, normal speed. */
-  const BEHIND_OK = 0.15;
+  /** A server-routed slide show should never sit more than this far back; below it, normal speed.
+   *  Pulled in from 0.15 because the room runs several walls off one lesson: every tenth of a second
+   *  this wall is allowed to sit back is a tenth of a second the three screens can drift apart, and
+   *  the teacher counts "all three changed at once" as one event, not three. */
+  const BEHIND_OK = 0.08;
 
   /**
    * The direct path has its own jitter buffer and throws old frames away; the server route has
@@ -546,9 +549,10 @@ export function createTvReceiver(opts: ReceiverOptions): TvReceiver {
   const startCatchUp = () => {
     if (catchTimer !== null) return;
     /* Twice a second used to be often enough when the player was allowed to sit three seconds back.
-       Now the margin is a few tenths of a second, and a watchdog that looks every half second can
-       itself add half a second to the delay it is meant to be removing. */
-    catchTimer = window.setInterval(catchUp, 250);
+       Now the margin is a few tenths of a second, and a watchdog slower than the blocks themselves
+       adds its own stride to the delay it is meant to be removing — the laptop ships a block every
+       150 ms, so this looks just as often. */
+    catchTimer = window.setInterval(catchUp, 150);
   };
 
   /**
