@@ -30,6 +30,7 @@ import {
   surfaceShortfall,
   type CastFit,
 } from '../../cast/screenFit';
+import { WaitingNoticeBar } from '../tv/NoticeTape';
 
 interface Props {
   state: ReceiverState;
@@ -37,6 +38,16 @@ interface Props {
   screenName?: string;
   /** Called by the "Play on this TV" button when the TV's browser blocked autoplay. */
   onPlay?: () => void;
+  /** The TV bar settings (custom text, bold, time, logo) from the feed — lets the notice
+      bar on a waiting screen scroll the same content as the bar under normal playback. */
+  tvBar?: { text?: string; bold?: boolean; showTime?: boolean; logoDataUrl?: string };
+  /** Campus ticker switch: when the admin hid the bar, the waiting screen hides it too. */
+  showBar?: boolean;
+  /** True when the page behind has no footer of its own (the no-playlist idle wall):
+      the bar then shows even in the plain "ready" state, not only during takeover. */
+  barWhenIdle?: boolean;
+  /** This display's own screen id — notices aimed at its classroom show on the bar. */
+  screenId?: string;
 }
 
 /** The four safe-area insets, as the arguments of one CSS max() - see the box that uses it. */
@@ -56,7 +67,7 @@ const clock = (seconds: number) => {
  * Connection Lost, Session Ended. The <video> is always mounted (hidden until a
  * stream arrives) so the receiver can attach to it at any moment.
  */
-export const CastReceiverOverlay: React.FC<Props> = ({ state, videoRef, screenName, onPlay }) => {
+export const CastReceiverOverlay: React.FC<Props> = ({ state, videoRef, screenName, onPlay, tvBar, showBar, barWhenIdle, screenId }) => {
   const receiving = state.status === 'receiving';
   const takeOver = state.status !== 'ready';
 
@@ -581,6 +592,23 @@ export const CastReceiverOverlay: React.FC<Props> = ({ state, videoRef, screenNa
             </p>
           </div>
         </div>
+      )}
+
+      {/* Campus notices while the display waits. A waiting card covers the whole wall (including
+          the normal footer), so a notice pushed from Notifications → Push to TVs would silently
+          disappear for as long as the TV sat on "waiting" or the page behind had no bar at all.
+          The same white tape reappears along the bottom — and it stays optional: with no live
+          notice and no custom bar text WaitingNoticeBar draws nothing. Never while a lecture
+          picture is on the wall. */}
+      {!onTheWall && (barWhenIdle || takeOver || (state.cue && state.cue.autoOpen)) && (
+        <WaitingNoticeBar
+          logoUrl={tvBar?.logoDataUrl || '/dypiu-logo-full.png?v=2'}
+          customText={tvBar?.text}
+          bold={tvBar?.bold}
+          showTime={tvBar?.showTime}
+          show={showBar}
+          screenId={screenId}
+        />
       )}
     </>
   );

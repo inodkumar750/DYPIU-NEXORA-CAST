@@ -1,4 +1,5 @@
 import React, { useEffect, useState } from 'react';
+import { WaitingNoticeBar } from './NoticeTape';
 
 /**
  * The whole-glass slate a television shows when it has no Screen ID yet: logo centred,
@@ -121,6 +122,9 @@ export const WaitingSlate: React.FC<WaitingSlateProps> = ({ footer }) => {
         </div>
           {footer && <div style={{ fontSize: px(14), opacity: 0.35, maxWidth: px(BLOCKS.wide) }}>{footer}</div>}
       </div>
+      {/* Campus notices even on the plain slate: a notice pushed from the CMS scrolls along the
+          bottom as soon as there is one, and the bar draws nothing while there is not. */}
+      <WaitingNoticeBar logoUrl="/dypiu-logo-full.png?v=2" />
       <style>{`
         @keyframes nexoraWaitPulse {
           0%, 100% { opacity: 1; transform: scale(1); }

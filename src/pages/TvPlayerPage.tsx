@@ -28,6 +28,7 @@ import { useTvReceiver } from '../cast/tvReceiver';
 import { CastReceiverOverlay } from '../components/smartcast/CastReceiverOverlay';
 import { enterFullSurface, exitFullSurface, isFullSurface, watchFullSurface } from '../cast/fullscreen';
 import { markDisplayIdle } from '../components/tv/displayIdle';
+import { NoticeTape, LiveClock } from '../components/tv/NoticeTape';
 import { resolveActiveCampaignForScreen } from '../utils/campaignSchedule';
 
 // Software blur backdrop: shrink the picture to a postage stamp, then stretch it
@@ -113,165 +114,6 @@ const StageBlurCanvas: React.FC<{ url: string }> = ({ url }) => {
         pointerEvents: 'none',
       }}
     />
-  );
-};
-
-// Notification tape — the same admin-pushed campus notices that scroll along the
-// bottom of DYPIU OS. Isolated so its polling never re-renders the video player.
-type TapeNotice = { id: string | number; text: string; level?: string };
-const NoticeTape: React.FC<{ fallback: string; always?: string; bold?: boolean }> = ({ fallback, always, bold }) => {
-  const [notices, setNotices] = useState<TapeNotice[]>([]);
-  const sigRef = useRef('');
-
-  useEffect(() => {
-    let stopped = false;
-    const load = async () => {
-      try {
-        const res = await fetch(`${API_BASE}/device/os-notifications?t=${Date.now()}`, { cache: 'no-store' });
-        if (!res.ok) return;
-        const data = await res.json();
-        const items: TapeNotice[] = Array.isArray(data?.items) ? data.items : [];
-        const sig = JSON.stringify(items);
-        if (!stopped && sig !== sigRef.current) {
-          sigRef.current = sig;
-          setNotices(items);
-        }
-      } catch {
-        // Offline: keep showing the last notices.
-      }
-    };
-    load();
-    const timer = window.setInterval(load, 30000);
-    return () => {
-      stopped = true;
-      window.clearInterval(timer);
-    };
-  }, []);
-
-  const hasNotices = notices.length > 0;
-  // The admin's custom bar text (Notifications → TV Bar Notification Setting) is a permanent banner:
-  // it always scrolls, even while campus notices are live — notices come first, then the custom text.
-  const customText = (always || '').trim();
-  const unit = hasNotices || customText ? (
-    <>
-    {notices.map((n) => (
-      <span
-        key={n.id}
-        style={{ display: 'inline-flex', alignItems: 'center', fontSize: '18px', fontWeight: bold ? 700 : 500, color: n.level === 'urgent' ? '#c02020' : '#111111' }}
-      >
-        {(n.level === 'urgent' || n.level === 'important') && (
-          <span
-            style={{
-              fontSize: '12px', fontWeight: 700, letterSpacing: '1px', padding: '2px 8px', borderRadius: '5px',
-              marginRight: '10px', color: '#fff', background: n.level === 'urgent' ? '#d93636' : '#6b2d8f',
-            }}
-          >
-            {n.level === 'urgent' ? 'URGENT' : 'IMPORTANT'}
-          </span>
-        )}
-        {n.text}
-        <span style={{ display: 'inline-block', width: '8px', height: '8px', borderRadius: '50%', background: '#6b2d8f', margin: '0 40px' }} />
-      </span>
-    ))}
-    {customText && (
-      <span style={{ fontSize: '14px', fontWeight: bold ? 700 : 500, color: '#111111', paddingRight: hasNotices ? '0' : '64px' }}>
-        {customText} •
-        {hasNotices && <span style={{ display: 'inline-block', width: '8px', height: '8px', borderRadius: '50%', background: '#6b2d8f', margin: '0 40px' }} />}
-      </span>
-    )}
-    </>
-  ) : (
-    <span style={{ fontSize: '14px', fontWeight: bold ? 700 : 500, paddingRight: '64px' }}>{fallback}</span>
-  );
-  // Roughly 110px/s like the OS tape, never faster than 14s per loop.
-  const duration = hasNotices || customText
-    ? Math.max(14, Math.round((notices.reduce((s, n) => s + n.text.length * 14 + 120, 0) + (customText ? customText.length * 14 + 120 : 0)) / 110))
-    : 30;
-
-  return (
-    <div style={{ flex: '1 1 0%', minWidth: 0, display: 'flex', alignItems: 'center', margin: '0 24px', height: '100%' }}>
-      {hasNotices && (
-        <span
-          style={{
-            flex: '0 0 auto', padding: '0 16px', lineHeight: '34px', fontSize: '14px', fontWeight: 700,
-            letterSpacing: '3px', background: '#6b2d8f', color: '#fff', borderRadius: '6px', marginRight: '16px',
-          }}
-        >
-          NOTICE
-        </span>
-      )}
-      <div style={{ flex: 1, minWidth: 0, overflow: 'hidden', position: 'relative', height: '100%', display: 'flex', alignItems: 'center' }}>
-        <div
-          key={hasNotices ? 'n' : 'f'}
-          style={{
-            display: 'inline-flex', whiteSpace: 'nowrap', willChange: 'transform',
-            animation: `nexora-marquee ${duration}s linear infinite`,
-          }}
-        >
-          {/* Two identical halves: the marquee shifts by 50%, so the loop has no gap. */}
-          <span style={{ display: 'inline-flex' }}>{unit}</span>
-          <span style={{ display: 'inline-flex' }} aria-hidden="true">{unit}</span>
-        </div>
-      </div>
-    </div>
-  );
-};
-
-// Isolated Clock Component to prevent re-rendering the slide rotation engine
-const LiveClock: React.FC = () => {
-  const [time, setTime] = useState('');
-  const [date, setDate] = useState('');
-
-  useEffect(() => {
-    const update = () => {
-      const now = new Date();
-      setTime(
-        now.toLocaleTimeString('en-US', {
-          hour: '2-digit',
-          minute: '2-digit',
-          second: '2-digit',
-          hour12: true,
-        })
-      );
-      setDate(
-        now.toLocaleDateString('en-US', {
-          weekday: 'short',
-          month: 'short',
-          day: 'numeric',
-          year: 'numeric',
-        })
-      );
-    };
-    update();
-    const interval = window.setInterval(update, 1000);
-    return () => clearInterval(interval);
-  }, []);
-
-  return (
-    <div
-      className="flex items-center gap-3 text-right"
-      style={{ display: 'flex', alignItems: 'center', gap: '12px', textAlign: 'right', flexShrink: 0 }}
-    >
-      <div>
-        <div
-          className="text-base font-bold font-mono tracking-tight text-black leading-tight tabular-nums"
-          style={{ fontSize: '16px', fontWeight: 700, color: '#111111', fontFamily: 'monospace' }}
-        >
-          {time}
-        </div>
-        <div
-          className="text-[11px] font-medium leading-tight"
-          style={{ fontSize: '11px', color: '#555555', fontWeight: 500 }}
-        >
-          {date}
-        </div>
-      </div>
-      <div
-        className="w-2.5 h-2.5 rounded-full bg-emerald-400 animate-pulse"
-        style={{ width: '10px', height: '10px', borderRadius: '9999px', backgroundColor: '#34d399' }}
-        title="Live Heartbeat Active"
-      />
-    </div>
   );
 };
 
@@ -1157,7 +999,11 @@ export const TvPlayerPage: React.FC<TvPlayerPageProps> = ({
             state={castReceiver.state}
             videoRef={castReceiver.videoRef}
             screenName={activeScreen?.name}
+            screenId={selectedScreenId}
             onPlay={castReceiver.resume}
+            tvBar={tvBarCfg}
+            showBar={liveShowTicker}
+            barWhenIdle
           />
         )}
         <div className="fixed inset-0 bg-[#1A0B2E] text-white flex flex-col items-center justify-center space-y-5 p-6 text-center">
@@ -1302,7 +1148,10 @@ export const TvPlayerPage: React.FC<TvPlayerPageProps> = ({
           state={castReceiver.state}
           videoRef={castReceiver.videoRef}
           screenName={activeScreen?.name}
+          screenId={selectedScreenId}
           onPlay={castReceiver.resume}
+          tvBar={tvBarCfg}
+          showBar={liveShowTicker}
         />
       )}
 
@@ -1744,7 +1593,7 @@ export const TvPlayerPage: React.FC<TvPlayerPageProps> = ({
         </div>
 
         {/* Center: Live Scrolling Notice Ticker showing Active Playlist & Slide */}
-        <NoticeTape fallback={tickerMessage} always={tvBarCustom} bold={tvBarCfg.bold} />
+        <NoticeTape fallback={tickerMessage} always={tvBarCustom} bold={tvBarCfg.bold} screenId={selectedScreenId} />
 
         {/* Right: Isolated Real-time Clock (hidden when "Show time" is off in TV Bar Notification Setting) */}
         {tvBarCfg.showTime !== false && <LiveClock />}
