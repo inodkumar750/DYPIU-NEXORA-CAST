@@ -1007,7 +1007,8 @@ export const TvPlayerPage: React.FC<TvPlayerPageProps> = ({
           />
         )}
         <div className="fixed inset-0 bg-[#1A0B2E] text-white flex flex-col items-center justify-center space-y-5 p-6 text-center">
-        <Monitor className="w-16 h-16 text-[#EEE3B0] animate-pulse" />
+        {/* The college logo, like the waiting slate and the bar - a plain monitor icon read as a browser error screen. */}
+        <img src="/dypiu-logo.png" alt="DYPIU" className="w-28 h-28 object-contain" />
         <h2 className="text-2xl font-bold font-display">
           {castReceiverOn
             ? 'Ready for Class Casting'
