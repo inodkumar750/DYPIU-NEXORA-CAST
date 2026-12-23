@@ -103,7 +103,7 @@ export default function App() {
   // Portal": the faculty member lands on their own timetable, not the CMS.
   const isPortalUrl = typeof window !== 'undefined' && urlParams?.get('portal') === '1';
   const [activeRoute, setActiveRoute] = useState<PageRoute>(
-    isPlayerUrl ? 'player' : isPortalUrl ? 'faculty' : 'dashboard'
+    isPlayerUrl ? 'player' : isPortalUrl ? 'faculty' : 'smartcast'
   );
   // A kiosk TV remembers its Screen ID; with none (or ?pair=1, which forgets it) it shows the waiting slate instead.
   const storedScreenId = (() => {
@@ -816,7 +816,7 @@ export default function App() {
       window.localStorage.setItem('campuscast_auth_user', JSON.stringify(user));
     }
     const menus = getEffectiveMenus(user.role, user.allowedMenus);
-    setActiveRoute(portalRequested && menus.includes('faculty') ? 'faculty' : menus[0] || 'dashboard');
+    setActiveRoute(portalRequested && menus.includes('faculty') ? 'faculty' : menus[0] || 'smartcast');
     getUsers()
       .then((fresh) => {
         if (Array.isArray(fresh) && fresh.length > 0) setUsers(fresh);
@@ -1034,7 +1034,7 @@ export default function App() {
           if (typeof window !== 'undefined' && window.location.search) {
             window.history.replaceState({}, '', window.location.pathname);
           }
-          setActiveRoute(allowedMenus[0] || 'dashboard');
+          setActiveRoute(allowedMenus[0] || 'smartcast');
         }}
       />
       </>
@@ -1302,7 +1302,7 @@ export default function App() {
           <div className="p-3.5 rounded-xl bg-[#FAF8FC] border border-[#E8E2EE] space-y-1.5">
             <p className="font-semibold text-[#290044]">First steps:</p>
             <ul className="list-disc pl-4 space-y-1">
-              <li>Upload posters and videos under <strong>Media Library</strong>, then build <strong>Playlists</strong></li>
+              <li>Run classroom sessions under <strong>Smart Cast</strong> — timetable, devices and <strong>START CASTING</strong> from the Faculty Portal</li>
               <li>Register TVs under <strong>Screen Management</strong> — a TV connects directly with its Screen ID (ticking a classroom creates its IDs like 313-LTV; the Screen ID is suggested serially and can be typed in by hand)</li>
               <li>Set your university name, campus locations and playback defaults under <strong>Settings</strong></li>
             </ul>

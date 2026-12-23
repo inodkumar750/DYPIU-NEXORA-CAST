@@ -5,9 +5,6 @@ import {
   ChevronLeft,
   ChevronRight,
   Download,
-  Image as ImageIcon,
-  LayoutDashboard,
-  ListVideo,
   Megaphone,
   Bell,
   Monitor,
@@ -28,10 +25,9 @@ interface NavItem {
   icon: React.ComponentType<{ className?: string }>;
 }
 
+// Dashboard, Media Library and Playlists were removed from the menu (Dec 2026); the pages
+// and the playlist pipeline stay for TVs that still play saved playlists.
 export const NAV_ITEMS: NavItem[] = [
-  { id: 'dashboard', label: 'Dashboard', icon: LayoutDashboard },
-  { id: 'media', label: 'Media Library', icon: ImageIcon },
-  { id: 'playlists', label: 'Playlists', icon: ListVideo },
   { id: 'campaigns', label: 'Campaigns', icon: Megaphone },
   { id: 'screens', label: 'Screen Management', icon: Monitor },
   { id: 'publishing', label: 'Publishing', icon: Send },
@@ -70,6 +66,11 @@ export const Sidebar: React.FC<SidebarProps> = ({
     ? NAV_ITEMS.filter((item) => allowedMenus.includes(item.id))
     : NAV_ITEMS;
 
+  // Brand click = the console's home: Smart Cast where the role has it, else the role's first menu.
+  const homeRoute = visibleNavItems.some((i) => i.id === 'smartcast')
+    ? 'smartcast'
+    : visibleNavItems[0]?.id || 'smartcast';
+
   const handleSelect = (route: PageRoute) => {
     onNavigate(route);
     onCloseMobile();
@@ -81,7 +82,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
       <div className="h-16 px-4 flex items-center justify-between border-b border-white/10 shrink-0">
         <button
           type="button"
-          onClick={() => handleSelect(visibleNavItems[0]?.id || 'dashboard')}
+          onClick={() => handleSelect(homeRoute)}
           className="flex items-center gap-3 min-w-0 text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#EEE3B0] rounded-lg"
         >
           <div className="w-10 h-10 rounded-lg bg-white flex items-center justify-center shrink-0 overflow-hidden shadow-md">

@@ -1,9 +1,11 @@
 import { PageRoute, UserRole } from '../types/signage';
 
+// Retired from the console (Dec 2026): the generic-CMS trio. The pages and the player
+// playlist pipeline stay in the code — saved playlists keep playing on TVs — but no role
+// is offered these menus and the console opens on Smart Cast instead of the Dashboard.
+const RETIRED_MENUS: PageRoute[] = ['dashboard', 'media', 'playlists'];
+
 export const ALL_ADMIN_MENUS: { id: PageRoute; label: string; description: string }[] = [
-  { id: 'dashboard', label: 'Dashboard', description: 'KPI overview & quick actions' },
-  { id: 'media', label: 'Media Library', description: 'Upload, edit & delete images/videos' },
-  { id: 'playlists', label: 'Playlists', description: 'Build & preview TV / Standy loops' },
   { id: 'campaigns', label: 'Campaigns', description: 'Schedule & manage signage campaigns' },
   { id: 'screens', label: 'Screen Management', description: 'Register displays & launch player' },
   { id: 'publishing', label: 'Publishing', description: 'Push sync jobs & retry queue' },
@@ -19,9 +21,9 @@ export const ALL_ADMIN_MENUS: { id: PageRoute; label: string; description: strin
 
 export const DEFAULT_MENUS_BY_ROLE: Record<UserRole, PageRoute[]> = {
   'Super Administrator': ALL_ADMIN_MENUS.map((m) => m.id),
-  'IT Administrator': ['dashboard', 'screens', 'publishing', 'monitoring', 'control', 'notifications', 'reports', 'settings', 'smartcast'],
-  'Content Manager': ['dashboard', 'media', 'playlists', 'campaigns', 'publishing', 'notifications'],
-  'Monitoring User': ['dashboard', 'monitoring', 'reports'],
+  'IT Administrator': ['screens', 'publishing', 'monitoring', 'control', 'notifications', 'reports', 'settings', 'smartcast'],
+  'Content Manager': ['campaigns', 'publishing', 'notifications'],
+  'Monitoring User': ['monitoring', 'reports'],
   // A teacher gets the portal and nothing else; App.tsx turns that single menu into the portal
   // window (no admin sidebar), which is also what the Nexora desktop app opens.
   Faculty: ['faculty'],
@@ -32,7 +34,9 @@ export function getEffectiveMenus(role: UserRole, allowedMenus?: PageRoute[]): P
     return DEFAULT_MENUS_BY_ROLE['Super Administrator'];
   }
   if (Array.isArray(allowedMenus) && allowedMenus.length > 0) {
-    return allowedMenus.filter((m) => m !== 'player');
+    // Saved accounts may still list the retired menus; drop them like 'player' so no role
+    // can land on or link to a page that left the sidebar.
+    return allowedMenus.filter((m) => m !== 'player' && !RETIRED_MENUS.includes(m));
   }
-  return DEFAULT_MENUS_BY_ROLE[role] || ['dashboard'];
+  return DEFAULT_MENUS_BY_ROLE[role] || ['smartcast'];
 }
