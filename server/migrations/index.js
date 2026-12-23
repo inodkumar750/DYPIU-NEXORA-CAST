@@ -414,6 +414,14 @@ const MIGRATIONS = [
       await conn.query(`UPDATE screens SET role = 'Projector' WHERE role = '' AND device_type = 'Projector'`);
     },
   },
+  {
+    id: '020_notice_target_rooms',
+    up: async (conn) => {
+      // A notice may be aimed at particular classrooms instead of every TV.
+      // JSON array of cast_classrooms ids; NULL or [] means "all classrooms".
+      await addColumn(conn, 'tv_notices', 'target_rooms', 'TEXT NULL');
+    },
+  },
 ];
 
 export async function runMigrations() {

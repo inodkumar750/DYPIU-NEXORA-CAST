@@ -345,11 +345,13 @@ export interface TvNotice {
   /** ISO timestamps (UTC) or null for "no limit". */
   startsAt: string | null;
   endsAt: string | null;
+  /** Classroom ids this notice is aimed at; empty = every classroom. */
+  rooms: string[];
   createdBy: string;
   createdAt: string;
 }
 
-export type TvNoticeInput = Pick<TvNotice, 'message' | 'level' | 'isActive' | 'startsAt' | 'endsAt'>;
+export type TvNoticeInput = Pick<TvNotice, 'message' | 'level' | 'isActive' | 'startsAt' | 'endsAt' | 'rooms'>;
 
 export async function getNotices(): Promise<TvNotice[]> {
   return (await request('/notices')).data || [];

@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { Bell, ImagePlus, MonitorPlay, Pencil, Plus, RefreshCw, Trash2 } from 'lucide-react';
+import { Bell, Building2, ImagePlus, MonitorPlay, Pencil, Plus, RefreshCw, Trash2 } from 'lucide-react';
+import { CastClassroom, getClassrooms } from '../api/castingApi';
 import {
   createNoticeApi,
   deleteNoticeApi,
@@ -52,15 +53,42 @@ interface FormState {
   level: NoticeLevel;
   startsAt: string;
   endsAt: string;
+  /** Classroom ids this notice is aimed at; empty = all classrooms. */
+  rooms: string[];
 }
 
-const EMPTY: FormState = { id: null, message: '', level: 'info', startsAt: '', endsAt: '' };
+const EMPTY: FormState = { id: null, message: '', level: 'info', startsAt: '', endsAt: '', rooms: [] };
 
 export const NotificationsPage: React.FC<NotificationsPageProps> = ({ pushToast }) => {
   const [items, setItems] = useState<TvNotice[]>([]);
   const [form, setForm] = useState<FormState>(EMPTY);
   const [busy, setBusy] = useState(false);
   const [loaded, setLoaded] = useState(false);
+  // The Smart Cast classroom list, so a notice can be aimed at particular rooms.
+  const [classrooms, setClassrooms] = useState<CastClassroom[]>([]);
+  const [roomMode, setRoomMode] = useState<'all' | 'rooms'>('all');
+
+  useEffect(() => {
+    getClassrooms()
+      .then((list) => setClassrooms([...list].sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true }))))
+      .catch(() => {
+        /* the global handler already reports connectivity / auth problems */
+      });
+  }, []);
+
+  const roomName = useCallback(
+    (id: string) => classrooms.find((c) => c.id === id)?.name || id,
+    [classrooms]
+  );
+
+  const roomsLabel = useCallback(
+    (rooms: string[]) => {
+      if (!rooms?.length) return 'All classrooms';
+      const names = rooms.map(roomName);
+      return names.length <= 2 ? names.join(', ') : `${names.slice(0, 2).join(', ')} +${names.length - 2} more`;
+    },
+    [roomName]
+  );
 
   const refresh = useCallback(async () => {
     try {
@@ -82,6 +110,11 @@ export const NotificationsPage: React.FC<NotificationsPageProps> = ({ pushToast 
       pushToast('Type the notification text first.', 'error');
       return;
     }
+    if (roomMode === 'rooms' && form.rooms.length === 0) {
+      pushToast('Tick at least one classroom, or choose “All classrooms”.', 'error');
+      return;
+    }
+    const targetRooms = roomMode === 'rooms' ? form.rooms : [];
     setBusy(true);
     try {
       const existing = form.id ? items.find((i) => i.id === form.id) : null;
@@ -91,11 +124,20 @@ export const NotificationsPage: React.FC<NotificationsPageProps> = ({ pushToast 
         isActive: existing ? existing.isActive : true,
         startsAt: fromLocalInput(form.startsAt),
         endsAt: fromLocalInput(form.endsAt),
+        rooms: targetRooms,
       };
       if (form.id) await updateNoticeApi(form.id, body);
       else await createNoticeApi(body);
-      pushToast(form.id ? 'Notification updated.' : 'Notification pushed to the TVs. It appears within a minute.', 'success');
+      pushToast(
+        form.id
+          ? 'Notification updated.'
+          : targetRooms.length
+            ? `Notification pushed to ${targetRooms.length} classroom${targetRooms.length > 1 ? 's' : ''}. It appears within a minute.`
+            : 'Notification pushed to all classrooms. It appears within a minute.',
+        'success'
+      );
       setForm(EMPTY);
+      setRoomMode('all');
       await refresh();
     } catch (err) {
       pushToast(err instanceof Error ? err.message : 'Could not save the notification.', 'error');
@@ -106,7 +148,7 @@ export const NotificationsPage: React.FC<NotificationsPageProps> = ({ pushToast 
 
   const toggleActive = async (n: TvNotice) => {
     try {
-      await updateNoticeApi(n.id, { message: n.message, level: n.level, isActive: !n.isActive, startsAt: n.startsAt, endsAt: n.endsAt });
+      await updateNoticeApi(n.id, { message: n.message, level: n.level, isActive: !n.isActive, startsAt: n.startsAt, endsAt: n.endsAt, rooms: n.rooms || [] });
       await refresh();
     } catch (err) {
       pushToast(err instanceof Error ? err.message : 'Could not change the notification.', 'error');
@@ -124,8 +166,10 @@ export const NotificationsPage: React.FC<NotificationsPageProps> = ({ pushToast 
     }
   };
 
-  const edit = (n: TvNotice) =>
-    setForm({ id: n.id, message: n.message, level: n.level, startsAt: toLocalInput(n.startsAt), endsAt: toLocalInput(n.endsAt) });
+  const edit = (n: TvNotice) => {
+    setForm({ id: n.id, message: n.message, level: n.level, startsAt: toLocalInput(n.startsAt), endsAt: toLocalInput(n.endsAt), rooms: n.rooms || [] });
+    setRoomMode(n.rooms?.length ? 'rooms' : 'all');
+  };
 
   const liveCount = items.filter((n) => whenText(n).live).length;
 
@@ -225,7 +269,8 @@ export const NotificationsPage: React.FC<NotificationsPageProps> = ({ pushToast 
             <Bell className="w-6 h-6 text-[#8A2A78]" /> Notifications
           </h1>
           <p className="text-sm text-[#645573] mt-1">
-            What is going on in campus. Notifications scroll as a tape along the bottom of the DYPIU OS home screen on every TV.
+            What is going on in campus. Notifications scroll as a tape along the bottom of every TV — campus-wide,
+            or aimed at the classrooms you tick.
           </p>
         </div>
         <div className="flex items-center gap-3 text-sm text-[#645573]">
@@ -361,6 +406,72 @@ export const NotificationsPage: React.FC<NotificationsPageProps> = ({ pushToast 
             <span className="block text-[11px] text-[#645573]">{LEVELS.find((l) => l.id === form.level)?.hint}</span>
           </div>
 
+          <div className="space-y-1.5">
+            <span className="text-[11px] font-semibold uppercase tracking-wide text-[#645573]">Show on</span>
+            <div className="grid grid-cols-2 gap-1.5">
+              {[
+                { all: true, label: 'All classrooms', hint: 'Every TV in campus' },
+                { all: false, label: 'Only these classrooms', hint: 'Pick the room numbers' },
+              ].map((o) => (
+                <button
+                  key={String(o.all)}
+                  type="button"
+                  title={o.hint}
+                  onClick={() => setRoomMode(o.all ? 'all' : 'rooms')}
+                  className={`px-2 py-2 rounded-lg text-xs font-semibold border transition-colors ${
+                    (o.all ? roomMode === 'all' : roomMode === 'rooms')
+                      ? 'bg-[#EEE3B0] border-[#EEE3B0] text-[#290044]'
+                      : 'bg-white border-[#E8E2EE] text-[#645573] hover:border-[#8A2A78]/50'
+                  }`}
+                >
+                  {o.label}
+                </button>
+              ))}
+            </div>
+            <div
+              className={`rounded-lg border border-[#E8E2EE] bg-[#FAF8FC] p-2 max-h-44 overflow-y-auto ${
+                roomMode === 'all' ? 'opacity-50 pointer-events-none' : ''
+              }`}
+            >
+                {classrooms.length === 0 ? (
+                  <p className="text-[11px] text-[#645573] p-1">
+                    No classrooms in the list yet. Add them under Smart Cast → Timetable → Classrooms first.
+                  </p>
+                ) : (
+                  <div className="grid grid-cols-2 gap-x-2 gap-y-0.5">
+                    {classrooms.map((c) => (
+                      <label
+                        key={c.id}
+                        className="flex items-center gap-1.5 px-1.5 py-1 rounded-md text-xs text-[#290044] cursor-pointer hover:bg-white"
+                        title={c.screenId ? `${c.name} · display ${c.screenId}` : `${c.name} · no display linked yet`}
+                      >
+                        <input
+                          type="checkbox"
+                          checked={form.rooms.includes(c.id)}
+                          onChange={(e) =>
+                            setForm({
+                              ...form,
+                              rooms: e.target.checked ? [...form.rooms, c.id] : form.rooms.filter((r) => r !== c.id),
+                            })
+                          }
+                          className="accent-[#500071]"
+                        />
+                        <span className="truncate">{c.name}</span>
+                        {!c.screenCount && <span className="text-[10px] text-[#645573] shrink-0">(no TV)</span>}
+                      </label>
+                    ))}
+                  </div>
+                )}
+            </div>
+            <span className="block text-[11px] text-[#645573]">
+              {roomMode === 'rooms'
+                ? form.rooms.length
+                  ? `Scrolls only on the ${form.rooms.length} ticked classroom${form.rooms.length > 1 ? 's’ TVs' : '’s TV'}.`
+                  : 'Tick the classrooms this notice should scroll on.'
+                : 'Scrolls on every TV in campus.'}
+            </span>
+          </div>
+
           <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-1 gap-3">
             <label className="block space-y-1">
               <span className="text-[11px] font-semibold uppercase tracking-wide text-[#645573]">Show from (optional)</span>
@@ -418,6 +529,11 @@ export const NotificationsPage: React.FC<NotificationsPageProps> = ({ pushToast 
                     <div className="mt-1.5 flex flex-wrap items-center gap-2 text-[11px] text-[#645573]">
                       <span className={`px-2 py-0.5 rounded-full font-semibold ${level.chip}`}>{level.label}</span>
                       <span className={when.live ? 'text-emerald-600 font-semibold' : ''}>{when.label}</span>
+                      {n.rooms?.length > 0 && (
+                        <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-[#EEE3B0]/60 text-[#290044] font-medium" title="Classroom-only notice">
+                          <Building2 className="w-3 h-3" /> {roomsLabel(n.rooms)}
+                        </span>
+                      )}
                       {n.createdBy && <span>· by {n.createdBy}</span>}
                     </div>
                   </div>

@@ -196,11 +196,16 @@ router.get(
   })
 );
 
-/** The tape: notices that are switched on and inside their time window. */
+/**
+ * The tape: notices that are switched on and inside their time window.
+ * Pass ?screen=<screen id> (the classroom display's own id) and notices aimed at that
+ * classroom are included too; without it only all-classroom notices are returned.
+ */
 router.get(
   '/os-notifications',
   asyncHandler(async (req, res) => {
-    const rows = await listLiveNotices();
+    const screenId = String(req.query.screen || '').trim().slice(0, 64);
+    const rows = await listLiveNotices({ screenId });
     res.set('Cache-Control', 'no-cache');
     res.json({ success: true, items: rows.map((n) => ({ id: n.id, text: n.message, level: n.level })) });
   })
